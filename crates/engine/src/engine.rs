@@ -1,6 +1,6 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::mpsc;
 use tracing::info;
 
 use crate::counter::{Counter, CounterReconciler};
@@ -9,11 +9,12 @@ use crate::deps::Deps;
 use crate::error::ExecutionError;
 use crate::logstream::LogStream;
 use crate::reconcile::Reconciler;
+use crate::request::Request;
+use crate::runtime::Enqueuer;
 use crate::runtime::applier::EventApplier;
 use crate::runtime::controller::Controller;
 use crate::runtime::informer::Informer;
-use crate::runtime::queue::Queue;
-use crate::runtime::task::Task;
+use crate::runtime::scheduler::Scheduler;
 use crate::storage::Storage;
 
 /// Builds a running [`Engine`] over a log stream and a projection.
@@ -21,6 +22,7 @@ pub struct EngineBuilder {
     logstream: Arc<dyn LogStream>,
     storage: Arc<dyn Storage>,
     reconcilers: Vec<Arc<dyn Reconciler>>,
+    workers: usize,
 }
 
 impl EngineBuilder {
@@ -36,6 +38,7 @@ impl EngineBuilder {
                 Arc::new(CounterReconciler),
                 Arc::new(CreateRequestReconciler),
             ],
+            workers: default_workers(),
         }
     }
 
@@ -44,41 +47,49 @@ impl EngineBuilder {
         self
     }
 
+    /// How many executors the runtime runs. §5.3 lets them work in parallel, and the conflict rule — not
+    /// the count — is what keeps one object to one task, so this only bounds how much the engine takes on
+    /// at once. At least one: a runtime with no executor would never run anything.
+    pub fn worker_count(mut self, workers: usize) -> Self {
+        self.workers = workers.max(1);
+        self
+    }
+
     /// Recover the object view from the log and start the runtime.
     pub async fn build(self) -> Result<Engine, ExecutionError> {
-        let queue = Arc::new(Mutex::new(Queue::default()));
-        let wake = Arc::new(Notify::new());
-        let informer = Arc::new(Informer::new(
-            self.reconcilers,
-            Arc::clone(&queue),
-            Arc::clone(&wake),
-        ));
-        let applier = Arc::new(EventApplier::new(
-            self.logstream,
-            Arc::clone(&self.storage),
-            informer.clone(),
-        ));
-        // §5.3 item 3: replay to the end of the log first, so the projection holds the latest object
-        // view before anything asks the reconcilers to look at it.
-        applier.replay().await?;
-
-        let controller = Controller::new(
-            Deps::new(self.storage.clone()),
-            applier,
-            informer,
-            queue,
-            wake,
+        let deps = Deps::new(Arc::clone(&self.storage));
+        // The queue the pool takes jobs from comes out of the scheduler: handing work out is its decision,
+        // and the pool is handed the other end of it.
+        let (scheduler, jobs) = Scheduler::new(deps.clone(), Arc::clone(&self.logstream));
+        let enqueuer = Enqueuer::new(Arc::clone(&scheduler));
+        let informer = Arc::new(Informer::new(self.reconcilers, enqueuer));
+        let applier = EventApplier::new(
+            deps.clone(),
+            Arc::clone(&self.logstream),
+            Arc::clone(&informer),
+            scheduler,
         );
-        let (requests, incoming) = mpsc::unbounded_channel();
-        let (shutdown, stopped) = mpsc::unbounded_channel();
-        tokio::spawn(controller.run(incoming, stopped));
+        let mut controller = Controller::new(deps, informer, applier, self.workers);
+        // §5.3 item 3: the engine a caller gets back is already caught up with the log, so a restart is
+        // complete before the first request can arrive — and a log that cannot be replayed is a build that
+        // fails, rather than a runtime that serves from half a projection.
+        controller.resync().await?;
+
+        let (request_sender, request_receiver) = mpsc::unbounded_channel();
+        let (shutdown_sender, shutdown_receiver) = mpsc::unbounded_channel();
+        tokio::spawn(controller.run(request_receiver, shutdown_receiver, jobs));
         info!("the engine runtime started");
         Ok(Engine {
-            requests,
+            request_sender,
             storage: self.storage,
-            _shutdown: shutdown,
+            _shutdown: shutdown_sender,
         })
     }
+}
+
+/// One executor per core, when the platform will say how many there are.
+fn default_workers() -> usize {
+    std::thread::available_parallelism().map_or(4, usize::from)
 }
 
 /// A running engine: the handle a caller keeps to request objects and to observe them.
@@ -86,18 +97,22 @@ impl EngineBuilder {
 /// Dropping it stops the runtime, because nothing else keeps the chain alive.
 #[derive(Clone)]
 pub struct Engine {
-    requests: mpsc::UnboundedSender<Box<dyn Task>>,
+    request_sender: mpsc::UnboundedSender<Request>,
     storage: Arc<dyn Storage>,
     _shutdown: mpsc::UnboundedSender<()>,
 }
 
 impl Engine {
-    /// Ask for a counter named `name` that walks up to `max`. §5.3 item 2 gives requests their own way
-    /// in — the request is mapped into a task bound to [`CreateRequestReconciler`] and goes straight to
-    /// the queue — so a request is scheduled, retried and made idempotent like any other work.
+    /// Ask for a counter named `name` that walks up to `max`. §5.3 item 2 gives requests their own way in,
+    /// and they take the chain from the informer on: the request reaches
+    /// [`CreateRequestReconciler`], which turns it into the task that creates the counter, and from there
+    /// it is scheduled, retried and made idempotent like any other work.
     pub fn submit(&self, name: impl Into<String>, max: u64) -> Result<(), ExecutionError> {
-        self.requests
-            .send(CreateRequestReconciler::request(name, max))
+        self.request_sender
+            .send(Request::CreateCounter {
+                name: name.into(),
+                max,
+            })
             .map_err(|_| ExecutionError::Stopped)
     }
 

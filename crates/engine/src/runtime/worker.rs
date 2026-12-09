@@ -1,26 +1,39 @@
+use async_channel::Receiver;
+use tokio::sync::watch;
 use tracing::debug;
 
-use crate::deps::Deps;
-use crate::error::ExecutionError;
-use crate::runtime::Task;
-use crate::runtime::applier::{EventApplier, StagedEvents};
+use crate::runtime::job::Job;
 
-/// Run one task: stage what it writes, then hand that to the chain to commit.
+/// One slot in the executor pool: take a job, run it, take the next.
 ///
-/// Nothing comes back from here. Whether the work became durable is the applier's business, and the next
-/// round of tasks arrives through the log, so a worker has nothing to return to whoever ran it (§5.3).
-pub(crate) async fn run(
-    task: &dyn Task,
-    deps: &Deps,
-    applier: &EventApplier,
-) -> Result<(), ExecutionError> {
-    let mut events = StagedEvents::default();
-    task.reconcile(deps, &mut events).await?;
-    if events.is_empty() {
-        // A settle that keeps raising tasks must not append an entry that changes nothing, or the chain
-        // would feed itself an unbounded tail of empty commits.
-        debug!(name = task.name(), "nothing to write");
-        return Ok(());
+/// It holds nothing else — no objects, no log, no projection — because everything a task takes to run
+/// arrives bound into the job it is handed. §5.3 asks for exactly this: the executor carries out work it
+/// does not have to understand, and how many of these there are decides only how much runs at once.
+pub(crate) struct Worker {
+    jobs: Receiver<Job>,
+}
+
+impl Worker {
+    pub(crate) fn new(jobs: Receiver<Job>) -> Self {
+        Self { jobs }
     }
-    applier.commit(events.into_events()).await
+
+    /// Take jobs until the runtime stops. One at a time: a slot that ran several at once would be several
+    /// slots.
+    pub(crate) async fn run(self, mut stopping: watch::Receiver<bool>) {
+        loop {
+            let job = tokio::select! {
+                _ = stopping.changed() => break,
+                handed_out = self.jobs.recv() => match handed_out {
+                    // The queue is closed, so nothing will ever be handed out again.
+                    Err(_) => break,
+                    Ok(job) => job,
+                },
+            };
+            // Name it here, because nothing else ties a slot to what occupies it: a job that hangs has said
+            // nothing of its own yet, and this is the only line that says which slot went quiet.
+            debug!(name = job.name(), "took a job");
+            job.run().await;
+        }
+    }
 }

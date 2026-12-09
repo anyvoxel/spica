@@ -1,10 +1,10 @@
 use async_trait::async_trait;
 use tracing::debug;
 
-use crate::deps::Deps;
 use crate::error::ExecutionError;
 use crate::reconcile::Reconciler;
-use crate::runtime::{StagedEvents, Task};
+use crate::request::Request;
+use crate::runtime::{Enqueuer, ReconcileCtx, Task};
 use crate::types::Event;
 
 /// v1's only object: a counter that walks from zero to `max`, one step per reconcile.
@@ -24,11 +24,15 @@ pub struct Counter {
 pub struct CounterReconciler;
 
 impl Reconciler for CounterReconciler {
-    fn changed(&self, event: &Event) -> Option<Box<dyn Task>> {
-        Some(Box::new(AdvanceCounter {
+    fn changed(&self, event: &Event, queue: &Enqueuer) {
+        queue.enqueue(Box::new(AdvanceCounter {
             name: event.counter.name.clone(),
-        }))
+        }));
     }
+
+    /// Advancing a counter that exists is all this one does, so a request is none of its business: the
+    /// request reconciler is what brings counters into existence.
+    fn requested(&self, _request: &Request, _queue: &Enqueuer) {}
 }
 
 /// One step of a counter: read the row, and write the next value unless it has arrived.
@@ -42,14 +46,10 @@ impl Task for AdvanceCounter {
         &self.name
     }
 
-    async fn reconcile(
-        &self,
-        deps: &Deps,
-        events: &mut StagedEvents,
-    ) -> Result<(), ExecutionError> {
+    async fn reconcile(&self, ctx: &mut ReconcileCtx) -> Result<(), ExecutionError> {
         // A counter that arrived keeps producing tasks — its own last change comes back around the
         // chain — and they all end here, writing nothing.
-        let Some(mut counter) = deps.storage.get(&self.name).await? else {
+        let Some(mut counter) = ctx.get(&self.name).await? else {
             return Ok(());
         };
         if counter.value >= counter.max {
@@ -57,7 +57,7 @@ impl Task for AdvanceCounter {
         }
         counter.value += 1;
         debug!(name = %counter.name, value = counter.value, max = counter.max, "advanced counter");
-        events.apply(Event::modified(counter));
+        ctx.update(counter);
         Ok(())
     }
 }
