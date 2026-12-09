@@ -5,32 +5,10 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-async-stream.workspace = true
 async-trait.workspace = true
-auto_impl.workspace = true
-crc.workspace = true
-derive_more.workspace = true
-jsonata-core.workspace = true
-jsonptr.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-serde_with.workspace = true
-spica-asl.workspace = true
-spica-engine-types.workspace = true
-spica-logstream = { workspace = true }
-spica-machinery.workspace = true
 thiserror.workspace = true
-time.workspace = true
 tokio.workspace = true
-tokio-stream.workspace = true
-tokio-util.workspace = true
 tracing.workspace = true
-ulid.workspace = true
 
 [dev-dependencies]
-spica-client.workspace = true
-spica-scheduler = { workspace = true }
-spica-storage = { workspace = true }
-spica-testing.workspace = true
-tokio = { workspace = true, features = ["rt", "macros"] }
-tokio-stream.workspace = true
+tokio = { workspace = true, features = ["time"] }
