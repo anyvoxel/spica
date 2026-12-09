@@ -1,87 +1,62 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::time::Duration;
 
-use tokio::sync::{Notify, mpsc};
-use tracing::{error, info};
+use async_channel::Receiver;
+use tokio::sync::{mpsc, watch};
+use tracing::info;
 
 use crate::deps::Deps;
 use crate::error::ExecutionError;
+use crate::request::Request;
 use crate::runtime::applier::EventApplier;
 use crate::runtime::informer::Informer;
-use crate::runtime::queue::Queue;
-use crate::runtime::scheduler::Scheduler;
-use crate::runtime::task::Task;
-use crate::runtime::worker;
+use crate::runtime::job::Job;
+use crate::runtime::worker::Worker;
 use crate::types::{Batch, Event};
+
+/// How long the applier waits before reading the log again.
+// TODO(durability): a clock is a guess about when the log will hold something — the log should be able to
+// say it has an entry past a position. A follower taking over a partition has nobody appending locally to
+// tell it, so this interval is what its progress would depend on too.
+const READ_INTERVAL: Duration = Duration::from_millis(1);
 
 /// Owns the chain and keeps it running.
 ///
-/// Two things happen at once and neither waits for the other: requests are taken as they arrive, and the
-/// scheduler dispatches whatever is runnable. A dispatched task is given a worker of its own, so the
-/// commit it is waiting on never holds up the next request or the next dispatch — while the object it
-/// targets stays occupied, so nothing conflicting can slip in behind it (§5.3 supplementary constraint
-/// 3).
+/// Two kinds of loop share the runtime and neither waits for the other: the pool takes the jobs the
+/// scheduler hands out, and the applier catches the projection up with the log. Appending is what writes the
+/// projection — so a live change and a restart travel one route — and it is also where an object is given
+/// back, once the entry its task wrote is visible.
 pub(crate) struct Controller {
     deps: Deps,
-    applier: Arc<EventApplier>,
     informer: Arc<Informer>,
-    scheduler: Scheduler,
-    queue: Arc<Mutex<Queue>>,
-    wake: Arc<Notify>,
+    applier: EventApplier,
+    workers: usize,
 }
 
 impl Controller {
     pub(crate) fn new(
         deps: Deps,
-        applier: Arc<EventApplier>,
         informer: Arc<Informer>,
-        queue: Arc<Mutex<Queue>>,
-        wake: Arc<Notify>,
+        applier: EventApplier,
+        workers: usize,
     ) -> Self {
         Self {
             deps,
-            applier,
             informer,
-            scheduler: Scheduler::default(),
-            queue,
-            wake,
+            applier,
+            workers,
         }
     }
 
-    pub(crate) async fn run(
-        mut self,
-        mut requests: mpsc::UnboundedReceiver<Box<dyn Task>>,
-        mut shutdown: mpsc::UnboundedReceiver<()>,
-    ) {
-        if let Err(error) = self.bootstrap().await {
-            error!(%error, "the restart scan failed; continuing without it");
-        }
+    /// §5.3 item 3's restart path: replay the log into the projection, then raise the work a restart owes
+    /// every object it holds.
+    ///
+    /// The synthetic events are never written back — those objects are already durable — so all this does
+    /// is give each reconciler a look at what the log left behind: a counter that never reached its max
+    /// carries on from where it stopped.
+    pub(crate) async fn resync(&mut self) -> Result<(), ExecutionError> {
+        self.applier.replay().await?;
 
-        // Intake runs on its own so that a request is queued the moment it arrives, never behind work it
-        // has nothing to do with. It stops the dispatcher when it ends.
-        let informer = Arc::clone(&self.informer);
-        let (stop, mut stopping) = mpsc::unbounded_channel();
-        let intake = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = shutdown.recv() => break,
-                    task = requests.recv() => match task {
-                        Some(task) => informer.enqueue(task),
-                        None => break,
-                    },
-                }
-            }
-            let _ = stop.send(());
-        });
-
-        self.dispatch(&mut stopping).await;
-        let _ = intake.await;
-        info!("the engine runtime is stopping");
-    }
-
-    /// Ask the reconcilers to look at every object the projection holds. This is §5.3 item 3's restart
-    /// path: a synthetic Created event per object, handed to the informer and not written back — the
-    /// objects are already durable, so those events exist only to raise the work.
-    pub(crate) async fn bootstrap(&self) -> Result<(), ExecutionError> {
         let objects = self.deps.storage.list().await?;
         if objects.is_empty() {
             return Ok(());
@@ -95,45 +70,141 @@ impl Controller {
         Ok(())
     }
 
-    /// Dispatch runnable tasks until intake says the engine is stopping.
-    // TODO(shutdown): in-flight workers are abandoned when the runtime stops; waiting for their commits
-    // is what §5.3's commit-boundary constraint will need.
-    async fn dispatch(&mut self, stopping: &mut mpsc::UnboundedReceiver<()>) {
-        let (done, mut finished) = mpsc::unbounded_channel::<String>();
+    /// Start the runtime, and keep applying the log until it is told to stop.
+    ///
+    /// The pool and request intake run beside this loop rather than under it, so a request is queued the
+    /// moment it arrives and a job never delays the next dispatch. They all stop together: whichever notices
+    /// first tells the rest through `stopping`.
+    pub(crate) async fn run(
+        mut self,
+        requests: mpsc::UnboundedReceiver<Request>,
+        mut shutdown: mpsc::UnboundedReceiver<()>,
+        jobs: Receiver<Job>,
+    ) {
+        let (stop, mut stopping) = watch::channel(false);
+        let intake = tokio::spawn(receive_requests(
+            requests,
+            Arc::clone(&self.informer),
+            stop.clone(),
+            stopping.clone(),
+        ));
+        let workers: Vec<_> = (0..self.workers)
+            .map(|_| tokio::spawn(Worker::new(jobs.clone()).run(stopping.clone())))
+            .collect();
+
         loop {
-            tokio::select! {
-                _ = stopping.recv() => break,
-                // A worker that failed still gives its object back: the next change to that object
-                // retries the reconcile, whereas a task that failed forever would otherwise hold the
-                // object forever.
-                completed = finished.recv() => match completed {
-                    Some(name) => self.scheduler.release(&name),
-                    None => break,
-                },
-                _ = self.wake.notified() => {}
+            // Read the log whether or not anything appended locally: what the runtime owes its progress
+            // to is the log, not this process's own writes.
+            if let Err(error) = self.applier.apply().await {
+                crate::error::fatal(&error, "applying the log failed");
             }
-            self.dispatch_ready(&done);
+            tokio::select! {
+                // Every handle is gone, so nothing will ever ask for work again.
+                _ = shutdown.recv() => break,
+                // Intake ended for the same reason, one hop earlier.
+                _ = stopping.changed() => break,
+                _ = tokio::time::sleep(READ_INTERVAL) => {}
+            }
+        }
+
+        let _ = stop.send(true);
+        let _ = intake.await;
+        // An entry appended while this was stopping stays on the log unfolded; the next startup replays it.
+        for worker in workers {
+            let _ = worker.await;
+        }
+        info!("the engine runtime is stopping");
+    }
+}
+
+/// Take requests as they arrive and hand them to the informer, so a request never waits behind work it has
+/// nothing to do with, and so which reconciler answers it is decided in the one place that decides what a
+/// change means (§5.3 item 2).
+async fn receive_requests(
+    mut requests: mpsc::UnboundedReceiver<Request>,
+    informer: Arc<Informer>,
+    stop: watch::Sender<bool>,
+    mut stopping: watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            _ = stopping.changed() => break,
+            request = requests.recv() => match request {
+                Some(request) => informer.request(&request),
+                None => {
+                    let _ = stop.send(true);
+                    break;
+                }
+            },
         }
     }
+}
 
-    /// Pull everything the scheduler can run right now, and give each task a worker of its own.
-    fn dispatch_ready(&mut self, done: &mpsc::UnboundedSender<String>) {
-        loop {
-            let task = {
-                let mut queue = self.queue.lock().expect("the queue lock is never poisoned");
-                self.scheduler.dispatch(&mut queue)
-            };
-            let Some(task) = task else { return };
-            let name = task.name().to_string();
-            let deps = self.deps.clone();
-            let applier = Arc::clone(&self.applier);
-            let done = done.clone();
-            tokio::spawn(async move {
-                if let Err(error) = worker::run(task.as_ref(), &deps, &applier).await {
-                    error!(name = %name, %error, "the reconcile failed");
-                }
-                let _ = done.send(name);
-            });
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::counter::{Counter, CounterReconciler};
+    use crate::logstream::{InMemoryLogStream, LogStream};
+    use crate::runtime::Enqueuer;
+    use crate::runtime::scheduler::Scheduler;
+    use crate::storage::{InMemoryStorage, Storage};
+
+    /// A controller over seams the test can watch, plus the queue its jobs land in: raising work hands it to
+    /// the pool, so what a restart raised is what turns up there.
+    fn controller(
+        logstream: &Arc<dyn LogStream>,
+        storage: &Arc<dyn Storage>,
+    ) -> (Controller, Receiver<Job>) {
+        let deps = Deps::new(Arc::clone(storage));
+        let (scheduler, jobs) = Scheduler::new(deps.clone(), Arc::clone(logstream));
+        let informer = Arc::new(Informer::new(
+            vec![Arc::new(CounterReconciler)],
+            Enqueuer::new(Arc::clone(&scheduler)),
+        ));
+        let applier = EventApplier::new(
+            deps.clone(),
+            Arc::clone(logstream),
+            Arc::clone(&informer),
+            scheduler,
+        );
+        (Controller::new(deps, informer, applier, 1), jobs)
+    }
+
+    /// §5.3 item 3: a restart replays history for the projection's sake, and the work it owes comes from the
+    /// synthetic round — a task per change already on the log would be work for the past.
+    #[tokio::test]
+    async fn a_restart_raises_its_work_from_the_synthetic_round_alone() {
+        let logstream: Arc<dyn LogStream> = Arc::new(InMemoryLogStream::default());
+        let storage: Arc<dyn Storage> = Arc::new(InMemoryStorage::default());
+        let (mut controller, jobs) = controller(&logstream, &storage);
+        for value in 0..3 {
+            logstream
+                .append(&Batch::new(vec![Event::modified(Counter {
+                    name: "c".to_string(),
+                    value,
+                    max: 3,
+                })]))
+                .await
+                .expect("the append succeeds");
         }
+
+        controller.resync().await.expect("the resync succeeds");
+
+        assert_eq!(
+            storage.get("c").await.expect("the read succeeds"),
+            Some(Counter {
+                name: "c".to_string(),
+                value: 2,
+                max: 3
+            }),
+            "the projection is caught up with the log"
+        );
+        let raised = jobs.try_recv().expect("the synthetic round raised a task");
+        assert_eq!(raised.name(), "c");
+        assert!(
+            jobs.try_recv().is_err(),
+            "three replayed changes raise one task, not one each"
+        );
     }
 }

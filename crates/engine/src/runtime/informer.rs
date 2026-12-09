@@ -1,55 +1,45 @@
-use std::sync::{Arc, Mutex};
-
-use tokio::sync::Notify;
+use std::sync::Arc;
 
 use crate::reconcile::Reconciler;
-use crate::runtime::Task;
-use crate::runtime::queue::Queue;
+use crate::request::Request;
+use crate::runtime::Enqueuer;
 use crate::types::Batch;
 
-/// Tells the reconcilers what changed, and puts whatever they make of it in the queue.
+/// Tells the reconcilers what arrived. It carries no queue of its own: §5.3 gives the reconciler the job of
+/// writing its task into the queue, and what it is handed to do that with is the [`Enqueuer`].
 ///
-/// Enqueueing belongs here rather than to the controller because §5.3 gives the reconciler the job of
-/// writing its task into the queue — the informer is the reconciler's hand. It is also where a restart's
-/// synthetic events enter, so "does this concern me" is answered in exactly one place.
+/// Everything the chain acts on enters here — a committed change, a request from a caller, a restart's
+/// synthetic events — so "does this concern me" is answered in exactly one place no matter where it came
+/// from.
 pub(crate) struct Informer {
     reconcilers: Vec<Arc<dyn Reconciler>>,
-    queue: Arc<Mutex<Queue>>,
-    wake: Arc<Notify>,
+    enqueuer: Enqueuer,
 }
 
 impl Informer {
-    pub(crate) fn new(
-        reconcilers: Vec<Arc<dyn Reconciler>>,
-        queue: Arc<Mutex<Queue>>,
-        wake: Arc<Notify>,
-    ) -> Self {
+    pub(crate) fn new(reconcilers: Vec<Arc<dyn Reconciler>>, enqueuer: Enqueuer) -> Self {
         Self {
             reconcilers,
-            queue,
-            wake,
+            enqueuer,
         }
     }
 
-    /// Hand one committed batch to every reconciler, and enqueue each task they bind to it.
+    /// Hand one committed batch to every reconciler, in order.
     pub(crate) fn broadcast(&self, batch: &Batch) {
         for event in batch.events() {
             for reconciler in &self.reconcilers {
-                if let Some(task) = reconciler.changed(event) {
-                    self.enqueue(task);
-                }
+                reconciler.changed(event, &self.enqueuer);
             }
         }
     }
 
-    /// Put one task in the queue, and wake the scheduler — which may be idle, or busy dispatching
-    /// something else.
-    pub(crate) fn enqueue(&self, task: Box<dyn Task>) {
-        self.queue
-            .lock()
-            .expect("the queue lock is never poisoned")
-            .push(task);
-        self.wake.notify_one();
+    /// Hand one request to every reconciler, in order. A request is not a change — nothing has happened
+    /// yet, and §5.3 item 2 keeps it off the log — but it takes the same route through the reconcilers, so
+    /// which one answers a request is decided the way which one answers a change is.
+    pub(crate) fn request(&self, request: &Request) {
+        for reconciler in &self.reconcilers {
+            reconciler.requested(request, &self.enqueuer);
+        }
     }
 }
 
@@ -57,19 +47,43 @@ impl Informer {
 mod tests {
     use super::*;
 
+    use async_channel::Receiver;
+
     use crate::counter::{Counter, CounterReconciler};
+    use crate::create_request::CreateRequestReconciler;
+    use crate::deps::Deps;
+    use crate::logstream::InMemoryLogStream;
+    use crate::runtime::job::Job;
+    use crate::runtime::scheduler::Scheduler;
+    use crate::storage::InMemoryStorage;
     use crate::types::Event;
 
-    /// The informer is what puts a reconcile in the queue: nothing outside it has to know that a change
-    /// implies work.
+    /// An informer over seams nothing here reaches through, plus the queue the work it raises lands in.
+    fn informer() -> (Informer, Receiver<Job>) {
+        let (scheduler, jobs) = Scheduler::new(
+            Deps::new(Arc::new(InMemoryStorage::default())),
+            Arc::new(InMemoryLogStream::default()),
+        );
+        let informer = Informer::new(
+            vec![
+                Arc::new(CounterReconciler),
+                Arc::new(CreateRequestReconciler),
+            ],
+            Enqueuer::new(scheduler),
+        );
+        (informer, jobs)
+    }
+
+    /// The object a job was handed out for, which is what the reconciler's task turned into.
+    fn handed_out(jobs: &Receiver<Job>) -> Option<String> {
+        jobs.try_recv().ok().map(|job| job.name().to_string())
+    }
+
+    /// The informer is what turns an arrival into work: nothing outside it has to know that a change
+    /// implies a look.
     #[test]
     fn a_broadcast_change_reaches_the_queue() {
-        let queue = Arc::new(Mutex::new(Queue::default()));
-        let informer = Informer::new(
-            vec![Arc::new(CounterReconciler)],
-            Arc::clone(&queue),
-            Arc::new(Notify::new()),
-        );
+        let (informer, jobs) = informer();
         let counter = Counter {
             name: "c".to_string(),
             value: 1,
@@ -78,11 +92,33 @@ mod tests {
 
         informer.broadcast(&Batch::new(vec![Event::modified(counter)]));
 
-        let mut queue = queue.lock().expect("the queue lock is never poisoned");
-        let task = queue
-            .pull(|_| true)
-            .expect("the reconciler bound a task to the change");
-        assert_eq!(task.name(), "c");
-        assert!(queue.pull(|_| true).is_none(), "one change is one task");
+        assert_eq!(
+            handed_out(&jobs),
+            Some("c".to_string()),
+            "the reconciler queued a task for it"
+        );
+        assert!(
+            handed_out(&jobs).is_none(),
+            "one change is one task, and the reconciler that answers requests says nothing about it"
+        );
+    }
+
+    /// A request takes the same hop: the caller asks, and the reconciler that answers requests decides
+    /// what work that is. The other reconciler leaves it alone.
+    #[test]
+    fn a_request_reaches_the_queue_through_the_reconciler_that_answers_requests() {
+        let (informer, jobs) = informer();
+
+        informer.request(&Request::CreateCounter {
+            name: "c".to_string(),
+            max: 2,
+        });
+
+        assert_eq!(
+            handed_out(&jobs),
+            Some("c".to_string()),
+            "the request raised the task that answers it"
+        );
+        assert!(handed_out(&jobs).is_none(), "one request is one task");
     }
 }

@@ -1,111 +1,96 @@
 use std::sync::Arc;
 
-use tokio::sync::Mutex;
-use tracing::{debug, info};
+use tracing::debug;
 
+use crate::deps::Deps;
 use crate::error::ExecutionError;
 use crate::logstream::LogStream;
 use crate::runtime::informer::Informer;
-use crate::storage::Storage;
-use crate::types::{Batch, Event};
+use crate::runtime::scheduler::Scheduler;
+use crate::types::{Batch, ChangeKind};
 
-/// What a task writes through: the events a reconcile wants applied, and nothing else.
+/// §5.3 item 1's applier: what turns a durable entry into the object view, and — only once that has
+/// happened — hands the same events on.
 ///
-/// Deliberately not the chain's `EventApplier`. There is no transaction and no log here, so a task
-/// cannot commit even by accident — committing is the chain's decision, taken after the reconcile
-/// returns, because a boundary drawn inside the code that decides could make half a decision durable.
-#[derive(Default)]
-pub struct StagedEvents {
-    events: Vec<Event>,
-}
-
-impl StagedEvents {
-    pub fn apply(&mut self, event: Event) {
-        self.events.push(event);
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.events.is_empty()
-    }
-
-    pub(crate) fn into_events(self) -> Vec<Event> {
-        self.events
-    }
-}
-
-/// The chain's write path: the only thing that makes a reconcile durable, and the only thing that then
-/// tells the reconcilers about it (§5.3 item 1).
-///
-/// It appends the entry before committing the rows. A crash in between leaves an entry whose effect the
-/// next startup re-applies; the other order could leave a row that no entry records, which is state the
-/// log cannot explain.
+/// It owns the cursor, because how far the projection has been caught up is its own bookkeeping. Recovery
+/// (§5.3 item 3) is not a mode of this type: replaying history has nobody to inform, so it is a separate
+/// operation that writes the projection and says nothing.
 pub(crate) struct EventApplier {
+    deps: Deps,
     logstream: Arc<dyn LogStream>,
-    storage: Arc<dyn Storage>,
     informer: Arc<Informer>,
-    cursor: Mutex<u64>,
+    scheduler: Arc<Scheduler>,
+    /// The last log position applied to the projection. Positions count from 1, so 0 is "nothing yet".
+    cursor: u64,
 }
 
 impl EventApplier {
     pub(crate) fn new(
+        deps: Deps,
         logstream: Arc<dyn LogStream>,
-        storage: Arc<dyn Storage>,
         informer: Arc<Informer>,
+        scheduler: Arc<Scheduler>,
     ) -> Self {
         Self {
+            deps,
             logstream,
-            storage,
             informer,
-            cursor: Mutex::new(1),
+            scheduler,
+            cursor: 0,
         }
     }
 
-    /// Fold the whole log into the projection, and leave the cursor at its end.
+    /// §5.3 item 3's replay: catch the projection up with the log, and say nothing to the reconcilers.
     ///
-    /// §5.3 item 3 recovers the object view by replaying and only then synthesizes events for the
-    /// reconcilers, so the entries folded here are deliberately not delivered onwards: they already
-    /// happened, and re-delivering them would replay history instead of resuming it.
-    pub(crate) async fn replay(&self) -> Result<(), ExecutionError> {
-        let mut cursor = self.cursor.lock().await;
-        let mut entries = 0;
-        while let Some((position, batch)) = self.logstream.stream_read(*cursor).await? {
-            let mut txn = self.storage.begin();
-            for event in batch.events() {
-                txn.put(event.counter.clone());
-            }
-            txn.commit().await?;
-            *cursor = position + 1;
-            entries += 1;
+    /// Those changes are already durable, and a restart owes its work through the synthetic round raised
+    /// after this — handing the replayed entries on would raise work for changes that already happened.
+    pub(crate) async fn replay(&mut self) -> Result<(), ExecutionError> {
+        // Where the projection stopped is what keeps a restart from applying a log it already has.
+        self.cursor = self.deps.storage.cursor().await?;
+        while let Some((position, batch)) = self.next_entry().await? {
+            self.commit_entry(position, &batch).await?;
         }
-        info!(entries, "replayed the log into the projection");
         Ok(())
     }
 
-    /// Append the batch, commit its rows, then let the chain see it.
-    pub(crate) async fn commit(&self, events: Vec<Event>) -> Result<(), ExecutionError> {
-        let mut txn = self.storage.begin();
-        for event in &events {
-            txn.put(event.counter.clone());
+    /// §5.3 item 1: catch up with everything the log holds, handing each entry on — the projection first,
+    /// then the reconcilers, and only then the objects the entries' tasks still hold.
+    ///
+    /// The order carries the invariants. Committing first is what lets a task read the change that raised
+    /// it; releasing last is what keeps an object occupied until that change is visible, so no task can
+    /// read the row as it was before (§5.3 supplementary constraint 2).
+    pub(crate) async fn apply(&mut self) -> Result<(), ExecutionError> {
+        while let Some((position, batch)) = self.next_entry().await? {
+            self.commit_entry(position, &batch).await?;
+            self.informer.broadcast(&batch);
+            self.scheduler.applied(position);
         }
-        let batch = Batch::new(events);
-        let position = self.logstream.append(&batch).await?;
-        txn.commit().await?;
-        debug!(position, events = batch.events().len(), "committed a batch");
-        self.follow().await
+        Ok(())
     }
 
-    /// Deliver everything the log holds past the cursor, in order.
-    ///
-    /// Reading back what was just appended is what makes the log — rather than a value carried in
-    /// memory — the thing the engine reacts to, so a live commit and a restart reach the reconcilers by
-    /// one route. Concurrent commits each call this; the cursor lock keeps every entry delivered exactly
-    /// once and in log order.
-    async fn follow(&self) -> Result<(), ExecutionError> {
-        let mut cursor = self.cursor.lock().await;
-        while let Some((position, batch)) = self.logstream.stream_read(*cursor).await? {
-            self.informer.broadcast(&batch);
-            *cursor = position + 1;
+    /// The entry at the projection's next position, or `None` once the log holds nothing there.
+    async fn next_entry(&self) -> Result<Option<(u64, Batch)>, ExecutionError> {
+        self.logstream.stream_read(self.cursor + 1).await
+    }
+
+    /// Make one entry visible, and move the cursor with it: the rows and the position they came from land
+    /// in the same transaction, so the projection can never claim to have applied further than it has.
+    async fn commit_entry(&mut self, position: u64, batch: &Batch) -> Result<(), ExecutionError> {
+        let mut txn = self.deps.storage.begin();
+        for event in batch.events() {
+            match event.kind {
+                ChangeKind::Created => txn.create(event.counter.clone()),
+                ChangeKind::Modified => txn.update(event.counter.clone()),
+            }
         }
+        txn.advance(position);
+        txn.commit().await?;
+        self.cursor = position;
+        debug!(
+            position,
+            events = batch.events().len(),
+            "committed an entry"
+        );
         Ok(())
     }
 }
@@ -114,54 +99,188 @@ impl EventApplier {
 mod tests {
     use super::*;
 
-    use crate::counter::{Counter, CounterReconciler};
+    use async_channel::Receiver;
+
+    use crate::counter::{AdvanceCounter, Counter};
     use crate::logstream::InMemoryLogStream;
-    use crate::runtime::queue::Queue;
-    use crate::storage::InMemoryStorage;
+    use crate::runtime::Enqueuer;
+    use crate::runtime::Task;
+    use crate::runtime::job::Job;
+    use crate::runtime::scheduler::Scheduler;
+    use crate::storage::{InMemoryStorage, Storage};
+    use crate::types::Event;
 
-    /// A commit is visible three ways at once — in the log, in the projection, and to a reconciler — and
-    /// the last of those comes off the log rather than out of the commit call.
-    #[tokio::test]
-    async fn a_commit_lands_in_the_log_the_projection_and_the_queue() {
-        let logstream = Arc::new(InMemoryLogStream::default());
-        let storage = Arc::new(InMemoryStorage::default());
-        // The queue is shared with the informer, so it is a plain `std` lock rather than the async one
-        // this module uses for the cursor.
-        let queue = Arc::new(std::sync::Mutex::new(Queue::default()));
-        let informer = Arc::new(Informer::new(
-            vec![Arc::new(CounterReconciler)],
-            Arc::clone(&queue),
-            Arc::new(tokio::sync::Notify::new()),
-        ));
-        let applier = EventApplier::new(logstream.clone(), storage.clone(), informer);
-        let created = Counter {
-            name: "c".to_string(),
-            value: 0,
-            max: 1,
-        };
+    /// The chain's two seams, plus the scheduler over them and the queue its jobs land in: an object being
+    /// occupied is a job handed out for it, so a test watches the queue the pool would.
+    struct Seams {
+        logstream: Arc<dyn LogStream>,
+        storage: Arc<dyn Storage>,
+        scheduler: Arc<Scheduler>,
+        jobs: Receiver<Job>,
+    }
 
-        applier
-            .commit(vec![Event::created(created.clone())])
+    /// An applier wired to seams the test can watch, with no reconcilers: what these tests are about is the
+    /// projection and what the scheduler is owed, not the work an entry raises.
+    fn applier() -> (EventApplier, Seams) {
+        let logstream: Arc<dyn LogStream> = Arc::new(InMemoryLogStream::default());
+        let storage: Arc<dyn Storage> = Arc::new(InMemoryStorage::default());
+        let deps = Deps::new(Arc::clone(&storage));
+        let (scheduler, jobs) = Scheduler::new(deps.clone(), Arc::clone(&logstream));
+        let applier = EventApplier::new(
+            deps,
+            Arc::clone(&logstream),
+            Arc::new(Informer::new(
+                Vec::new(),
+                Enqueuer::new(Arc::clone(&scheduler)),
+            )),
+            Arc::clone(&scheduler),
+        );
+        (
+            applier,
+            Seams {
+                logstream,
+                storage,
+                scheduler,
+                jobs,
+            },
+        )
+    }
+
+    /// The shape a counter change raises.
+    fn change(name: &str) -> Box<dyn Task> {
+        Box::new(AdvanceCounter {
+            name: name.to_string(),
+        })
+    }
+
+    /// The object a job was handed out for, which is what the scheduler occupying one looks like.
+    fn handed_out(jobs: &Receiver<Job>) -> Option<String> {
+        jobs.try_recv().ok().map(|job| job.name().to_string())
+    }
+
+    fn counter(name: &str, value: u64, max: u64) -> Counter {
+        Counter {
+            name: name.to_string(),
+            value,
+            max,
+        }
+    }
+
+    async fn append(logstream: &Arc<dyn LogStream>, counter: Counter) {
+        logstream
+            .append(&Batch::new(vec![Event::modified(counter)]))
             .await
-            .expect("the commit succeeds");
+            .expect("the append succeeds");
+    }
 
+    /// The order §5.3's chain rests on: an entry is visible in the projection before the object its task
+    /// held is freed, so the task that takes the object next reads the change, not the state before it.
+    #[tokio::test]
+    async fn an_object_is_freed_only_after_its_change_is_visible() {
+        let (mut applier, seams) = applier();
+        // An executor is working on "c", and a second task for it is waiting for the object.
+        seams.scheduler.push(change("c"));
+        assert_eq!(
+            handed_out(&seams.jobs),
+            Some("c".to_string()),
+            "the first task takes the object"
+        );
+        seams.scheduler.push(change("c"));
         assert!(
-            logstream
-                .stream_read(1)
-                .await
-                .expect("the read succeeds")
-                .is_some(),
-            "the entry is at position 1"
+            handed_out(&seams.jobs).is_none(),
+            "the second task waits for the object"
+        );
+
+        // What that first task appended lands in the log, and applying it is what frees the object.
+        let landed = counter("c", 2, 3);
+        append(&seams.logstream, landed.clone()).await;
+        seams.scheduler.appended(1, "c");
+        applier.apply().await.expect("the apply succeeds");
+
+        assert_eq!(
+            seams.storage.get("c").await.expect("the read succeeds"),
+            Some(landed)
         );
         assert_eq!(
-            storage.get("c").await.expect("the read succeeds"),
-            Some(created)
+            seams.storage.cursor().await.expect("the read succeeds"),
+            1,
+            "the projection knows how far it has applied"
         );
-        let task = queue
-            .lock()
-            .expect("the queue lock is never poisoned")
-            .pull(|_| true)
-            .expect("the change reached the reconciler");
-        assert_eq!(task.name(), "c");
+        assert_eq!(
+            handed_out(&seams.jobs),
+            Some("c".to_string()),
+            "the object is free once its change is visible"
+        );
+    }
+
+    /// What an entry owes is the object its writer held, so an entry naming a different object neither
+    /// frees that one — it belongs to another task — nor leaves its own writer occupied forever.
+    #[tokio::test]
+    async fn applying_frees_the_object_the_entrys_writer_held() {
+        let (mut applier, seams) = applier();
+        // Two executors are working, holding different objects.
+        seams.scheduler.push(change("c"));
+        seams.scheduler.push(change("other"));
+        assert!(handed_out(&seams.jobs).is_some());
+        assert!(handed_out(&seams.jobs).is_some());
+
+        // The one holding "c" appends an entry that names "other".
+        append(&seams.logstream, counter("other", 1, 2)).await;
+        seams.scheduler.appended(1, "c");
+        applier.apply().await.expect("the apply succeeds");
+
+        seams.scheduler.push(change("c"));
+        assert!(
+            handed_out(&seams.jobs).is_some(),
+            "the entry's writer is done with the object it held"
+        );
+        seams.scheduler.push(change("other"));
+        assert!(
+            handed_out(&seams.jobs).is_none(),
+            "an entry naming another object must not free the task that holds it"
+        );
+    }
+
+    /// The cursor is what keeps an apply from repeating: a second pass over a log that has not grown writes
+    /// nothing and raises nothing.
+    #[tokio::test]
+    async fn applying_again_applies_nothing() {
+        let (mut applier, seams) = applier();
+        append(&seams.logstream, counter("c", 1, 2)).await;
+
+        applier.apply().await.expect("the apply succeeds");
+        assert_eq!(
+            seams.storage.cursor().await.expect("the read succeeds"),
+            1,
+            "the entry is applied once"
+        );
+
+        applier.apply().await.expect("the apply succeeds");
+        assert_eq!(
+            seams.storage.cursor().await.expect("the read succeeds"),
+            1,
+            "a log that has not grown applies nothing more"
+        );
+    }
+
+    /// §5.3 item 3: replaying history is not the applier's business, so it stops at the projection and never
+    /// touches the scheduler.
+    #[tokio::test]
+    async fn replaying_a_log_frees_nothing_and_raises_nothing() {
+        let (mut applier, seams) = applier();
+        append(&seams.logstream, counter("c", 1, 2)).await;
+
+        applier.replay().await.expect("the replay succeeds");
+
+        assert_eq!(
+            seams.storage.cursor().await.expect("the read succeeds"),
+            1,
+            "the projection is caught up with the log"
+        );
+        seams.scheduler.push(change("c"));
+        assert!(
+            handed_out(&seams.jobs).is_some(),
+            "nothing was occupied, so nothing had to be freed"
+        );
     }
 }

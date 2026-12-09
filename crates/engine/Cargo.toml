@@ -5,10 +5,14 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+# The executor pool's queue. Tokio's channels are not multi-consumer — mpsc takes one receiver, broadcast
+# gives every receiver everything — so the pool shares this one instead, and a job goes to exactly one slot.
+async-channel.workspace = true
 async-trait.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+# The applier polls the log; a log backend that can say when it has an entry replaces the timer, not tokio.
+tokio = { workspace = true, features = ["time"] }
 tracing.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["time"] }
+tracing-subscriber.workspace = true

@@ -1,94 +1,238 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard};
 
+use async_channel::{Receiver, Sender};
+
+use crate::deps::Deps;
+use crate::logstream::LogStream;
 use crate::runtime::Task;
-use crate::runtime::queue::Queue;
+use crate::runtime::job::{self, Job};
 
-/// Decides what may run at once. §5.3 requires that conflicting tasks never run concurrently, so a task
-/// holds its object from dispatch until its commit has landed.
+/// The scheduling side of the chain: what is waiting, what is occupied, what an appended entry still owes,
+/// and the queue of work that may run right now.
 ///
-/// v1's conflict key is the target object's name, which is all a one-object task needs; a task touching
-/// several objects will make the key the set of objects it touches.
-#[derive(Default)]
+/// One instance is shared by every loop — request intake, the executors, the applier — which is what lets an
+/// object stay occupied from the moment an executor takes it until the entry it wrote comes back out of the
+/// log. §5.3 asks for both halves of that: conflicting tasks never run concurrently (supplementary
+/// constraint 2), and while a task waits for its commit the executor is given up but the object is not
+/// (supplementary constraint 3).
+///
+/// The state sits behind one lock because dispatch reads the waiting tasks and the occupied objects
+/// together. No guard is ever held across an await: a lock covers one look at the state. Deciding that a
+/// task may run and handing it to the pool are the same act, so nothing has to ask this type for work.
 pub(crate) struct Scheduler {
+    state: Mutex<State>,
+    /// Jobs that may run now, taken from the other end by the pool.
+    runnable: Sender<Job>,
+    deps: Deps,
+    logstream: Arc<dyn LogStream>,
+}
+
+/// What the scheduler is tracking, all of it under one lock.
+#[derive(Default)]
+struct State {
+    /// Tasks waiting to run, in arrival order. Arrival order is what makes progress reproducible: the same
+    /// log and the same requests always produce the same sequence.
+    pending: VecDeque<Box<dyn Task>>,
+    /// The objects tasks hold right now.
     running: HashSet<String>,
+    /// What an appended entry still owes: the object its writer holds until that entry has been applied.
+    /// Keyed by position rather than by object, because what has to come back is the object the task held —
+    /// not necessarily the one the events it wrote name.
+    owed: HashMap<u64, String>,
 }
 
 impl Scheduler {
-    /// Take the oldest queued task whose object is free, and occupy that object. `None` means everything
-    /// queued conflicts with something already running, so the caller has nothing to do but wait.
-    pub(crate) fn dispatch(&mut self, queue: &mut Queue) -> Option<Box<dyn Task>> {
-        let running = &self.running;
-        let task = queue.pull(|task| !running.contains(task.name()))?;
+    /// A scheduler and the queue its jobs land in. Both come out of here because how work is handed out is
+    /// this type's business: the pool gets the queue, and whoever built the scheduler keeps nothing of it.
+    pub(crate) fn new(deps: Deps, logstream: Arc<dyn LogStream>) -> (Arc<Self>, Receiver<Job>) {
+        let (runnable, jobs) = async_channel::unbounded();
+        let scheduler = Arc::new(Self {
+            state: Mutex::new(State::default()),
+            runnable,
+            deps,
+            logstream,
+        });
+        (scheduler, jobs)
+    }
+
+    /// Put a task in the queue. Nothing is occupied yet: whether it can run is what [`assign`](Self::assign)
+    /// decides.
+    pub(crate) fn push(self: &Arc<Self>, task: Box<dyn Task>) {
+        self.lock().pending.push_back(task);
+        self.assign();
+    }
+
+    /// An entry is durable at `position`, written by a task holding `name`: the object stays occupied until
+    /// that entry has been applied.
+    ///
+    /// Nothing is handed out here: the writer still holds its object, so this made nothing runnable.
+    pub(crate) fn appended(&self, position: u64, name: &str) {
+        self.lock().owed.insert(position, name.to_string());
+    }
+
+    /// The entry at `position` is visible in the projection, so the task that wrote it is done with the
+    /// object it held — which may be what another task was waiting for.
+    pub(crate) fn applied(self: &Arc<Self>, position: u64) {
+        if self.lock().applied(position) {
+            self.assign();
+        }
+    }
+
+    /// Give an object back with no entry to wait for: the task wrote nothing, or failed.
+    pub(crate) fn release(self: &Arc<Self>, name: &str) {
+        if self.lock().release(name) {
+            self.assign();
+        }
+    }
+
+    /// Bind every task that can run now into a job and hand it to the pool.
+    ///
+    /// Occupying an object and handing its task out are one step, and it happens while nothing else can
+    /// dispatch: that is what keeps a second task for the same object from getting out before the first
+    /// one's commit has landed.
+    fn assign(self: &Arc<Self>) {
+        loop {
+            let Some(task) = self.lock().dispatch() else {
+                return;
+            };
+            let job = job::bind(&self.deps, &self.logstream, self, task);
+            // An unbounded queue only refuses a job by being closed, and that means the runtime is on its
+            // way down: what never ran is on the log for the next startup to replay.
+            if self.runnable.try_send(job).is_err() {
+                return;
+            }
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .expect("the scheduler lock is never poisoned")
+    }
+}
+
+impl State {
+    /// Take the oldest task whose object is free, occupying that object. `None` means everything queued
+    /// conflicts with something already running.
+    fn dispatch(&mut self) -> Option<Box<dyn Task>> {
+        // A refused task keeps its place, so nothing overtakes it past a conflict still being resolved.
+        let free = self
+            .pending
+            .iter()
+            .position(|task| !self.running.contains(task.name()))?;
+        let task = self
+            .pending
+            .remove(free)
+            .expect("the index came from this queue");
         self.running.insert(task.name().to_string());
         Some(task)
     }
 
-    /// Give the object back. A task keeps it across its append and its commit, the window §5.3 says the
-    /// occupancy has to survive even while the scheduler is running other tasks.
-    pub(crate) fn release(&mut self, name: &str) {
-        self.running.remove(name);
+    /// Give an object back. `false` means it was not occupied, so nothing became runnable.
+    fn release(&mut self, name: &str) -> bool {
+        self.running.remove(name)
+    }
+
+    /// Give back the object the entry at `position` owes. `false` means it owed nothing, so nothing became
+    /// runnable.
+    fn applied(&mut self, position: u64) -> bool {
+        match self.owed.remove(&position) {
+            Some(name) => self.running.remove(&name),
+            None => false,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::counter::{Counter, CounterReconciler};
-    use crate::reconcile::Reconciler;
-    use crate::runtime::Task;
-    use crate::runtime::queue::Queue;
-    use crate::types::Event;
+    use async_channel::Receiver;
 
-    use super::Scheduler;
+    use crate::counter::AdvanceCounter;
+    use crate::logstream::InMemoryLogStream;
+    use crate::storage::InMemoryStorage;
 
-    /// A task for `name`, raised the way the chain raises it: through the reconciler that watches the
-    /// object.
+    use super::*;
+
+    /// A task for `name`, the shape a counter change raises.
     fn change(name: &str) -> Box<dyn Task> {
-        let event = Event::modified(Counter {
+        Box::new(AdvanceCounter {
             name: name.to_string(),
-            value: 1,
-            max: 2,
-        });
-        CounterReconciler
-            .changed(&event)
-            .expect("a counter change is always of interest")
+        })
+    }
+
+    /// A scheduler over seams the test never reaches through, and the queue it hands jobs to.
+    fn scheduler() -> (Arc<Scheduler>, Receiver<Job>) {
+        Scheduler::new(
+            Deps::new(Arc::new(InMemoryStorage::default())),
+            Arc::new(InMemoryLogStream::default()),
+        )
+    }
+
+    /// What the scheduler handed out, by the object its job runs for.
+    fn handed_out(jobs: &Receiver<Job>) -> Option<String> {
+        jobs.try_recv().ok().map(|job| job.name().to_string())
     }
 
     /// §5.3's exclusion rule: a task whose object is occupied must wait, even at the head of the queue
     /// while a later task could run.
     #[test]
     fn a_conflicting_task_waits_until_its_object_is_released() {
-        let mut queue = Queue::default();
-        let mut scheduler = Scheduler::default();
-        queue.push(change("c"));
+        let (scheduler, jobs) = scheduler();
+        scheduler.push(change("c"));
 
-        assert_eq!(
-            scheduler
-                .dispatch(&mut queue)
-                .map(|task| task.name().to_string()),
-            Some("c".to_string())
-        );
+        assert_eq!(handed_out(&jobs), Some("c".to_string()));
 
-        queue.push(change("c"));
-        queue.push(change("other"));
+        scheduler.push(change("c"));
+        scheduler.push(change("other"));
         assert_eq!(
-            scheduler
-                .dispatch(&mut queue)
-                .map(|task| task.name().to_string()),
+            handed_out(&jobs),
             Some("other".to_string()),
             "a task blocked on a running object must not hold up an unrelated one"
         );
         assert!(
-            scheduler.dispatch(&mut queue).is_none(),
+            handed_out(&jobs).is_none(),
             "the remaining task conflicts with the object still running"
         );
 
         scheduler.release("c");
         assert_eq!(
-            scheduler
-                .dispatch(&mut queue)
-                .map(|task| task.name().to_string()),
+            handed_out(&jobs),
             Some("c".to_string()),
             "releasing the object makes its task dispatchable again"
         );
+    }
+
+    /// §5.3 supplementary constraint 3: the executor is given up while the commit is on its way, the object
+    /// is not — so what a task wrote keeps it occupied until the applier has applied that entry.
+    #[test]
+    fn a_task_holds_its_object_until_the_entry_it_wrote_is_applied() {
+        let (scheduler, jobs) = scheduler();
+        scheduler.push(change("c"));
+        assert_eq!(handed_out(&jobs), Some("c".to_string()));
+
+        scheduler.appended(1, "c");
+        scheduler.push(change("c"));
+        assert!(
+            handed_out(&jobs).is_none(),
+            "an entry that is durable but not yet visible still holds the object"
+        );
+
+        scheduler.applied(1);
+        assert_eq!(handed_out(&jobs), Some("c".to_string()));
+    }
+
+    /// An entry nothing owes frees nothing: a position that was never appended for must not hand back an
+    /// object another task is still holding.
+    #[test]
+    fn an_entry_nothing_owes_gives_no_object_back() {
+        let (scheduler, jobs) = scheduler();
+        scheduler.push(change("c"));
+        assert!(handed_out(&jobs).is_some());
+
+        scheduler.applied(7);
+
+        scheduler.push(change("c"));
+        assert!(handed_out(&jobs).is_none(), "the occupant keeps the object");
     }
 }
