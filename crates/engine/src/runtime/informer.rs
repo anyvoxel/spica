@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use crate::error::ExecutionError;
 use crate::reconcile::Reconciler;
 use crate::request::Request;
 use crate::runtime::Enqueuer;
@@ -33,13 +34,21 @@ impl Informer {
         }
     }
 
-    /// Hand one request to every reconciler, in order. A request is not a change — nothing has happened
-    /// yet, and §5.3 item 2 keeps it off the log — but it takes the same route through the reconcilers, so
-    /// which one answers a request is decided the way which one answers a change is.
+    /// Hand one request to every reconciler, in order, until one takes it. A request is not a change —
+    /// nothing has happened yet, and §5.3 item 2 keeps it off the log — but it takes the same route through
+    /// the reconcilers, so which one answers a request is decided the way which one answers a change is.
+    ///
+    /// A request nobody takes is still answered: the reply it carries is all the caller will ever hear, and
+    /// silence would look like a hung engine.
     pub(crate) fn request(&self, request: &Request) {
         for reconciler in &self.reconcilers {
-            reconciler.requested(request, &self.enqueuer);
+            if reconciler.requested(request, &self.enqueuer) {
+                return;
+            }
         }
+        request.reject(ExecutionError::InvalidRequest(
+            "no reconciler answers this request".to_string(),
+        ));
     }
 }
 
@@ -49,76 +58,107 @@ mod tests {
 
     use async_channel::Receiver;
 
-    use crate::counter::{Counter, CounterReconciler};
-    use crate::create_request::CreateRequestReconciler;
     use crate::deps::Deps;
+    use crate::flow::FlowReconciler;
     use crate::logstream::InMemoryLogStream;
+    use crate::object::{ObjectKey, ObjectName};
+    use crate::runtime::Reply;
     use crate::runtime::job::Job;
     use crate::runtime::scheduler::Scheduler;
     use crate::storage::InMemoryStorage;
+    use crate::testing::{RaisesTasks, flow, flow_key};
     use crate::types::Event;
 
     /// An informer over seams nothing here reaches through, plus the queue the work it raises lands in.
-    fn informer() -> (Informer, Receiver<Job>) {
+    fn informer(reconcilers: Vec<Arc<dyn Reconciler>>) -> (Informer, Receiver<Job>) {
         let (scheduler, jobs) = Scheduler::new(
             Deps::new(Arc::new(InMemoryStorage::default())),
             Arc::new(InMemoryLogStream::default()),
         );
-        let informer = Informer::new(
-            vec![
-                Arc::new(CounterReconciler),
-                Arc::new(CreateRequestReconciler),
-            ],
-            Enqueuer::new(scheduler),
-        );
+        let informer = Informer::new(reconcilers, Enqueuer::new(scheduler));
         (informer, jobs)
     }
 
     /// The object a job was handed out for, which is what the reconciler's task turned into.
-    fn handed_out(jobs: &Receiver<Job>) -> Option<String> {
-        jobs.try_recv().ok().map(|job| job.name().to_string())
+    fn handed_out(jobs: &Receiver<Job>) -> Option<ObjectKey> {
+        jobs.try_recv().ok().map(|job| job.key().clone())
     }
 
     /// The informer is what turns an arrival into work: nothing outside it has to know that a change
     /// implies a look.
     #[test]
     fn a_broadcast_change_reaches_the_queue() {
-        let (informer, jobs) = informer();
-        let counter = Counter {
-            name: "c".to_string(),
-            value: 1,
-            max: 2,
-        };
+        let (informer, jobs) = informer(vec![Arc::new(RaisesTasks)]);
 
-        informer.broadcast(&Batch::new(vec![Event::modified(counter)]));
+        informer.broadcast(&Batch::new(vec![Event::modified(flow("c", 1))]));
 
         assert_eq!(
             handed_out(&jobs),
-            Some("c".to_string()),
+            Some(flow_key("c")),
             "the reconciler queued a task for it"
         );
-        assert!(
-            handed_out(&jobs).is_none(),
-            "one change is one task, and the reconciler that answers requests says nothing about it"
-        );
+        assert!(handed_out(&jobs).is_none(), "one change is one task");
     }
 
     /// A request takes the same hop: the caller asks, and the reconciler that answers requests decides
-    /// what work that is. The other reconciler leaves it alone.
+    /// what work that is.
     #[test]
-    fn a_request_reaches_the_queue_through_the_reconciler_that_answers_requests() {
-        let (informer, jobs) = informer();
+    fn a_create_flow_request_reaches_the_queue_through_its_reconciler() {
+        let (informer, jobs) = informer(vec![Arc::new(FlowReconciler)]);
+        let (reply, _answer) = Reply::channel();
 
-        informer.request(&Request::CreateCounter {
-            name: "c".to_string(),
-            max: 2,
+        informer.request(&Request::CreateFlow {
+            name: ObjectName::new("c").expect("the name is valid"),
+            definition: "{}".to_string(),
+            reply,
         });
 
         assert_eq!(
             handed_out(&jobs),
-            Some("c".to_string()),
+            Some(flow_key("c")),
             "the request raised the task that answers it"
         );
         assert!(handed_out(&jobs).is_none(), "one request is one task");
+    }
+
+    /// A publish targets the flow rather than a version, which is what queues it behind other work on the
+    /// same flow instead of running beside it.
+    #[test]
+    fn a_publish_request_reaches_the_queue_under_the_flows_key() {
+        let (informer, jobs) = informer(vec![Arc::new(FlowReconciler)]);
+        let (reply, _answer) = Reply::channel();
+
+        informer.request(&Request::PublishFlowVersion {
+            flow: ObjectName::new("c").expect("the name is valid"),
+            definition: "{}".to_string(),
+            reply,
+        });
+
+        assert_eq!(
+            handed_out(&jobs),
+            Some(flow_key("c")),
+            "the publish is serialized by its flow's key"
+        );
+        assert!(handed_out(&jobs).is_none(), "one request is one task");
+    }
+
+    /// A request no reconciler takes is refused rather than left hanging: the caller waits on this answer,
+    /// and nothing else will ever come.
+    #[tokio::test]
+    async fn an_unclaimed_request_is_refused() {
+        let (informer, _jobs) = informer(vec![Arc::new(RaisesTasks)]);
+        let (reply, answer) = Reply::channel();
+
+        informer.request(&Request::CreateFlow {
+            name: ObjectName::new("c").expect("the name is valid"),
+            definition: "{}".to_string(),
+            reply,
+        });
+
+        let error = answer
+            .await
+            .expect("the informer answered")
+            .expect_err("nobody took the request");
+        assert!(matches!(error, ExecutionError::InvalidRequest(_)));
     }
 }

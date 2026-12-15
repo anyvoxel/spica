@@ -13,6 +13,7 @@ thiserror.workspace = true
 # The applier polls the log; a log backend that can say when it has an entry replaces the timer, not tokio.
 tokio = { workspace = true, features = ["time"] }
 tracing.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 tracing-subscriber.workspace = true

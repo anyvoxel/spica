@@ -1,4 +1,4 @@
-use crate::counter::Counter;
+use crate::object::Object;
 
 /// Whether an event brought its object into existence or updated a row that already existed. Folding
 /// treats both as an upsert; the distinction is what a reconciler sees, and what a restart's
@@ -14,21 +14,21 @@ pub enum ChangeKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Event {
     pub kind: ChangeKind,
-    pub counter: Counter,
+    pub object: Object,
 }
 
 impl Event {
-    pub fn created(counter: Counter) -> Self {
+    pub fn created(object: impl Into<Object>) -> Self {
         Self {
             kind: ChangeKind::Created,
-            counter,
+            object: object.into(),
         }
     }
 
-    pub fn modified(counter: Counter) -> Self {
+    pub fn modified(object: impl Into<Object>) -> Self {
         Self {
             kind: ChangeKind::Modified,
-            counter,
+            object: object.into(),
         }
     }
 }

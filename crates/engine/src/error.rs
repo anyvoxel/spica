@@ -11,6 +11,18 @@ pub enum ExecutionError {
     /// The runtime task is gone, so a request can no longer be queued.
     #[error("the engine runtime has stopped")]
     Stopped,
+    /// A request was refused before it could enter the chain: nothing was appended for it, and
+    /// nothing will be.
+    #[error("the request is invalid: {0}")]
+    InvalidRequest(String),
+    /// The object a request names is already there, so the request was refused and nothing was
+    /// appended for it.
+    #[error("the object {0} already exists")]
+    AlreadyExists(String),
+    /// The object a request names is not there, so the request was refused and nothing was appended
+    /// for it.
+    #[error("the object {0} does not exist")]
+    NotFound(String),
 }
 
 /// The end of the road for a failure the chain cannot carry on past: the log would not take a write, or
