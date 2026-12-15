@@ -5,6 +5,7 @@ use async_channel::{Receiver, Sender};
 
 use crate::deps::Deps;
 use crate::logstream::LogStream;
+use crate::object::ObjectKey;
 use crate::runtime::Task;
 use crate::runtime::job::{self, Job};
 
@@ -20,6 +21,25 @@ use crate::runtime::job::{self, Job};
 /// The state sits behind one lock because dispatch reads the waiting tasks and the occupied objects
 /// together. No guard is ever held across an await: a lock covers one look at the state. Deciding that a
 /// task may run and handing it to the pool are the same act, so nothing has to ask this type for work.
+///
+/// # Responsibilities
+///
+/// - **Exclusion** — a task runs only when the lock it needs conflicts with nothing held. What a conflict
+///   spans (an exact object today; ranges or levels later) is this type's to define.
+/// - **Suspension, never dropping** — an unrunnable task waits for a lock, or after a retryable failure
+///   waits to retry; any other failure ends it. A retry-waiting task holds no lock, or nothing could
+///   change the object beneath it.
+/// - **Waking** — a released lock, a due time, or a change to the object, which cuts a retry wait short
+///   because the next attempt may now succeed.
+/// - **Occupancy** — an object is held from the lock grant until the entry its task wrote becomes visible:
+///   durable is not yet visible.
+/// - **Reproducibility** — the same log and the same requests dispatch in the same order.
+///
+/// # Boundaries
+///
+/// Mechanism only, so no ASL semantics live here: ASL-level delay (Wait, retry intervals) is driven by a
+/// separate component, and this retry wait is engine mechanics that emits no event. The applier writes the
+/// projection, the log is the source of truth, and executors run tasks without understanding their types.
 pub(crate) struct Scheduler {
     state: Mutex<State>,
     /// Jobs that may run now, taken from the other end by the pool.
@@ -35,11 +55,11 @@ struct State {
     /// log and the same requests always produce the same sequence.
     pending: VecDeque<Box<dyn Task>>,
     /// The objects tasks hold right now.
-    running: HashSet<String>,
+    running: HashSet<ObjectKey>,
     /// What an appended entry still owes: the object its writer holds until that entry has been applied.
     /// Keyed by position rather than by object, because what has to come back is the object the task held —
     /// not necessarily the one the events it wrote name.
-    owed: HashMap<u64, String>,
+    owed: HashMap<u64, ObjectKey>,
 }
 
 impl Scheduler {
@@ -63,12 +83,12 @@ impl Scheduler {
         self.assign();
     }
 
-    /// An entry is durable at `position`, written by a task holding `name`: the object stays occupied until
+    /// An entry is durable at `position`, written by a task holding `key`: the object stays occupied until
     /// that entry has been applied.
     ///
     /// Nothing is handed out here: the writer still holds its object, so this made nothing runnable.
-    pub(crate) fn appended(&self, position: u64, name: &str) {
-        self.lock().owed.insert(position, name.to_string());
+    pub(crate) fn appended(&self, position: u64, key: &ObjectKey) {
+        self.lock().owed.insert(position, key.clone());
     }
 
     /// The entry at `position` is visible in the projection, so the task that wrote it is done with the
@@ -80,8 +100,8 @@ impl Scheduler {
     }
 
     /// Give an object back with no entry to wait for: the task wrote nothing, or failed.
-    pub(crate) fn release(self: &Arc<Self>, name: &str) {
-        if self.lock().release(name) {
+    pub(crate) fn release(self: &Arc<Self>, key: &ObjectKey) {
+        if self.lock().release(key) {
             self.assign();
         }
     }
@@ -120,25 +140,25 @@ impl State {
         let free = self
             .pending
             .iter()
-            .position(|task| !self.running.contains(task.name()))?;
+            .position(|task| !self.running.contains(task.key()))?;
         let task = self
             .pending
             .remove(free)
             .expect("the index came from this queue");
-        self.running.insert(task.name().to_string());
+        self.running.insert(task.key().clone());
         Some(task)
     }
 
     /// Give an object back. `false` means it was not occupied, so nothing became runnable.
-    fn release(&mut self, name: &str) -> bool {
-        self.running.remove(name)
+    fn release(&mut self, key: &ObjectKey) -> bool {
+        self.running.remove(key)
     }
 
     /// Give back the object the entry at `position` owes. `false` means it owed nothing, so nothing became
     /// runnable.
     fn applied(&mut self, position: u64) -> bool {
         match self.owed.remove(&position) {
-            Some(name) => self.running.remove(&name),
+            Some(key) => self.running.remove(&key),
             None => false,
         }
     }
@@ -148,17 +168,15 @@ impl State {
 mod tests {
     use async_channel::Receiver;
 
-    use crate::counter::AdvanceCounter;
     use crate::logstream::InMemoryLogStream;
     use crate::storage::InMemoryStorage;
+    use crate::testing::{NoopTask, flow_key};
 
     use super::*;
 
-    /// A task for `name`, the shape a counter change raises.
+    /// A task for the Flow named `name`, the shape any change to one raises.
     fn change(name: &str) -> Box<dyn Task> {
-        Box::new(AdvanceCounter {
-            name: name.to_string(),
-        })
+        Box::new(NoopTask::new(flow_key(name)))
     }
 
     /// A scheduler over seams the test never reaches through, and the queue it hands jobs to.
@@ -170,8 +188,8 @@ mod tests {
     }
 
     /// What the scheduler handed out, by the object its job runs for.
-    fn handed_out(jobs: &Receiver<Job>) -> Option<String> {
-        jobs.try_recv().ok().map(|job| job.name().to_string())
+    fn handed_out(jobs: &Receiver<Job>) -> Option<ObjectKey> {
+        jobs.try_recv().ok().map(|job| job.key().clone())
     }
 
     /// §5.3's exclusion rule: a task whose object is occupied must wait, even at the head of the queue
@@ -181,13 +199,13 @@ mod tests {
         let (scheduler, jobs) = scheduler();
         scheduler.push(change("c"));
 
-        assert_eq!(handed_out(&jobs), Some("c".to_string()));
+        assert_eq!(handed_out(&jobs), Some(flow_key("c")));
 
         scheduler.push(change("c"));
         scheduler.push(change("other"));
         assert_eq!(
             handed_out(&jobs),
-            Some("other".to_string()),
+            Some(flow_key("other")),
             "a task blocked on a running object must not hold up an unrelated one"
         );
         assert!(
@@ -195,10 +213,10 @@ mod tests {
             "the remaining task conflicts with the object still running"
         );
 
-        scheduler.release("c");
+        scheduler.release(&flow_key("c"));
         assert_eq!(
             handed_out(&jobs),
-            Some("c".to_string()),
+            Some(flow_key("c")),
             "releasing the object makes its task dispatchable again"
         );
     }
@@ -209,9 +227,9 @@ mod tests {
     fn a_task_holds_its_object_until_the_entry_it_wrote_is_applied() {
         let (scheduler, jobs) = scheduler();
         scheduler.push(change("c"));
-        assert_eq!(handed_out(&jobs), Some("c".to_string()));
+        assert_eq!(handed_out(&jobs), Some(flow_key("c")));
 
-        scheduler.appended(1, "c");
+        scheduler.appended(1, &flow_key("c"));
         scheduler.push(change("c"));
         assert!(
             handed_out(&jobs).is_none(),
@@ -219,7 +237,7 @@ mod tests {
         );
 
         scheduler.applied(1);
-        assert_eq!(handed_out(&jobs), Some("c".to_string()));
+        assert_eq!(handed_out(&jobs), Some(flow_key("c")));
     }
 
     /// An entry nothing owes frees nothing: a position that was never appended for must not hand back an

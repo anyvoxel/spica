@@ -32,7 +32,7 @@ impl Worker {
             };
             // Name it here, because nothing else ties a slot to what occupies it: a job that hangs has said
             // nothing of its own yet, and this is the only line that says which slot went quiet.
-            debug!(name = job.name(), "took a job");
+            debug!(key = %job.key(), "took a job");
             job.run().await;
         }
     }

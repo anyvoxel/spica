@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -54,14 +55,24 @@ impl Controller {
     /// The synthetic events are never written back — those objects are already durable — so all this does
     /// is give each reconciler a look at what the log left behind: a counter that never reached its max
     /// carries on from where it stopped.
+    ///
+    /// Flows are scanned before versions so the round keeps the order a replay produced: a Flow's address
+    /// sorts before every version's, which is what the projection used to yield in one pass.
     pub(crate) async fn resync(&mut self) -> Result<(), ExecutionError> {
         self.applier.replay().await?;
 
-        let objects = self.deps.storage.list().await?;
-        if objects.is_empty() {
+        let flows = self.deps.storage.list_flows().await?;
+        let versions = self.deps.storage.list_flow_versions().await?;
+        if flows.is_empty() && versions.is_empty() {
             return Ok(());
         }
-        let synthetic = Batch::new(objects.into_iter().map(Event::created).collect());
+        let synthetic = Batch::new(
+            flows
+                .into_iter()
+                .map(Event::created)
+                .chain(versions.into_iter().map(Event::created))
+                .collect(),
+        );
         info!(
             objects = synthetic.events().len(),
             "resumed from the projection"
@@ -82,12 +93,7 @@ impl Controller {
         jobs: Receiver<Job>,
     ) {
         let (stop, mut stopping) = watch::channel(false);
-        let intake = tokio::spawn(receive_requests(
-            requests,
-            Arc::clone(&self.informer),
-            stop.clone(),
-            stopping.clone(),
-        ));
+        let intake = tokio::spawn(self.receive_requests(requests, stop.clone(), stopping.clone()));
         let workers: Vec<_> = (0..self.workers)
             .map(|_| tokio::spawn(Worker::new(jobs.clone()).run(stopping.clone())))
             .collect();
@@ -115,27 +121,33 @@ impl Controller {
         }
         info!("the engine runtime is stopping");
     }
-}
 
-/// Take requests as they arrive and hand them to the informer, so a request never waits behind work it has
-/// nothing to do with, and so which reconciler answers it is decided in the one place that decides what a
-/// change means (§5.3 item 2).
-async fn receive_requests(
-    mut requests: mpsc::UnboundedReceiver<Request>,
-    informer: Arc<Informer>,
-    stop: watch::Sender<bool>,
-    mut stopping: watch::Receiver<bool>,
-) {
-    loop {
-        tokio::select! {
-            _ = stopping.changed() => break,
-            request = requests.recv() => match request {
-                Some(request) => informer.request(&request),
-                None => {
-                    let _ = stop.send(true);
-                    break;
+    /// Take requests as they arrive and hand them to the informer, so a request never waits behind work it
+    /// has nothing to do with, and so which reconciler answers it is decided in the one place that decides
+    /// what a change means (§5.3 item 2).
+    ///
+    /// The loop returns a future rather than being one, because it outlives this call: the informer comes in
+    /// through an `Arc`, so what the spawned task holds is the chain, not the controller.
+    pub(crate) fn receive_requests(
+        &self,
+        mut requests: mpsc::UnboundedReceiver<Request>,
+        stop: watch::Sender<bool>,
+        mut stopping: watch::Receiver<bool>,
+    ) -> impl Future<Output = ()> + 'static {
+        let informer = Arc::clone(&self.informer);
+        async move {
+            loop {
+                tokio::select! {
+                    _ = stopping.changed() => break,
+                    request = requests.recv() => match request {
+                        Some(request) => informer.request(&request),
+                        None => {
+                            let _ = stop.send(true);
+                            break;
+                        }
+                    },
                 }
-            },
+            }
         }
     }
 }
@@ -144,11 +156,11 @@ async fn receive_requests(
 mod tests {
     use super::*;
 
-    use crate::counter::{Counter, CounterReconciler};
     use crate::logstream::{InMemoryLogStream, LogStream};
     use crate::runtime::Enqueuer;
     use crate::runtime::scheduler::Scheduler;
     use crate::storage::{InMemoryStorage, Storage};
+    use crate::testing::{RaisesTasks, flow, flow_key};
 
     /// A controller over seams the test can watch, plus the queue its jobs land in: raising work hands it to
     /// the pool, so what a restart raised is what turns up there.
@@ -159,7 +171,7 @@ mod tests {
         let deps = Deps::new(Arc::clone(storage));
         let (scheduler, jobs) = Scheduler::new(deps.clone(), Arc::clone(logstream));
         let informer = Arc::new(Informer::new(
-            vec![Arc::new(CounterReconciler)],
+            vec![Arc::new(RaisesTasks)],
             Enqueuer::new(Arc::clone(&scheduler)),
         ));
         let applier = EventApplier::new(
@@ -178,13 +190,9 @@ mod tests {
         let logstream: Arc<dyn LogStream> = Arc::new(InMemoryLogStream::default());
         let storage: Arc<dyn Storage> = Arc::new(InMemoryStorage::default());
         let (mut controller, jobs) = controller(&logstream, &storage);
-        for value in 0..3 {
+        for now in 0..3 {
             logstream
-                .append(&Batch::new(vec![Event::modified(Counter {
-                    name: "c".to_string(),
-                    value,
-                    max: 3,
-                })]))
+                .append(&Batch::new(vec![Event::modified(flow("c", now))]))
                 .await
                 .expect("the append succeeds");
         }
@@ -192,16 +200,15 @@ mod tests {
         controller.resync().await.expect("the resync succeeds");
 
         assert_eq!(
-            storage.get("c").await.expect("the read succeeds"),
-            Some(Counter {
-                name: "c".to_string(),
-                value: 2,
-                max: 3
-            }),
+            storage
+                .get_flow(&flow_key("c"))
+                .await
+                .expect("the read succeeds"),
+            Some(flow("c", 2)),
             "the projection is caught up with the log"
         );
         let raised = jobs.try_recv().expect("the synthetic round raised a task");
-        assert_eq!(raised.name(), "c");
+        assert_eq!(raised.key(), &flow_key("c"));
         assert!(
             jobs.try_recv().is_err(),
             "three replayed changes raise one task, not one each"

@@ -11,10 +11,14 @@ pub(crate) mod ctx;
 pub(crate) mod enqueuer;
 pub(crate) mod informer;
 pub(crate) mod job;
+pub(crate) mod reply;
 pub(crate) mod scheduler;
+pub(crate) mod side_effect;
 pub(crate) mod task;
 pub(crate) mod worker;
 
 pub use self::ctx::ReconcileCtx;
 pub use self::enqueuer::Enqueuer;
+pub use self::reply::Reply;
+pub(crate) use self::side_effect::SideEffects;
 pub use self::task::Task;

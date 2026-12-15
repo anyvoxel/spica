@@ -17,5 +17,10 @@ pub trait Reconciler: Send + Sync {
 
     /// Look at one request a caller made, and queue whatever work answers it. A request that is none of
     /// this reconciler's business queues nothing.
-    fn requested(&self, request: &Request, queue: &Enqueuer);
+    ///
+    /// The reply travels inside the request: a task that takes it copies that reply into a side effect on
+    /// its session, so the chain answers only once the write is durable — or at once, when the request is
+    /// refused. `true` means this reconciler has taken the request, so the informer stops offering it;
+    /// `false` means it is still nobody's.
+    fn requested(&self, request: &Request, queue: &Enqueuer) -> bool;
 }

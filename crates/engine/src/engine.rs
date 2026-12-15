@@ -3,18 +3,19 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::info;
 
-use crate::counter::{Counter, CounterReconciler};
-use crate::create_request::CreateRequestReconciler;
 use crate::deps::Deps;
 use crate::error::ExecutionError;
+use crate::flow::{Flow, FlowReconciler};
+use crate::flow_version::FlowVersion;
 use crate::logstream::LogStream;
+use crate::object::{ObjectKey, ObjectKind, ObjectName};
 use crate::reconcile::Reconciler;
 use crate::request::Request;
-use crate::runtime::Enqueuer;
 use crate::runtime::applier::EventApplier;
 use crate::runtime::controller::Controller;
 use crate::runtime::informer::Informer;
 use crate::runtime::scheduler::Scheduler;
+use crate::runtime::{Enqueuer, Reply};
 use crate::storage::Storage;
 
 /// Builds a running [`Engine`] over a log stream and a projection.
@@ -26,18 +27,14 @@ pub struct EngineBuilder {
 }
 
 impl EngineBuilder {
-    /// Wire the engine to its durable seams. The reconcilers v1 ships — one that advances counters, one
-    /// that answers create requests — are installed here, and
-    /// [`reconciler`](EngineBuilder::reconciler) adds to them: an engine that does not recognize a
-    /// subject is an engine that cannot maintain it.
+    /// Wire the engine to its durable seams. The reconcilers the engine ships — the one that answers Flow
+    /// requests — are installed here, and [`reconciler`](EngineBuilder::reconciler) adds to them: an
+    /// engine that does not recognize a subject is an engine that cannot maintain it.
     pub fn new(logstream: Arc<dyn LogStream>, storage: Arc<dyn Storage>) -> Self {
         Self {
             logstream,
             storage,
-            reconcilers: vec![
-                Arc::new(CounterReconciler),
-                Arc::new(CreateRequestReconciler),
-            ],
+            reconcilers: vec![Arc::new(FlowReconciler)],
             workers: default_workers(),
         }
     }
@@ -103,22 +100,102 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// Ask for a counter named `name` that walks up to `max`. §5.3 item 2 gives requests their own way in,
-    /// and they take the chain from the informer on: the request reaches
-    /// [`CreateRequestReconciler`], which turns it into the task that creates the counter, and from there
-    /// it is scheduled, retried and made idempotent like any other work.
-    pub fn submit(&self, name: impl Into<String>, max: u64) -> Result<(), ExecutionError> {
+    /// Ask for a Flow named `name`, running `definition` as its first version. §5.3 item 2 gives requests
+    /// their own way in: the request reaches [`FlowReconciler`], which turns it into the task that creates
+    /// the flow and v1 — and from there the create is scheduled and made idempotent like any other work.
+    ///
+    /// Returns the Flow the entry carries — its name, uid, timestamps and `latest_version`, already naming
+    /// v1 — once that entry is durable on the log, not once it is visible: the projection catches up by
+    /// applying that entry, so a read straight after may still see the old row. A name already taken is an
+    /// error naming the object it collided with.
+    pub async fn create_flow(
+        &self,
+        name: impl Into<String>,
+        definition: impl Into<String>,
+    ) -> Result<Flow, ExecutionError> {
+        let name = ObjectName::new(name)?;
+        let (reply, answer) = Reply::channel();
         self.request_sender
-            .send(Request::CreateCounter {
-                name: name.into(),
-                max,
+            .send(Request::CreateFlow {
+                name,
+                definition: definition.into(),
+                reply,
             })
-            .map_err(|_| ExecutionError::Stopped)
+            .map_err(|_| ExecutionError::Stopped)?;
+        answer.await.map_err(|_| ExecutionError::Stopped)?
     }
 
-    /// Read the object's current row. There is no completion notification by design: a request is
-    /// answered by the state it eventually produces, so a caller observes progress by reading.
-    pub async fn get(&self, name: &str) -> Result<Option<Counter>, ExecutionError> {
-        self.storage.get(name).await
+    /// Ask for a new version of the Flow named `flow`. The publish takes the flow's key, so it queues
+    /// behind any other work on that flow and cannot race with it. Like a create, it returns once the entry
+    /// is durable (but not necessarily applied), and a flow that does not exist is an error.
+    ///
+    /// Returns the version the publish appended: its number, checksum and owner are the row the entry
+    /// carries, readable as a definition by that number once the projection catches up.
+    pub async fn publish_flow_version(
+        &self,
+        flow: impl Into<String>,
+        definition: impl Into<String>,
+    ) -> Result<FlowVersion, ExecutionError> {
+        let flow = ObjectName::new(flow)?;
+        let (reply, answer) = Reply::channel();
+        self.request_sender
+            .send(Request::PublishFlowVersion {
+                flow,
+                definition: definition.into(),
+                reply,
+            })
+            .map_err(|_| ExecutionError::Stopped)?;
+        answer.await.map_err(|_| ExecutionError::Stopped)?
+    }
+
+    /// Read the Flow's current row. A name that is not a valid label names no object, so it reads as
+    /// absent rather than as an error.
+    pub async fn get_flow(&self, name: &str) -> Result<Option<Flow>, ExecutionError> {
+        let Ok(name) = ObjectName::new(name) else {
+            return Ok(None);
+        };
+        self.storage
+            .get_flow(&ObjectKey::new(ObjectKind::Flow, name))
+            .await
+    }
+
+    /// Every Flow, in address order: the same order a restart's synthetic round hands them to the
+    /// reconcilers.
+    pub async fn list_flows(&self) -> Result<Vec<Flow>, ExecutionError> {
+        self.storage.list_flows().await
+    }
+
+    /// Read one version of a Flow's definition. A version is immutable, so what this returns never changes
+    /// afterwards; a name that is not a label reads as absent.
+    pub async fn get_flow_version(
+        &self,
+        flow: &str,
+        version: u64,
+    ) -> Result<Option<FlowVersion>, ExecutionError> {
+        let Ok(flow) = ObjectName::new(flow) else {
+            return Ok(None);
+        };
+        self.storage
+            .get_flow_version(&FlowVersion::key(&flow, version))
+            .await
+    }
+
+    /// Every version of one Flow, oldest first. The order comes from the version number each row carries,
+    /// not from the address: a version's name sorts lexically, which would put `v10` next to `v1`.
+    pub async fn list_flow_versions(&self, flow: &str) -> Result<Vec<FlowVersion>, ExecutionError> {
+        let Ok(flow) = ObjectName::new(flow) else {
+            return Ok(Vec::new());
+        };
+        // Flow names cannot contain a dot, so `{flow}.v` prefixes exactly that flow's versions.
+        let prefix = format!("{flow}.v");
+        let mut versions = self
+            .storage
+            .list_flow_versions()
+            .await?
+            .into_iter()
+            .filter(|version| version.meta.name.as_str().starts_with(&prefix))
+            .collect::<Vec<_>>();
+        versions.sort_by_key(|version| version.version);
+        Ok(versions)
     }
 }

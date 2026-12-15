@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 
 use crate::error::ExecutionError;
+use crate::object::ObjectKey;
 use crate::runtime::ReconcileCtx;
 
 /// One unit of work, bound to the reconciler that raised it.
@@ -11,7 +12,7 @@ use crate::runtime::ReconcileCtx;
 pub trait Task: Send + Sync {
     /// The object this task targets. It is the scheduler's conflict key: two tasks naming the same
     /// object never run at once (§5.3 supplementary constraint 2).
-    fn name(&self) -> &str;
+    fn key(&self) -> &ObjectKey;
 
     /// Compute the next step from the object's current state and stage whatever it writes.
     ///

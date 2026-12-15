@@ -5,6 +5,7 @@ use tracing::debug;
 use crate::deps::Deps;
 use crate::error::ExecutionError;
 use crate::logstream::LogStream;
+use crate::object::Object;
 use crate::runtime::informer::Informer;
 use crate::runtime::scheduler::Scheduler;
 use crate::types::{Batch, ChangeKind};
@@ -75,12 +76,21 @@ impl EventApplier {
 
     /// Make one entry visible, and move the cursor with it: the rows and the position they came from land
     /// in the same transaction, so the projection can never claim to have applied further than it has.
+    ///
+    /// This is where a recorded entry becomes typed rows again, and the only place that has to name every
+    /// kind: folding a log is the one duty that cannot be written for a single kind.
     async fn commit_entry(&mut self, position: u64, batch: &Batch) -> Result<(), ExecutionError> {
         let mut txn = self.deps.storage.begin();
         for event in batch.events() {
-            match event.kind {
-                ChangeKind::Created => txn.create(event.counter.clone()),
-                ChangeKind::Modified => txn.update(event.counter.clone()),
+            match (&event.object, event.kind) {
+                (Object::Flow(flow), ChangeKind::Created) => txn.create_flow(flow.clone()),
+                (Object::Flow(flow), ChangeKind::Modified) => txn.update_flow(flow.clone()),
+                (Object::FlowVersion(version), ChangeKind::Created) => {
+                    txn.create_flow_version(version.clone())
+                }
+                (Object::FlowVersion(version), ChangeKind::Modified) => {
+                    txn.update_flow_version(version.clone())
+                }
             }
         }
         txn.advance(position);
@@ -101,13 +111,14 @@ mod tests {
 
     use async_channel::Receiver;
 
-    use crate::counter::{AdvanceCounter, Counter};
     use crate::logstream::InMemoryLogStream;
+    use crate::object::{Object, ObjectKey};
     use crate::runtime::Enqueuer;
     use crate::runtime::Task;
     use crate::runtime::job::Job;
     use crate::runtime::scheduler::Scheduler;
     use crate::storage::{InMemoryStorage, Storage};
+    use crate::testing::{NoopTask, flow, flow_key};
     use crate::types::Event;
 
     /// The chain's two seams, plus the scheduler over them and the queue its jobs land in: an object being
@@ -146,29 +157,19 @@ mod tests {
         )
     }
 
-    /// The shape a counter change raises.
+    /// A task for the Flow named `name`, the shape any change to one raises.
     fn change(name: &str) -> Box<dyn Task> {
-        Box::new(AdvanceCounter {
-            name: name.to_string(),
-        })
+        Box::new(NoopTask::new(flow_key(name)))
     }
 
     /// The object a job was handed out for, which is what the scheduler occupying one looks like.
-    fn handed_out(jobs: &Receiver<Job>) -> Option<String> {
-        jobs.try_recv().ok().map(|job| job.name().to_string())
+    fn handed_out(jobs: &Receiver<Job>) -> Option<ObjectKey> {
+        jobs.try_recv().ok().map(|job| job.key().clone())
     }
 
-    fn counter(name: &str, value: u64, max: u64) -> Counter {
-        Counter {
-            name: name.to_string(),
-            value,
-            max,
-        }
-    }
-
-    async fn append(logstream: &Arc<dyn LogStream>, counter: Counter) {
+    async fn append(logstream: &Arc<dyn LogStream>, object: impl Into<Object>) {
         logstream
-            .append(&Batch::new(vec![Event::modified(counter)]))
+            .append(&Batch::new(vec![Event::modified(object)]))
             .await
             .expect("the append succeeds");
     }
@@ -182,7 +183,7 @@ mod tests {
         seams.scheduler.push(change("c"));
         assert_eq!(
             handed_out(&seams.jobs),
-            Some("c".to_string()),
+            Some(flow_key("c")),
             "the first task takes the object"
         );
         seams.scheduler.push(change("c"));
@@ -192,13 +193,17 @@ mod tests {
         );
 
         // What that first task appended lands in the log, and applying it is what frees the object.
-        let landed = counter("c", 2, 3);
+        let landed = flow("c", 100);
         append(&seams.logstream, landed.clone()).await;
-        seams.scheduler.appended(1, "c");
+        seams.scheduler.appended(1, &flow_key("c"));
         applier.apply().await.expect("the apply succeeds");
 
         assert_eq!(
-            seams.storage.get("c").await.expect("the read succeeds"),
+            seams
+                .storage
+                .get_flow(&flow_key("c"))
+                .await
+                .expect("the read succeeds"),
             Some(landed)
         );
         assert_eq!(
@@ -208,7 +213,7 @@ mod tests {
         );
         assert_eq!(
             handed_out(&seams.jobs),
-            Some("c".to_string()),
+            Some(flow_key("c")),
             "the object is free once its change is visible"
         );
     }
@@ -225,8 +230,8 @@ mod tests {
         assert!(handed_out(&seams.jobs).is_some());
 
         // The one holding "c" appends an entry that names "other".
-        append(&seams.logstream, counter("other", 1, 2)).await;
-        seams.scheduler.appended(1, "c");
+        append(&seams.logstream, flow("other", 100)).await;
+        seams.scheduler.appended(1, &flow_key("c"));
         applier.apply().await.expect("the apply succeeds");
 
         seams.scheduler.push(change("c"));
@@ -246,7 +251,7 @@ mod tests {
     #[tokio::test]
     async fn applying_again_applies_nothing() {
         let (mut applier, seams) = applier();
-        append(&seams.logstream, counter("c", 1, 2)).await;
+        append(&seams.logstream, flow("c", 100)).await;
 
         applier.apply().await.expect("the apply succeeds");
         assert_eq!(
@@ -268,7 +273,7 @@ mod tests {
     #[tokio::test]
     async fn replaying_a_log_frees_nothing_and_raises_nothing() {
         let (mut applier, seams) = applier();
-        append(&seams.logstream, counter("c", 1, 2)).await;
+        append(&seams.logstream, flow("c", 100)).await;
 
         applier.replay().await.expect("the replay succeeds");
 

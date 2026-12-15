@@ -7,6 +7,7 @@ use tracing::{debug, error};
 use crate::deps::Deps;
 use crate::error::fatal;
 use crate::logstream::LogStream;
+use crate::object::ObjectKey;
 use crate::runtime::Task;
 use crate::runtime::ctx::ReconcileCtx;
 use crate::runtime::scheduler::Scheduler;
@@ -18,13 +19,13 @@ use crate::runtime::scheduler::Scheduler;
 /// understand the task's type" hold to the end of the chain: what reaches it is a future, not work.
 pub(crate) struct Job {
     /// The object it runs for: this runtime's own bookkeeping, and what its logs name.
-    name: String,
+    key: ObjectKey,
     run: Pin<Box<dyn Future<Output = ()> + Send>>,
 }
 
 impl Job {
-    pub(crate) fn name(&self) -> &str {
-        &self.name
+    pub(crate) fn key(&self) -> &ObjectKey {
+        &self.key
     }
 
     /// Carry it out. It takes `self` because the future *is* the job: once run, nothing of it is left.
@@ -43,32 +44,37 @@ pub(crate) fn bind(
     scheduler: &Arc<Scheduler>,
     task: Box<dyn Task>,
 ) -> Job {
-    let name = task.name().to_string();
-    let held = name.clone();
+    let key = task.key().clone();
+    let held = key.clone();
     let deps = deps.clone();
     let logstream = Arc::clone(logstream);
     let scheduler = Arc::clone(scheduler);
     Job {
-        name,
+        key,
         run: Box::pin(async move {
             let mut ctx = ReconcileCtx::new(&deps);
             if let Err(error) = task.reconcile(&mut ctx).await {
                 // Not fatal, and not a lost cause either: the change that raised this task is still on the
                 // log, so the next change to the object raises it again. The object goes back rather than
-                // staying occupied by a task that wrote nothing.
-                error!(name = held, %error, "the reconcile failed");
+                // staying occupied by a task that wrote nothing — and the side effects go unrun, because
+                // nothing they were waiting for was settled.
+                error!(key = %held, %error, "the reconcile failed");
                 scheduler.release(&held);
                 return;
             }
 
             // Taking the batch out drops the session's transaction uncommitted, by design: the applier is
-            // what writes the projection, from the entry this append produces.
+            // what writes the projection, from the entry this append produces. The side effects leave with
+            // it, because only the job learns whether the entry made it.
+            let side_effects = ctx.take_side_effects();
             let batch = ctx.into_batch();
             if batch.events().is_empty() {
-                // A settle keeps raising tasks — a counter at its max produces one per change — and none of
-                // them may append an entry that changes nothing, or the chain would feed itself an unbounded
-                // tail of empty entries. Nothing was written, so the object is free again.
-                debug!(name = held, "nothing to write");
+                // A task that finds nothing left to do must not append an entry that changes nothing, or the
+                // chain would feed itself an unbounded tail of empty entries. Nothing had to become durable,
+                // so whatever was waiting on this reconcile is settled now — a refusal is answered this way,
+                // since a refused request writes no entry at all.
+                debug!(key = %held, "nothing to write");
+                side_effects.flush();
                 scheduler.release(&held);
                 return;
             }
@@ -76,11 +82,13 @@ pub(crate) fn bind(
             match logstream.append(&batch).await {
                 Ok(position) => {
                     debug!(
-                        name = held,
+                        key = %held,
                         position,
                         events = batch.events().len(),
                         "appended a batch"
                     );
+                    // The write is durable now, so this is the first moment a side effect may run.
+                    side_effects.flush();
                     // Durable, but not yet visible: the object stays held until the applier applies this entry.
                     scheduler.appended(position, &held);
                 }
@@ -96,44 +104,39 @@ mod tests {
 
     use super::*;
 
-    use crate::counter::{AdvanceCounter, Counter};
     use crate::error::ExecutionError;
+    use crate::flow::Flow;
     use crate::logstream::InMemoryLogStream;
+    use crate::object::Object;
+    use crate::runtime::Reply;
     use crate::storage::{InMemoryStorage, Storage};
+    use crate::testing::{NoopTask, flow, flow_key};
 
-    fn counter(value: u64, max: u64) -> Counter {
-        Counter {
-            name: "c".to_string(),
-            value,
-            max,
-        }
+    /// A task that stages one update: the shape any reconciler's write takes.
+    struct Stages {
+        key: ObjectKey,
+        flow: Flow,
     }
-
-    /// A projection holding the rows a test starts from.
-    async fn storage(counters: Vec<Counter>) -> Arc<InMemoryStorage> {
-        let storage = Arc::new(InMemoryStorage::default());
-        let mut txn = storage.begin();
-        for counter in counters {
-            txn.create(counter);
-        }
-        txn.advance(0);
-        txn.commit().await.expect("the write succeeds");
-        storage
-    }
-
-    fn advance(name: &str) -> Box<dyn Task> {
-        Box::new(AdvanceCounter {
-            name: name.to_string(),
-        })
-    }
-
-    /// A task that cannot get through, for the settle rule no reconciler in v1 produces on its own.
-    struct Failing;
 
     #[async_trait]
-    impl Task for Failing {
-        fn name(&self) -> &str {
-            "c"
+    impl Task for Stages {
+        fn key(&self) -> &ObjectKey {
+            &self.key
+        }
+
+        async fn reconcile(&self, ctx: &mut ReconcileCtx) -> Result<(), ExecutionError> {
+            ctx.update_flow(self.flow.clone());
+            Ok(())
+        }
+    }
+
+    /// A task that cannot get through.
+    struct Fails(ObjectKey);
+
+    #[async_trait]
+    impl Task for Fails {
+        fn key(&self) -> &ObjectKey {
+            &self.0
         }
 
         async fn reconcile(&self, _ctx: &mut ReconcileCtx) -> Result<(), ExecutionError> {
@@ -143,17 +146,96 @@ mod tests {
         }
     }
 
+    /// What a caller-facing task decides, and how its caller hears about it.
+    enum Answer {
+        Accept,
+        Refuse,
+        /// Stages acceptance and then fails: nothing becomes durable, so the side effect must not run.
+        FailAfterAccept,
+    }
+
+    /// A task that answers a caller through a side effect, the way a request reconciler does.
+    struct ForCaller {
+        key: ObjectKey,
+        flow: Option<Flow>,
+        answer: Answer,
+        reply: Reply<Flow>,
+    }
+
+    #[async_trait]
+    impl Task for ForCaller {
+        fn key(&self) -> &ObjectKey {
+            &self.key
+        }
+
+        async fn reconcile(&self, ctx: &mut ReconcileCtx) -> Result<(), ExecutionError> {
+            let reply = self.reply.clone();
+            match self.answer {
+                Answer::Accept => {
+                    if let Some(flow) = &self.flow {
+                        ctx.update_flow(flow.clone());
+                    }
+                    ctx.append_side_effect(move || reply.accept(answered()));
+                    Ok(())
+                }
+                Answer::Refuse => {
+                    ctx.append_side_effect(move || {
+                        reply.reject(ExecutionError::InvalidRequest("nothing to do".to_string()))
+                    });
+                    Ok(())
+                }
+                Answer::FailAfterAccept => {
+                    ctx.append_side_effect(move || reply.accept(answered()));
+                    Err(ExecutionError::Storage(
+                        "the projection is gone".to_string(),
+                    ))
+                }
+            }
+        }
+    }
+
+    /// A projection holding the rows a test starts from.
+    async fn storage(flows: Vec<Flow>) -> Arc<InMemoryStorage> {
+        let storage = Arc::new(InMemoryStorage::default());
+        let mut txn = storage.begin();
+        for flow in flows {
+            txn.create_flow(flow);
+        }
+        txn.advance(0);
+        txn.commit().await.expect("the write succeeds");
+        storage
+    }
+
+    /// The object a job was handed out for, which is what the scheduler occupying one looks like.
+    fn handed_out(jobs: &async_channel::Receiver<Job>) -> Option<ObjectKey> {
+        jobs.try_recv().ok().map(|job| job.key().clone())
+    }
+
+    /// The row a `ForCaller` accepts with: what the payload holds only matters to `Reply`, so the fixture
+    /// supplies a Flow rather than deriving one.
+    fn answered() -> Flow {
+        flow("c", 100)
+    }
+
     /// §5.3 supplementary constraint 3: a job appends what its task staged, and the object stays held past
     /// the append — durable is not yet visible — until the applier has applied that entry.
     #[tokio::test]
     async fn a_job_that_wrote_appends_and_keeps_its_object_until_the_entry_is_applied() {
         let logstream: Arc<dyn LogStream> = Arc::new(InMemoryLogStream::default());
-        let deps = Deps::new(storage(vec![counter(0, 2)]).await);
+        let deps = Deps::new(storage(vec![flow("c", 0)]).await);
         let (scheduler, jobs) = Scheduler::new(deps.clone(), Arc::clone(&logstream));
+        let staged = flow("c", 100);
 
-        scheduler.push(advance("c"));
+        scheduler.push(Box::new(Stages {
+            key: flow_key("c"),
+            flow: staged.clone(),
+        }));
         let job = jobs.try_recv().expect("the object was free");
-        assert_eq!(job.name(), "c", "the job runs for the object it holds");
+        assert_eq!(
+            job.key(),
+            &flow_key("c"),
+            "the job runs for the object it holds"
+        );
         job.run().await;
 
         let (position, entry) = logstream
@@ -163,12 +245,12 @@ mod tests {
             .expect("the job appended an entry");
         assert_eq!(position, 1, "the entry landed at the log's first position");
         assert_eq!(
-            entry.events()[0].counter,
-            counter(1, 2),
+            entry.events()[0].object,
+            Object::from(staged),
             "the entry carries what the reconcile staged"
         );
 
-        scheduler.push(advance("c"));
+        scheduler.push(Box::new(NoopTask::new(flow_key("c"))));
         assert!(
             jobs.try_recv().is_err(),
             "durable but not yet visible still holds the object"
@@ -176,10 +258,8 @@ mod tests {
 
         scheduler.applied(position);
         assert_eq!(
-            jobs.try_recv()
-                .expect("the object is free once its change is visible")
-                .name(),
-            "c"
+            handed_out(&jobs).expect("the object is free once its change is visible"),
+            flow_key("c")
         );
     }
 
@@ -189,10 +269,10 @@ mod tests {
     #[tokio::test]
     async fn a_reconcile_that_failed_appends_nothing_and_gives_the_object_back() {
         let logstream: Arc<dyn LogStream> = Arc::new(InMemoryLogStream::default());
-        let deps = Deps::new(storage(vec![counter(0, 2)]).await);
+        let deps = Deps::new(storage(vec![flow("c", 0)]).await);
         let (scheduler, jobs) = Scheduler::new(deps.clone(), Arc::clone(&logstream));
 
-        scheduler.push(Box::new(Failing));
+        scheduler.push(Box::new(Fails(flow_key("c"))));
         jobs.try_recv().expect("the object was free").run().await;
 
         assert!(
@@ -203,19 +283,22 @@ mod tests {
                 .is_none(),
             "a reconcile that failed wrote nothing"
         );
-        scheduler.push(advance("c"));
-        assert_eq!(jobs.try_recv().expect("the object went back").name(), "c");
+        scheduler.push(Box::new(NoopTask::new(flow_key("c"))));
+        assert_eq!(
+            handed_out(&jobs).expect("the object went back"),
+            flow_key("c")
+        );
     }
 
-    /// The same settle rule from the other side: a task with nothing to stage — a counter at its max — must
-    /// not append an entry that changes nothing.
+    /// The same rule from the other side: a task with nothing to stage must not append an entry that changes
+    /// nothing.
     #[tokio::test]
     async fn a_reconcile_with_nothing_to_stage_appends_nothing_and_gives_the_object_back() {
         let logstream: Arc<dyn LogStream> = Arc::new(InMemoryLogStream::default());
-        let deps = Deps::new(storage(vec![counter(2, 2)]).await);
+        let deps = Deps::new(storage(vec![flow("c", 0)]).await);
         let (scheduler, jobs) = Scheduler::new(deps.clone(), Arc::clone(&logstream));
 
-        scheduler.push(advance("c"));
+        scheduler.push(Box::new(NoopTask::new(flow_key("c"))));
         jobs.try_recv().expect("the object was free").run().await;
 
         assert!(
@@ -224,9 +307,82 @@ mod tests {
                 .await
                 .expect("the read succeeds")
                 .is_none(),
-            "a counter that arrived has nothing to write"
+            "a task that staged nothing wrote nothing"
         );
-        scheduler.push(advance("c"));
-        assert_eq!(jobs.try_recv().expect("the object went back").name(), "c");
+        scheduler.push(Box::new(NoopTask::new(flow_key("c"))));
+        assert_eq!(
+            handed_out(&jobs).expect("the object went back"),
+            flow_key("c")
+        );
+    }
+
+    /// The caller hears "yes" only after the entry its task staged is on the log — never before.
+    #[tokio::test]
+    async fn a_job_runs_its_side_effects_once_the_entry_is_appended() {
+        let logstream: Arc<dyn LogStream> = Arc::new(InMemoryLogStream::default());
+        let deps = Deps::new(storage(vec![flow("c", 0)]).await);
+        let (scheduler, jobs) = Scheduler::new(deps.clone(), Arc::clone(&logstream));
+        let (reply, answer) = Reply::channel();
+
+        scheduler.push(Box::new(ForCaller {
+            key: flow_key("c"),
+            flow: Some(flow("c", 100)),
+            answer: Answer::Accept,
+            reply,
+        }));
+        jobs.try_recv().expect("the object was free").run().await;
+
+        assert_eq!(
+            answer
+                .await
+                .expect("the caller was answered")
+                .expect("the write is durable"),
+            answered(),
+            "the entry is durable, so the write is accepted with the row it left"
+        );
+    }
+
+    /// A refusal writes no entry, so there is no append to wait for: the side effects settle as soon as the
+    /// reconcile is known to have written nothing.
+    #[tokio::test]
+    async fn a_refused_request_is_answered_even_though_nothing_is_appended() {
+        let logstream: Arc<dyn LogStream> = Arc::new(InMemoryLogStream::default());
+        let deps = Deps::new(storage(vec![flow("c", 0)]).await);
+        let (scheduler, jobs) = Scheduler::new(deps.clone(), Arc::clone(&logstream));
+        let (reply, answer) = Reply::channel();
+
+        scheduler.push(Box::new(ForCaller {
+            key: flow_key("c"),
+            flow: None,
+            answer: Answer::Refuse,
+            reply,
+        }));
+        jobs.try_recv().expect("the object was free").run().await;
+
+        let error = answer
+            .await
+            .expect("the caller was answered")
+            .expect_err("the request was refused");
+        assert!(matches!(error, ExecutionError::InvalidRequest(_)));
+    }
+
+    /// A reconcile that failed settles nothing, so nothing it staged runs — not even an answer. The caller
+    /// sees the channel close, which is the same failure every abandoned path reports.
+    #[tokio::test]
+    async fn a_failed_reconcile_runs_no_side_effect() {
+        let logstream: Arc<dyn LogStream> = Arc::new(InMemoryLogStream::default());
+        let deps = Deps::new(storage(vec![flow("c", 0)]).await);
+        let (scheduler, jobs) = Scheduler::new(deps.clone(), Arc::clone(&logstream));
+        let (reply, answer) = Reply::channel();
+
+        scheduler.push(Box::new(ForCaller {
+            key: flow_key("c"),
+            flow: None,
+            answer: Answer::FailAfterAccept,
+            reply,
+        }));
+        jobs.try_recv().expect("the object was free").run().await;
+
+        assert!(answer.await.is_err(), "the staged acceptance never ran");
     }
 }
