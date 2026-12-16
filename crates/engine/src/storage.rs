@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 
 use crate::error::ExecutionError;
+use crate::execution::Execution;
 use crate::flow::Flow;
 use crate::flow_version::FlowVersion;
 use crate::object::ObjectKey;
@@ -25,6 +26,11 @@ pub trait Storage: Send + Sync {
 
     /// Every FlowVersion row.
     async fn list_flow_versions(&self) -> Result<Vec<FlowVersion>, ExecutionError>;
+
+    async fn get_execution(&self, key: &ObjectKey) -> Result<Option<Execution>, ExecutionError>;
+
+    /// Every Execution row.
+    async fn list_executions(&self) -> Result<Vec<Execution>, ExecutionError>;
 
     /// The last log position folded into these rows. Positions count from 1, so 0 means nothing has been
     /// folded yet.
@@ -63,9 +69,25 @@ pub trait Txn: Send {
     /// answers every change a log can carry, and a Modified version would still land as an upsert.
     fn update_flow_version(&mut self, version: FlowVersion);
 
+    /// Stage an Execution that did not exist.
+    fn create_execution(&mut self, execution: Execution);
+
+    /// Stage a change to an Execution that exists.
+    fn update_execution(&mut self, execution: Execution);
+
     /// Read a Flow: what this transaction has staged, or else what is already committed. Seeing its own
     /// writes is what lets a reconcile decide a step, stage it, and keep deciding on top of it.
     async fn get_flow(&self, key: &ObjectKey) -> Result<Option<Flow>, ExecutionError>;
+
+    /// Read a FlowVersion the same way. A create needs the version's uid for the reference it writes, so
+    /// the row has to be readable before it is staged anywhere.
+    async fn get_flow_version(
+        &self,
+        key: &ObjectKey,
+    ) -> Result<Option<FlowVersion>, ExecutionError>;
+
+    /// Read an Execution: what this transaction has staged, or else what is already committed.
+    async fn get_execution(&self, key: &ObjectKey) -> Result<Option<Execution>, ExecutionError>;
 
     /// Record that the entry at `position` was folded. Committing the rows without this would leave a
     /// projection that could not say how far it had got.
@@ -81,12 +103,13 @@ pub trait Txn: Send {
 /// them in under the same locks when it commits.
 ///
 /// Each map is ordered by address, so its list yields the same sequence on every run without a sort: a
-/// restart's synthetic round must raise work in the order the replay left behind, and a Flow sorts before
-/// every FlowVersion because that is the order of [`ObjectKind`](crate::object::ObjectKind).
+/// restart's synthetic round must raise work in the order the replay left behind, and a kind sorts by its
+/// position in [`ObjectKind`](crate::object::ObjectKind) — flows, then versions, then executions.
 #[derive(Default)]
 pub struct InMemoryStorage {
     flows: Arc<Mutex<BTreeMap<ObjectKey, Flow>>>,
     flow_versions: Arc<Mutex<BTreeMap<ObjectKey, FlowVersion>>>,
+    executions: Arc<Mutex<BTreeMap<ObjectKey, Execution>>>,
     cursor: Arc<Mutex<u64>>,
 }
 
@@ -133,6 +156,25 @@ impl Storage for InMemoryStorage {
             .collect())
     }
 
+    async fn get_execution(&self, key: &ObjectKey) -> Result<Option<Execution>, ExecutionError> {
+        Ok(self
+            .executions
+            .lock()
+            .expect("the projection lock is never poisoned")
+            .get(key)
+            .cloned())
+    }
+
+    async fn list_executions(&self) -> Result<Vec<Execution>, ExecutionError> {
+        Ok(self
+            .executions
+            .lock()
+            .expect("the projection lock is never poisoned")
+            .values()
+            .cloned()
+            .collect())
+    }
+
     async fn cursor(&self) -> Result<u64, ExecutionError> {
         Ok(*self
             .cursor
@@ -144,6 +186,7 @@ impl Storage for InMemoryStorage {
         Box::new(InMemoryTxn {
             flows: Arc::clone(&self.flows),
             flow_versions: Arc::clone(&self.flow_versions),
+            executions: Arc::clone(&self.executions),
             cursor: Arc::clone(&self.cursor),
             position: *self
                 .cursor
@@ -151,6 +194,7 @@ impl Storage for InMemoryStorage {
                 .expect("the cursor lock is never poisoned"),
             staged_flows: BTreeMap::new(),
             staged_flow_versions: BTreeMap::new(),
+            staged_executions: BTreeMap::new(),
             events: Vec::new(),
         })
     }
@@ -162,10 +206,12 @@ impl Storage for InMemoryStorage {
 struct InMemoryTxn {
     flows: Arc<Mutex<BTreeMap<ObjectKey, Flow>>>,
     flow_versions: Arc<Mutex<BTreeMap<ObjectKey, FlowVersion>>>,
+    executions: Arc<Mutex<BTreeMap<ObjectKey, Execution>>>,
     cursor: Arc<Mutex<u64>>,
     position: u64,
     staged_flows: BTreeMap<ObjectKey, Flow>,
     staged_flow_versions: BTreeMap<ObjectKey, FlowVersion>,
+    staged_executions: BTreeMap<ObjectKey, Execution>,
     events: Vec<Event>,
 }
 
@@ -193,6 +239,18 @@ impl Txn for InMemoryTxn {
         self.events.push(Event::modified(version));
     }
 
+    fn create_execution(&mut self, execution: Execution) {
+        self.staged_executions
+            .insert(execution.meta.key(), execution.clone());
+        self.events.push(Event::created(execution));
+    }
+
+    fn update_execution(&mut self, execution: Execution) {
+        self.staged_executions
+            .insert(execution.meta.key(), execution.clone());
+        self.events.push(Event::modified(execution));
+    }
+
     async fn get_flow(&self, key: &ObjectKey) -> Result<Option<Flow>, ExecutionError> {
         // Last staged write wins, so a row this transaction wrote twice reads back as it will be.
         if let Some(flow) = self.staged_flows.get(key) {
@@ -200,6 +258,33 @@ impl Txn for InMemoryTxn {
         }
         Ok(self
             .flows
+            .lock()
+            .expect("the projection lock is never poisoned")
+            .get(key)
+            .cloned())
+    }
+
+    async fn get_flow_version(
+        &self,
+        key: &ObjectKey,
+    ) -> Result<Option<FlowVersion>, ExecutionError> {
+        if let Some(version) = self.staged_flow_versions.get(key) {
+            return Ok(Some(version.clone()));
+        }
+        Ok(self
+            .flow_versions
+            .lock()
+            .expect("the projection lock is never poisoned")
+            .get(key)
+            .cloned())
+    }
+
+    async fn get_execution(&self, key: &ObjectKey) -> Result<Option<Execution>, ExecutionError> {
+        if let Some(execution) = self.staged_executions.get(key) {
+            return Ok(Some(execution.clone()));
+        }
+        Ok(self
+            .executions
             .lock()
             .expect("the projection lock is never poisoned")
             .get(key)
@@ -218,20 +303,26 @@ impl Txn for InMemoryTxn {
         let InMemoryTxn {
             flows,
             flow_versions,
+            executions,
             cursor,
             position,
             staged_flows,
             staged_flow_versions,
+            staged_executions,
             ..
         } = *self;
-        // Both maps and the position land before any guard is dropped, so no reader finds the rows without
+        // Every map and the position land before any guard is dropped, so no reader finds the rows without
         // the position they came from.
         let mut flows = flows.lock().expect("the projection lock is never poisoned");
         let mut flow_versions = flow_versions
             .lock()
             .expect("the projection lock is never poisoned");
+        let mut executions = executions
+            .lock()
+            .expect("the projection lock is never poisoned");
         flows.extend(staged_flows);
         flow_versions.extend(staged_flow_versions);
+        executions.extend(staged_executions);
         *cursor.lock().expect("the cursor lock is never poisoned") = position;
         Ok(())
     }

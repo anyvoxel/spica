@@ -56,14 +56,16 @@ impl Controller {
     /// is give each reconciler a look at what the log left behind: a counter that never reached its max
     /// carries on from where it stopped.
     ///
-    /// Flows are scanned before versions so the round keeps the order a replay produced: a Flow's address
-    /// sorts before every version's, which is what the projection used to yield in one pass.
+    /// Flows are scanned before versions, and versions before executions, so the round keeps the order a
+    /// replay produced: a kind sorts by its position in `ObjectKind`, which is what the projection used to
+    /// yield in one pass.
     pub(crate) async fn resync(&mut self) -> Result<(), ExecutionError> {
         self.applier.replay().await?;
 
         let flows = self.deps.storage.list_flows().await?;
         let versions = self.deps.storage.list_flow_versions().await?;
-        if flows.is_empty() && versions.is_empty() {
+        let executions = self.deps.storage.list_executions().await?;
+        if flows.is_empty() && versions.is_empty() && executions.is_empty() {
             return Ok(());
         }
         let synthetic = Batch::new(
@@ -71,6 +73,7 @@ impl Controller {
                 .into_iter()
                 .map(Event::created)
                 .chain(versions.into_iter().map(Event::created))
+                .chain(executions.into_iter().map(Event::created))
                 .collect(),
         );
         info!(

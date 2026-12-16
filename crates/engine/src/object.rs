@@ -1,6 +1,7 @@
 use std::fmt;
 
 use crate::error::ExecutionError;
+use crate::execution::Execution;
 use crate::flow::Flow;
 use crate::flow_version::FlowVersion;
 
@@ -14,6 +15,7 @@ pub(crate) const DEFAULT_NAMESPACE: &str = "default";
 pub enum ObjectKind {
     Flow,
     FlowVersion,
+    Execution,
 }
 
 impl ObjectKind {
@@ -21,6 +23,7 @@ impl ObjectKind {
         match self {
             Self::Flow => "Flow",
             Self::FlowVersion => "FlowVersion",
+            Self::Execution => "Execution",
         }
     }
 }
@@ -234,6 +237,7 @@ impl ObjectMeta {
 pub enum Object {
     Flow(Flow),
     FlowVersion(FlowVersion),
+    Execution(Execution),
 }
 
 impl From<Flow> for Object {
@@ -248,12 +252,19 @@ impl From<FlowVersion> for Object {
     }
 }
 
+impl From<Execution> for Object {
+    fn from(execution: Execution) -> Self {
+        Self::Execution(execution)
+    }
+}
+
 impl Object {
     /// The metadata of whichever kind it is. Every variant carries one.
     pub fn meta(&self) -> &ObjectMeta {
         match self {
             Self::Flow(flow) => &flow.meta,
             Self::FlowVersion(version) => &version.meta,
+            Self::Execution(execution) => &execution.meta,
         }
     }
 

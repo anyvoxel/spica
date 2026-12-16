@@ -16,12 +16,14 @@
 //!
 //! v5 maintains Flows and their versions: a caller asks for a Flow with its first definition, and the
 //! engine writes the Flow and its first [`FlowVersion`] in one batch; a publish appends a version and moves
-//! the Flow's pointer in the same batch, so a Flow always names a version that exists. The seams are still
+//! the Flow's pointer in the same batch, so a Flow always names a version that exists. An [`Execution`]
+//! pins the version it runs, and reaches its Flow through that version's owner. The seams are still
 //! in-memory; the timer and durable [`LogStream`]/[`Storage`] implementations are absent.
 
 mod deps;
 mod engine;
 mod error;
+mod execution;
 mod flow;
 mod flow_version;
 mod logstream;
@@ -37,6 +39,7 @@ mod types;
 pub use self::deps::{Clock, Deps, IdGenerator, SystemClock, UuidIdGenerator};
 pub use self::engine::{Engine, EngineBuilder};
 pub use self::error::ExecutionError;
+pub use self::execution::{Execution, ExecutionReconciler};
 pub use self::flow::{Flow, FlowReconciler};
 pub use self::flow_version::FlowVersion;
 pub use self::logstream::{InMemoryLogStream, LogStream};
