@@ -91,6 +91,12 @@ impl EventApplier {
                 (Object::FlowVersion(version), ChangeKind::Modified) => {
                     txn.update_flow_version(version.clone())
                 }
+                (Object::Execution(execution), ChangeKind::Created) => {
+                    txn.create_execution(execution.clone())
+                }
+                (Object::Execution(execution), ChangeKind::Modified) => {
+                    txn.update_execution(execution.clone())
+                }
             }
         }
         txn.advance(position);

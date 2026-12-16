@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use crate::deps::{Clock, Deps, IdGenerator};
 use crate::error::ExecutionError;
+use crate::execution::Execution;
 use crate::flow::Flow;
 use crate::flow_version::FlowVersion;
 use crate::object::{ObjectKey, ObjectUid};
@@ -41,6 +42,22 @@ impl ReconcileCtx {
         self.txn.get_flow(key).await
     }
 
+    /// Read a FlowVersion: what this reconcile has written, or else the projection's row.
+    pub async fn get_flow_version(
+        &mut self,
+        key: &ObjectKey,
+    ) -> Result<Option<FlowVersion>, ExecutionError> {
+        self.txn.get_flow_version(key).await
+    }
+
+    /// Read an Execution: what this reconcile has written, or else the projection's row.
+    pub async fn get_execution(
+        &mut self,
+        key: &ObjectKey,
+    ) -> Result<Option<Execution>, ExecutionError> {
+        self.txn.get_execution(key).await
+    }
+
     /// Stage a Flow that did not exist. Creating and updating are told apart here rather than guessed
     /// at fold time, because only the caller knows which one it is doing.
     pub fn create_flow(&mut self, flow: Flow) {
@@ -55,6 +72,11 @@ impl ReconcileCtx {
     /// Stage a FlowVersion that did not exist.
     pub fn create_flow_version(&mut self, version: FlowVersion) {
         self.txn.create_flow_version(version);
+    }
+
+    /// Stage an Execution that did not exist.
+    pub fn create_execution(&mut self, execution: Execution) {
+        self.txn.create_execution(execution);
     }
 
     /// Unix seconds at the moment the reconcile reads it: what a task stamps a change with.

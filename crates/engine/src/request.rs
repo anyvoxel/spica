@@ -1,4 +1,5 @@
 use crate::error::ExecutionError;
+use crate::execution::Execution;
 use crate::flow::Flow;
 use crate::flow_version::FlowVersion;
 use crate::object::ObjectName;
@@ -11,8 +12,8 @@ use crate::runtime::Reply;
 /// reconcilers decide what answers it rather than a caller naming the work itself.
 ///
 /// The reply travels with the request so each kind is answered with its own type: a create with the Flow it
-/// wrote, a publish with the version it appended. A reconciler takes a request by copying that reply into
-/// the task that answers it.
+/// wrote, a publish with the version it appended, an execution with the row that pins its version. A
+/// reconciler takes a request by copying that reply into the task that answers it.
 #[derive(Clone, Debug)]
 pub enum Request {
     /// Ask for a Flow named `name`, starting at `definition` as its first version. A name that is already
@@ -31,6 +32,16 @@ pub enum Request {
         definition: String,
         reply: Reply<FlowVersion>,
     },
+
+    /// Ask for an Execution named `name`, running one version of `flow` — `version` when the caller names
+    /// one, otherwise the version the Flow points at when the create is decided. A name that is already
+    /// taken is refused: an Execution is one run, so a repeated create may not quietly answer with another.
+    CreateExecution {
+        name: ObjectName,
+        flow: ObjectName,
+        version: Option<u64>,
+        reply: Reply<Execution>,
+    },
 }
 
 impl Request {
@@ -40,6 +51,7 @@ impl Request {
         match self {
             Self::CreateFlow { reply, .. } => reply.reject(error),
             Self::PublishFlowVersion { reply, .. } => reply.reject(error),
+            Self::CreateExecution { reply, .. } => reply.reject(error),
         }
     }
 }

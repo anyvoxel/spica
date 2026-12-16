@@ -34,11 +34,14 @@ impl Reconciler for FlowReconciler {
                 name,
                 definition,
                 reply,
-            } => queue.enqueue(Box::new(CreateFlow {
-                key: ObjectKey::new(ObjectKind::Flow, name.clone()),
-                definition: definition.clone(),
-                reply: reply.clone(),
-            })),
+            } => {
+                queue.enqueue(Box::new(CreateFlow {
+                    key: ObjectKey::new(ObjectKind::Flow, name.clone()),
+                    definition: definition.clone(),
+                    reply: reply.clone(),
+                }));
+                true
+            }
             Request::PublishFlowVersion {
                 flow,
                 definition,
@@ -49,9 +52,11 @@ impl Reconciler for FlowReconciler {
                     definition: definition.clone(),
                     reply: reply.clone(),
                 }));
+                true
             }
+            // Another kind's request is not this reconciler's to answer.
+            Request::CreateExecution { .. } => false,
         }
-        true
     }
 }
 

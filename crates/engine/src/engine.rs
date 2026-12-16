@@ -5,6 +5,7 @@ use tracing::info;
 
 use crate::deps::Deps;
 use crate::error::ExecutionError;
+use crate::execution::{Execution, ExecutionReconciler};
 use crate::flow::{Flow, FlowReconciler};
 use crate::flow_version::FlowVersion;
 use crate::logstream::LogStream;
@@ -27,14 +28,14 @@ pub struct EngineBuilder {
 }
 
 impl EngineBuilder {
-    /// Wire the engine to its durable seams. The reconcilers the engine ships — the one that answers Flow
-    /// requests — are installed here, and [`reconciler`](EngineBuilder::reconciler) adds to them: an
-    /// engine that does not recognize a subject is an engine that cannot maintain it.
+    /// Wire the engine to its durable seams. The reconcilers the engine ships — the ones that answer Flow
+    /// and Execution requests — are installed here, and [`reconciler`](EngineBuilder::reconciler) adds to
+    /// them: an engine that does not recognize a subject is an engine that cannot maintain it.
     pub fn new(logstream: Arc<dyn LogStream>, storage: Arc<dyn Storage>) -> Self {
         Self {
             logstream,
             storage,
-            reconcilers: vec![Arc::new(FlowReconciler)],
+            reconcilers: vec![Arc::new(FlowReconciler), Arc::new(ExecutionReconciler)],
             workers: default_workers(),
         }
     }
@@ -146,6 +147,48 @@ impl Engine {
             })
             .map_err(|_| ExecutionError::Stopped)?;
         answer.await.map_err(|_| ExecutionError::Stopped)?
+    }
+
+    /// Ask for an Execution named `name`, running one version of `flow`. `version` names the version to
+    /// run; without one, the create pins whatever the Flow points at when the task decides it.
+    ///
+    /// Returns the Execution the entry carries — pinned to the version's name and uid — once that entry is
+    /// durable on the log. An absent flow, an unpublished version, or a name already taken is an error.
+    pub async fn create_execution(
+        &self,
+        name: impl Into<String>,
+        flow: impl Into<String>,
+        version: Option<u64>,
+    ) -> Result<Execution, ExecutionError> {
+        let name = ObjectName::new(name)?;
+        let flow = ObjectName::new(flow)?;
+        let (reply, answer) = Reply::channel();
+        self.request_sender
+            .send(Request::CreateExecution {
+                name,
+                flow,
+                version,
+                reply,
+            })
+            .map_err(|_| ExecutionError::Stopped)?;
+        answer.await.map_err(|_| ExecutionError::Stopped)?
+    }
+
+    /// Read the Execution's current row. A name that is not a valid label names no object, so it reads as
+    /// absent rather than as an error.
+    pub async fn get_execution(&self, name: &str) -> Result<Option<Execution>, ExecutionError> {
+        let Ok(name) = ObjectName::new(name) else {
+            return Ok(None);
+        };
+        self.storage
+            .get_execution(&ObjectKey::new(ObjectKind::Execution, name))
+            .await
+    }
+
+    /// Every Execution, in address order: the same order a restart's synthetic round hands them to the
+    /// reconcilers.
+    pub async fn list_executions(&self) -> Result<Vec<Execution>, ExecutionError> {
+        self.storage.list_executions().await
     }
 
     /// Read the Flow's current row. A name that is not a valid label names no object, so it reads as
