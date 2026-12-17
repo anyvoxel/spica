@@ -1,28 +1,16 @@
 use async_trait::async_trait;
 
+use spica_protocol::{Event, Flow, FlowVersion, ObjectKey, ObjectKind, ObjectMeta, ObjectRef};
+
 use crate::error::ExecutionError;
-use crate::flow_version::FlowVersion;
-use crate::object::{ObjectKey, ObjectKind, ObjectMeta, ObjectRef};
-use crate::reconcile::Reconciler;
 use crate::request::Request;
+use crate::runtime::dispatch::TaskDispatcher;
 use crate::runtime::{Enqueuer, ReconcileCtx, Reply, Task};
-use crate::types::Event;
 
-/// A Flow: the definition layer's named entity (§5.2), which points at the version it currently runs.
-///
-/// The pointer is part of the flow rather than of its versions so that "which definition is live" is one
-/// read, and a publish moves it in the same batch that appends the version — a flow therefore never names
-/// a version that does not exist.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Flow {
-    pub meta: ObjectMeta,
-    pub latest_version: u64,
-}
+/// Answers Flow requests, and queues the work that maintains Flows and their versions.
+pub struct FlowTaskDispatcher;
 
-/// Answers Flow requests, and maintains the Flows and versions they produce.
-pub struct FlowReconciler;
-
-impl Reconciler for FlowReconciler {
+impl TaskDispatcher for FlowTaskDispatcher {
     fn changed(&self, _event: &Event, _queue: &Enqueuer) {
         // A Flow has no desired state to converge on: every write to one is already decided by the task
         // that made it, so a change raises no work of its own.
@@ -54,8 +42,8 @@ impl Reconciler for FlowReconciler {
                 }));
                 true
             }
-            // Another kind's request is not this reconciler's to answer.
-            Request::CreateExecution { .. } => false,
+            // Another kind's request is not this dispatcher's to answer.
+            Request::CreateExecution { .. } | Request::DeleteExecution { .. } => false,
         }
     }
 }
@@ -78,7 +66,7 @@ impl Task for CreateFlow {
     }
 
     async fn reconcile(&self, ctx: &mut ReconcileCtx) -> Result<(), ExecutionError> {
-        if ctx.get_flow(&self.key).await?.is_some() {
+        if ctx.txn().get_flow(&self.key).await?.is_some() {
             // The name is taken, and a create may not take it over: say which one it is so the caller can
             // publish to it instead. The refusal is a side effect because only the job knows the reconcile
             // settled — nothing was written, so it settles the moment the task returns.
@@ -104,8 +92,8 @@ impl Task for CreateFlow {
             1,
             self.definition.clone(),
         );
-        ctx.create_flow(flow.clone());
-        ctx.create_flow_version(version);
+        ctx.txn().create_flow(flow.clone());
+        ctx.txn().create_flow_version(version);
         // The answer rides with the batch: only the job that appends it knows the write is durable, so the
         // caller hears "yes" no earlier than the log does — and hears with the row the entry carries.
         let reply = self.reply.clone();
@@ -131,7 +119,7 @@ impl Task for PublishFlowVersion {
     }
 
     async fn reconcile(&self, ctx: &mut ReconcileCtx) -> Result<(), ExecutionError> {
-        let Some(mut flow) = ctx.get_flow(&self.key).await? else {
+        let Some(mut flow) = ctx.txn().get_flow(&self.key).await? else {
             // A version needs a flow to point at. None existing means the caller named a flow that was
             // never created (or is gone), which publishing cannot repair — only a create can.
             let error = ExecutionError::NotFound(self.key.to_string());
@@ -159,8 +147,8 @@ impl Task for PublishFlowVersion {
         flow.latest_version = version;
         flow.meta.generation += 1;
         flow.meta.updated_at = now;
-        ctx.create_flow_version(next.clone());
-        ctx.update_flow(flow);
+        ctx.txn().create_flow_version(next.clone());
+        ctx.txn().update_flow(flow);
         // The answer rides with the batch: only the job that appends it knows the write is durable, so the
         // caller hears "yes" no earlier than the log does — and hears with the version row it appended.
         let reply = self.reply.clone();
@@ -175,13 +163,13 @@ mod tests {
 
     use super::*;
 
-    use crate::deps::Deps;
-    use crate::flow_version::fnv1a_64;
-    use crate::object::Object;
     use crate::runtime::SideEffects;
-    use crate::storage::{InMemoryStorage, Storage};
+    use crate::runtime::deps::Deps;
     use crate::testing::{flow, flow_key};
-    use crate::types::{Batch, ChangeKind};
+    use spica_protocol::flow_version::fnv1a_64;
+    use spica_protocol::{Batch, ChangeKind, Object};
+    use spica_storage::Storage;
+    use spica_storage_memory::InMemoryStorage;
 
     async fn stage(task: &dyn Task, deps: &Deps) -> (Batch, SideEffects) {
         let mut ctx = ReconcileCtx::new(deps);
@@ -271,7 +259,7 @@ mod tests {
         let storage = Arc::new(InMemoryStorage::default());
         let mut txn = storage.begin();
         txn.create_flow(flow("orders", 100));
-        txn.advance(0);
+        txn.set_cursor(0);
         txn.commit().await.expect("the write succeeds");
         let deps = Deps::new(storage);
         let (reply, answer) = Reply::channel();
@@ -305,7 +293,7 @@ mod tests {
         let storage = Arc::new(InMemoryStorage::default());
         let mut txn = storage.begin();
         txn.create_flow(flow("orders", 100));
-        txn.advance(0);
+        txn.set_cursor(0);
         txn.commit().await.expect("the write succeeds");
         let deps = Deps::new(storage);
         let (reply, answer) = Reply::channel();

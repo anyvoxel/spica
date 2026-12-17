@@ -1,16 +1,15 @@
 //! Fixtures shared by the runtime's unit tests: a Flow at a known address, a task that does nothing, and a
-//! reconciler that answers every change with one — what the chain's seams need to see traffic without any
-//! object's reconciler existing yet.
+//! dispatcher that answers every change with one — what the chain's seams need to see traffic without any
+//! object's dispatcher existing yet.
 
 use async_trait::async_trait;
 
+use spica_protocol::{Event, Flow, ObjectKey, ObjectKind, ObjectMeta, ObjectName, ObjectUid};
+
 use crate::error::ExecutionError;
-use crate::flow::Flow;
-use crate::object::{ObjectKey, ObjectKind, ObjectMeta, ObjectName, ObjectUid};
-use crate::reconcile::Reconciler;
 use crate::request::Request;
+use crate::runtime::dispatch::TaskDispatcher;
 use crate::runtime::{Enqueuer, ReconcileCtx, Task};
-use crate::types::Event;
 
 /// The address of the Flow named `name`, in the default scope.
 pub(crate) fn flow_key(name: &str) -> ObjectKey {
@@ -51,12 +50,12 @@ impl Task for NoopTask {
     }
 }
 
-/// A reconciler that answers every change with a task for the changed object, and every request with
-/// nothing. It is the smallest reconciler that still reaches the queue, so a test can watch an arrival turn
-/// into work without an object's own reconciler existing yet.
+/// A dispatcher that answers every change with a task for the changed object, and every request with
+/// nothing. It is the smallest dispatcher that still reaches the queue, so a test can watch an arrival turn
+/// into work without an object's own dispatcher existing yet.
 pub(crate) struct RaisesTasks;
 
-impl Reconciler for RaisesTasks {
+impl TaskDispatcher for RaisesTasks {
     fn changed(&self, event: &Event, queue: &Enqueuer) {
         queue.enqueue(Box::new(NoopTask::new(event.object.key())));
     }

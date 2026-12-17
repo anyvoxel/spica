@@ -1,5 +1,13 @@
 [workspace]
-members = ["crates/asl", "crates/engine"]
+members = [
+    "crates/asl",
+    "crates/engine",
+    "crates/logstream",
+    "crates/logstream-memory",
+    "crates/protocol",
+    "crates/storage",
+    "crates/storage-memory",
+]
 resolver = "2"
 
 [workspace.package]
@@ -17,6 +25,11 @@ serde_json = "1.0.151"
 serde_with = "3.21.0"
 spica-asl = { path = "crates/asl" }
 spica-engine = { path = "crates/engine" }
+spica-logstream = { path = "crates/logstream" }
+spica-logstream-memory = { path = "crates/logstream-memory" }
+spica-protocol = { path = "crates/protocol" }
+spica-storage = { path = "crates/storage" }
+spica-storage-memory = { path = "crates/storage-memory" }
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "sync", "macros"] }
 tracing = "0.1"

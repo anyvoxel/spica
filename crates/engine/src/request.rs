@@ -1,19 +1,19 @@
+use serde_json::Value;
+
+use spica_protocol::{Execution, Flow, FlowVersion, ObjectName};
+
 use crate::error::ExecutionError;
-use crate::execution::Execution;
-use crate::flow::Flow;
-use crate::flow_version::FlowVersion;
-use crate::object::ObjectName;
 use crate::runtime::Reply;
 
 /// What an external caller asks the engine for.
 ///
 /// §5.3 item 2 keeps requests off the log — a request is an intent, and what becomes durable is the change
 /// it produces — but not out of the chain: it enters at the informer, exactly where a change does, so the
-/// reconcilers decide what answers it rather than a caller naming the work itself.
+/// dispatchers decide what answers it rather than a caller naming the work itself.
 ///
 /// The reply travels with the request so each kind is answered with its own type: a create with the Flow it
 /// wrote, a publish with the version it appended, an execution with the row that pins its version. A
-/// reconciler takes a request by copying that reply into the task that answers it.
+/// dispatcher takes a request by copying that reply into the task that answers it.
 #[derive(Clone, Debug)]
 pub enum Request {
     /// Ask for a Flow named `name`, starting at `definition` as its first version. A name that is already
@@ -34,12 +34,22 @@ pub enum Request {
     },
 
     /// Ask for an Execution named `name`, running one version of `flow` — `version` when the caller names
-    /// one, otherwise the version the Flow points at when the create is decided. A name that is already
-    /// taken is refused: an Execution is one run, so a repeated create may not quietly answer with another.
+    /// one, otherwise the version the Flow points at when the create is decided. `input` is the data the run
+    /// starts with, already normalised by the caller-facing API. A name that is already taken is refused: an
+    /// Execution is one run, so a repeated create may not quietly answer with another.
     CreateExecution {
         name: ObjectName,
         flow: ObjectName,
         version: Option<u64>,
+        input: Value,
+        reply: Reply<Execution>,
+    },
+
+    /// Ask for the Execution named `name` to be deleted. The answer is the row carrying the deletion mark:
+    /// the object is gone from the projection only once its own reconciler has removed everything it owns
+    /// and then itself, so the caller learns the request was accepted, not that the run is gone.
+    DeleteExecution {
+        name: ObjectName,
         reply: Reply<Execution>,
     },
 }
@@ -52,6 +62,7 @@ impl Request {
             Self::CreateFlow { reply, .. } => reply.reject(error),
             Self::PublishFlowVersion { reply, .. } => reply.reject(error),
             Self::CreateExecution { reply, .. } => reply.reject(error),
+            Self::DeleteExecution { reply, .. } => reply.reject(error),
         }
     }
 }

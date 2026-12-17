@@ -3,10 +3,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_channel::{Receiver, Sender};
 
-use crate::deps::Deps;
-use crate::logstream::LogStream;
-use crate::object::ObjectKey;
+use spica_logstream::LogStream;
+use spica_protocol::ObjectKey;
+
 use crate::runtime::Task;
+use crate::runtime::deps::Deps;
 use crate::runtime::job::{self, Job};
 
 /// The scheduling side of the chain: what is waiting, what is occupied, what an appended entry still owes,
@@ -168,9 +169,9 @@ impl State {
 mod tests {
     use async_channel::Receiver;
 
-    use crate::logstream::InMemoryLogStream;
-    use crate::storage::InMemoryStorage;
     use crate::testing::{NoopTask, flow_key};
+    use spica_logstream_memory::InMemoryLogStream;
+    use spica_storage_memory::InMemoryStorage;
 
     use super::*;
 

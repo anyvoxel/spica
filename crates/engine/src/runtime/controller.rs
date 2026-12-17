@@ -6,14 +6,15 @@ use async_channel::Receiver;
 use tokio::sync::{mpsc, watch};
 use tracing::info;
 
-use crate::deps::Deps;
+use spica_protocol::{Batch, Event};
+
 use crate::error::ExecutionError;
 use crate::request::Request;
 use crate::runtime::applier::EventApplier;
+use crate::runtime::deps::Deps;
 use crate::runtime::informer::Informer;
 use crate::runtime::job::Job;
 use crate::runtime::worker::Worker;
-use crate::types::{Batch, Event};
 
 /// How long the applier waits before reading the log again.
 // TODO(durability): a clock is a guess about when the log will hold something — the log should be able to
@@ -53,19 +54,21 @@ impl Controller {
     /// every object it holds.
     ///
     /// The synthetic events are never written back — those objects are already durable — so all this does
-    /// is give each reconciler a look at what the log left behind: a counter that never reached its max
+    /// is give each dispatcher a look at what the log left behind: a counter that never reached its max
     /// carries on from where it stopped.
     ///
-    /// Flows are scanned before versions, and versions before executions, so the round keeps the order a
-    /// replay produced: a kind sorts by its position in `ObjectKind`, which is what the projection used to
-    /// yield in one pass.
+    /// Flows are scanned before versions, and each kind before the one that points at it, so the round keeps
+    /// the order a replay produced: a kind sorts by its position in `ObjectKind`, which is what the
+    /// projection used to yield in one pass.
     pub(crate) async fn resync(&mut self) -> Result<(), ExecutionError> {
         self.applier.replay().await?;
 
         let flows = self.deps.storage.list_flows().await?;
         let versions = self.deps.storage.list_flow_versions().await?;
         let executions = self.deps.storage.list_executions().await?;
-        if flows.is_empty() && versions.is_empty() && executions.is_empty() {
+        let activities = self.deps.storage.list_activities().await?;
+        if flows.is_empty() && versions.is_empty() && executions.is_empty() && activities.is_empty()
+        {
             return Ok(());
         }
         let synthetic = Batch::new(
@@ -74,6 +77,7 @@ impl Controller {
                 .map(Event::created)
                 .chain(versions.into_iter().map(Event::created))
                 .chain(executions.into_iter().map(Event::created))
+                .chain(activities.into_iter().map(Event::created))
                 .collect(),
         );
         info!(
@@ -126,7 +130,7 @@ impl Controller {
     }
 
     /// Take requests as they arrive and hand them to the informer, so a request never waits behind work it
-    /// has nothing to do with, and so which reconciler answers it is decided in the one place that decides
+    /// has nothing to do with, and so which dispatcher answers it is decided in the one place that decides
     /// what a change means (§5.3 item 2).
     ///
     /// The loop returns a future rather than being one, because it outlives this call: the informer comes in
@@ -159,11 +163,13 @@ impl Controller {
 mod tests {
     use super::*;
 
-    use crate::logstream::{InMemoryLogStream, LogStream};
     use crate::runtime::Enqueuer;
     use crate::runtime::scheduler::Scheduler;
-    use crate::storage::{InMemoryStorage, Storage};
     use crate::testing::{RaisesTasks, flow, flow_key};
+    use spica_logstream::LogStream;
+    use spica_logstream_memory::InMemoryLogStream;
+    use spica_storage::Storage;
+    use spica_storage_memory::InMemoryStorage;
 
     /// A controller over seams the test can watch, plus the queue its jobs land in: raising work hands it to
     /// the pool, so what a restart raised is what turns up there.
@@ -194,8 +200,14 @@ mod tests {
         let storage: Arc<dyn Storage> = Arc::new(InMemoryStorage::default());
         let (mut controller, jobs) = controller(&logstream, &storage);
         for now in 0..3 {
+            // The first entry brings the flow into existence; the rest update it.
+            let event = if now == 0 {
+                Event::created(flow("c", now))
+            } else {
+                Event::modified(flow("c", now))
+            };
             logstream
-                .append(&Batch::new(vec![Event::modified(flow("c", now))]))
+                .append(&Batch::new(vec![event]))
                 .await
                 .expect("the append succeeds");
         }

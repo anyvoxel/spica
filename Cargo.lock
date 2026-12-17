@@ -790,11 +790,62 @@ version = "0.1.0"
 dependencies = [
  "async-channel",
  "async-trait",
- "thiserror",
+ "serde_json",
+ "spica-asl",
+ "spica-logstream",
+ "spica-logstream-memory",
+ "spica-protocol",
+ "spica-storage",
+ "spica-storage-memory",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "spica-logstream"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "spica-protocol",
+]
+
+[[package]]
+name = "spica-logstream-memory"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "spica-logstream",
+ "spica-protocol",
+]
+
+[[package]]
+name = "spica-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "spica-storage"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "spica-protocol",
+]
+
+[[package]]
+name = "spica-storage-memory"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "serde_json",
+ "spica-protocol",
+ "spica-storage",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

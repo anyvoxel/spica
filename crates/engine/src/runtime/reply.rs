@@ -80,10 +80,8 @@ impl<T> Reply<T> {
 mod tests {
     use super::*;
 
-    use crate::flow::Flow;
-    use crate::flow_version::FlowVersion;
-    use crate::object::{ObjectMeta, ObjectName, ObjectUid};
     use crate::testing::flow;
+    use spica_protocol::{Flow, FlowVersion, ObjectMeta, ObjectName, ObjectUid};
 
     /// A version row of the same fixture, so the other request's type is exercised too.
     fn published() -> FlowVersion {

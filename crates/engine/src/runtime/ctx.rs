@@ -1,25 +1,22 @@
 use std::sync::Arc;
 
-use crate::deps::{Clock, Deps, IdGenerator};
-use crate::error::ExecutionError;
-use crate::execution::Execution;
-use crate::flow::Flow;
-use crate::flow_version::FlowVersion;
-use crate::object::{ObjectKey, ObjectUid};
-use crate::runtime::SideEffects;
-use crate::storage::Txn;
-use crate::types::Batch;
+use spica_protocol::{Batch, ObjectUid};
+use spica_storage::Txn;
 
-/// One reconcile's session over its own writes, plus the two inputs it cannot derive from the projection.
+use crate::runtime::SideEffects;
+use crate::runtime::deps::{Clock, Deps, IdGenerator};
+
+/// One reconcile's session: the transaction it stages into, plus the inputs it cannot derive from the
+/// projection.
 ///
 /// A staged write is invisible to everything else — it reaches the projection only once the batch it
 /// belongs to has been appended and folded back out of the log — but the reconcile that made it reads it
-/// back. That is what lets a task decide a step, write it, and keep deciding on top of what it wrote,
-/// without the engine having to write anything twice.
+/// back through [`txn`](ReconcileCtx::txn). That is what lets a task decide a step, write it, and keep
+/// deciding on top of what it wrote, without the engine having to write anything twice.
 ///
-/// The session is a transaction, and the executor drops it: the projection is written by folding the
-/// entry back out of the log, never by the code that decided the change. So a reconcile stages through the
-/// same calls the applier commits with, which is what keeps the two halves of a batch the same batch.
+/// The transaction is handed out rather than mirrored: a new staged operation is a method on [`Txn`], not
+/// another forwarding method here. The executor takes the batch out at the end, so the projection is
+/// written by folding the entry back out of the log, never by the code that decided the change.
 pub struct ReconcileCtx {
     txn: Box<dyn Txn>,
     clock: Arc<dyn Clock>,
@@ -37,46 +34,10 @@ impl ReconcileCtx {
         }
     }
 
-    /// Read a Flow: what this reconcile has written to it, or else the projection's row.
-    pub async fn get_flow(&mut self, key: &ObjectKey) -> Result<Option<Flow>, ExecutionError> {
-        self.txn.get_flow(key).await
-    }
-
-    /// Read a FlowVersion: what this reconcile has written, or else the projection's row.
-    pub async fn get_flow_version(
-        &mut self,
-        key: &ObjectKey,
-    ) -> Result<Option<FlowVersion>, ExecutionError> {
-        self.txn.get_flow_version(key).await
-    }
-
-    /// Read an Execution: what this reconcile has written, or else the projection's row.
-    pub async fn get_execution(
-        &mut self,
-        key: &ObjectKey,
-    ) -> Result<Option<Execution>, ExecutionError> {
-        self.txn.get_execution(key).await
-    }
-
-    /// Stage a Flow that did not exist. Creating and updating are told apart here rather than guessed
-    /// at fold time, because only the caller knows which one it is doing.
-    pub fn create_flow(&mut self, flow: Flow) {
-        self.txn.create_flow(flow);
-    }
-
-    /// Stage a change to a Flow that exists.
-    pub fn update_flow(&mut self, flow: Flow) {
-        self.txn.update_flow(flow);
-    }
-
-    /// Stage a FlowVersion that did not exist.
-    pub fn create_flow_version(&mut self, version: FlowVersion) {
-        self.txn.create_flow_version(version);
-    }
-
-    /// Stage an Execution that did not exist.
-    pub fn create_execution(&mut self, execution: Execution) {
-        self.txn.create_execution(execution);
+    /// The transaction this reconcile stages into and reads back from: what is committed, with this
+    /// reconcile's own writes applied, so a step can be decided and built on in one pass.
+    pub fn txn(&mut self) -> &mut dyn Txn {
+        &mut *self.txn
     }
 
     /// Unix seconds at the moment the reconcile reads it: what a task stamps a change with.
