@@ -3,10 +3,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use uuid::Uuid;
 
-use crate::object::ObjectUid;
-use crate::storage::Storage;
+use spica_protocol::ObjectUid;
+use spica_storage::Storage;
 
-/// The ambient inputs a reconcile needs, so a reconciler's signature does not grow one parameter per
+/// The ambient inputs a reconcile needs, so a dispatcher's signature does not grow one parameter per
 /// dependency as the engine gains them. Cheap to copy: it is a bag of handles.
 #[derive(Clone)]
 pub struct Deps {

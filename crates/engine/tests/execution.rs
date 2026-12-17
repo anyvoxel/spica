@@ -4,14 +4,22 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde_json::json;
 use spica_engine::{
-    Engine, EngineBuilder, Execution, ExecutionError, InMemoryLogStream, InMemoryStorage,
-    LogStream, ObjectKind, Storage,
+    ActivityStatus, ChangeKind, Engine, EngineBuilder, Execution, ExecutionError, ExecutionStatus,
+    InMemoryLogStream, InMemoryStorage, LogStream, Object, ObjectKind, Storage,
 };
 
-/// The definition every flow starts with: an execution only needs a published version to pin, since the
-/// engine does not interpret definitions.
-const INITIAL: &str = r#"{"StartAt":"Init","States":{}}"#;
+/// A Pass that ends the run and passes its input through: an Execution of it hands its input to the
+/// Activity and reads that same input back as the run's output.
+const INITIAL: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","End":true}}}"#;
+
+/// A Pass whose literal `Output` replaces whatever the run was started with.
+const LITERAL: &str =
+    r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","Output":{"total":3},"End":true}}}"#;
+
+/// A definition whose Output the engine cannot evaluate yet.
+const JSONATA: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","Output":{"total":"{% $states.input.order %}"},"End":true}}}"#;
 
 /// An engine over fresh in-memory seams, with the log it was built on.
 async fn engine() -> (Engine, Arc<dyn LogStream>) {
@@ -24,16 +32,23 @@ async fn engine() -> (Engine, Arc<dyn LogStream>) {
     (engine, logstream)
 }
 
-/// Wait until the named Execution reads back. A request answers once its write is durable, but the
-/// projection catches up a moment later, so what a caller waits on is still the state it produces.
-async fn execution_once_there(engine: &Engine, name: &str) -> Execution {
+/// Wait until the named Execution reads back in the state the run is expected to reach. A request answers
+/// once its write is durable, but the projection catches up a moment later, so what a caller waits on is
+/// still the state it produces.
+async fn execution_until(
+    engine: &Engine,
+    name: &str,
+    done: impl Fn(&Execution) -> bool,
+) -> Execution {
     for _ in 0..200 {
-        if let Some(execution) = engine.get_execution(name).await.expect("the read succeeds") {
+        if let Some(execution) = engine.get_execution(name).await.expect("the read succeeds")
+            && done(&execution)
+        {
             return execution;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("the engine did not create the execution {name:?} in time");
+    panic!("the engine did not move the execution {name:?} to the expected state in time");
 }
 
 /// Wait until the named Flow reads back at `latest_version`. A create answers once durable, but the
@@ -54,6 +69,78 @@ async fn flow_once_at(engine: &Engine, name: &str, latest_version: u64) {
     panic!("the engine did not move {name:?} to version {latest_version} in time");
 }
 
+/// How many Created entries for `run-1` the log carries. The run's own progress adds Modified entries, so
+/// counting the whole log would measure the runtime rather than the request under test.
+async fn run_creations(logstream: &Arc<dyn LogStream>) -> usize {
+    let mut count = 0;
+    let mut position = 1;
+    while let Some((_, batch)) = logstream
+        .stream_read(position)
+        .await
+        .expect("the read succeeds")
+    {
+        count += batch
+            .events()
+            .iter()
+            .filter(|event| {
+                event.kind == ChangeKind::Created
+                    && matches!(
+                        &event.object,
+                        Object::Execution(execution) if execution.meta.name.as_str() == "run-1"
+                    )
+            })
+            .count();
+        position += 1;
+    }
+    count
+}
+
+/// Wait until the named Execution is gone from the projection. A delete answers once its mark is durable,
+/// but the rows disappear later, as each object's own reconciler removes itself.
+async fn execution_gone(engine: &Engine, name: &str) {
+    for _ in 0..200 {
+        if engine
+            .get_execution(name)
+            .await
+            .expect("the read succeeds")
+            .is_none()
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the engine did not remove the execution {name:?} in time");
+}
+
+/// How many Deleted entries for one run and its Activities the log carries: one per object, and nothing
+/// more than once.
+async fn deletions_of(logstream: &Arc<dyn LogStream>, execution: &str) -> (usize, usize) {
+    let mut executions = 0;
+    let mut activities = 0;
+    let prefix = format!("{execution}.");
+    let mut position = 1;
+    while let Some((_, batch)) = logstream
+        .stream_read(position)
+        .await
+        .expect("the read succeeds")
+    {
+        for event in batch.events() {
+            if event.kind != ChangeKind::Deleted {
+                continue;
+            }
+            match &event.object {
+                Object::Execution(row) if row.meta.name.as_str() == execution => executions += 1,
+                Object::Activity(row) if row.meta.name.as_str().starts_with(&prefix) => {
+                    activities += 1;
+                }
+                _ => {}
+            }
+        }
+        position += 1;
+    }
+    (executions, activities)
+}
+
 /// An Execution names a version, not a flow: the version's owner already names its flow and pins that
 /// incarnation, so the row itself carries only the version reference.
 #[tokio::test]
@@ -66,14 +153,24 @@ async fn a_created_execution_names_the_version_it_runs() {
     flow_once_at(&engine, "orders", 1).await;
 
     let created = engine
-        .create_execution("run-1", "orders", None)
+        .create_execution("run-1", "orders", None, None)
         .await
         .expect("the request is accepted");
-    let read_back = execution_once_there(&engine, "run-1").await;
-
+    assert_eq!(created.status, ExecutionStatus::Running);
     assert_eq!(
-        created, read_back,
-        "the answer is the row the projection applied"
+        created.input,
+        json!({}),
+        "without an input the run starts from ASL's default"
+    );
+
+    let completed = execution_until(&engine, "run-1", |execution| {
+        execution.status == ExecutionStatus::Completed
+    })
+    .await;
+    assert_eq!(
+        completed.output,
+        Some(json!({})),
+        "the Pass passed the input through as its output"
     );
     assert_eq!(created.flow_version.kind, ObjectKind::FlowVersion);
     assert_eq!(
@@ -109,7 +206,7 @@ async fn a_created_execution_names_the_version_it_runs() {
     );
 
     let executions = engine.list_executions().await.expect("the read succeeds");
-    assert_eq!(executions, [created]);
+    assert_eq!(executions, [completed]);
 }
 
 /// An explicit version is the one pinned even after the flow moves on: a caller re-running history asks
@@ -122,17 +219,17 @@ async fn an_execution_pins_the_version_it_was_created_with() {
         .await
         .expect("the request is accepted");
     engine
-        .publish_flow_version("orders", r#"{"v":2}"#)
+        .publish_flow_version("orders", LITERAL)
         .await
         .expect("the request is accepted");
     flow_once_at(&engine, "orders", 2).await;
 
     let latest = engine
-        .create_execution("run-latest", "orders", None)
+        .create_execution("run-latest", "orders", None, None)
         .await
         .expect("the request is accepted");
     let pinned = engine
-        .create_execution("run-pinned", "orders", Some(1))
+        .create_execution("run-pinned", "orders", Some(1), None)
         .await
         .expect("the request is accepted");
 
@@ -142,6 +239,133 @@ async fn an_execution_pins_the_version_it_was_created_with() {
         latest.flow_version.uid, pinned.flow_version.uid,
         "each execution carries the version it actually runs"
     );
+
+    let latest = execution_until(&engine, "run-latest", |execution| {
+        execution.status == ExecutionStatus::Completed
+    })
+    .await;
+    assert_eq!(
+        latest.output,
+        Some(json!({"total": 3})),
+        "the latest run executes v2's definition"
+    );
+    let pinned = execution_until(&engine, "run-pinned", |execution| {
+        execution.status == ExecutionStatus::Completed
+    })
+    .await;
+    assert_eq!(
+        pinned.output,
+        Some(json!({})),
+        "the pinned run executes v1's definition, not the newest"
+    );
+}
+
+/// A run carries its input to the first Activity and reads that Activity's output back, which is what
+/// makes a Pass a run rather than a row.
+#[tokio::test]
+async fn a_run_hands_its_input_to_the_start_state_and_reads_its_output_back() {
+    let (engine, _) = engine().await;
+    engine
+        .create_flow("orders", INITIAL)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+
+    let created = engine
+        .create_execution("run-1", "orders", None, Some(json!({"order": "a"})))
+        .await
+        .expect("the request is accepted");
+    assert_eq!(created.input, json!({"order": "a"}));
+
+    let completed = execution_until(&engine, "run-1", |execution| {
+        execution.status == ExecutionStatus::Completed
+    })
+    .await;
+    assert_eq!(completed.output, Some(json!({"order": "a"})));
+
+    let activity = engine
+        .get_activity("run-1", "Init")
+        .await
+        .expect("the read succeeds")
+        .expect("the run activated its start state");
+    assert_eq!(activity.status, ActivityStatus::Completed);
+    assert_eq!(activity.state, "Init");
+    assert_eq!(activity.input, json!({"order": "a"}));
+    assert_eq!(activity.output, Some(json!({"order": "a"})));
+    assert_eq!(
+        activity
+            .meta
+            .owner
+            .as_ref()
+            .expect("the activity names its run")
+            .uid,
+        created.meta.uid
+    );
+}
+
+/// A literal `Output` replaces the input: the run's result is the Activity's, not the input echoed back.
+#[tokio::test]
+async fn a_literal_output_replaces_the_input() {
+    let (engine, _) = engine().await;
+    engine
+        .create_flow("orders", LITERAL)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+
+    engine
+        .create_execution("run-1", "orders", None, Some(json!({"order": "a"})))
+        .await
+        .expect("the request is accepted");
+    let completed = execution_until(&engine, "run-1", |execution| {
+        execution.status == ExecutionStatus::Completed
+    })
+    .await;
+
+    assert_eq!(completed.output, Some(json!({"total": 3})));
+}
+
+/// A definition the engine cannot run fails the run, not the create: the create only pins a definition,
+/// and what it turns out to do is the run's business.
+#[tokio::test]
+async fn a_definition_the_engine_cannot_run_fails_the_run() {
+    let (engine, _) = engine().await;
+    engine
+        .create_flow("orders", JSONATA)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+
+    let created = engine
+        .create_execution("run-1", "orders", None, Some(json!({"order": "a"})))
+        .await
+        .expect("the request is accepted");
+    assert_eq!(
+        created.status,
+        ExecutionStatus::Running,
+        "the create succeeds; the run decides the rest"
+    );
+
+    let failed = execution_until(&engine, "run-1", |execution| {
+        execution.status == ExecutionStatus::Failed
+    })
+    .await;
+    let reason = failed.reason.as_deref().expect("a failure says why");
+    assert!(
+        reason.contains("JSONata"),
+        "the reason names the unsupported expression: {reason}"
+    );
+
+    let activity = engine
+        .get_activity("run-1", "Init")
+        .await
+        .expect("the read succeeds")
+        .expect("the run activated its start state");
+    assert_eq!(activity.status, ActivityStatus::Failed);
+    assert_eq!(
+        activity.reason, failed.reason,
+        "the run carries the activity's reason"
+    );
 }
 
 #[tokio::test]
@@ -149,7 +373,7 @@ async fn creating_an_execution_of_an_absent_flow_is_refused() {
     let (engine, logstream) = engine().await;
 
     let error = engine
-        .create_execution("run-1", "ghost", None)
+        .create_execution("run-1", "ghost", None, None)
         .await
         .expect_err("the flow does not exist");
     assert!(matches!(error, ExecutionError::NotFound(_)));
@@ -181,7 +405,7 @@ async fn a_version_that_was_never_published_is_refused() {
         .expect("the request is accepted");
 
     let error = engine
-        .create_execution("run-1", "orders", Some(9))
+        .create_execution("run-1", "orders", Some(9), None)
         .await
         .expect_err("the version does not exist");
     assert!(matches!(error, ExecutionError::NotFound(_)));
@@ -213,12 +437,12 @@ async fn creating_the_same_execution_twice_keeps_the_first_run() {
         .expect("the request is accepted");
     flow_once_at(&engine, "orders", 1).await;
     let created = engine
-        .create_execution("run-1", "orders", None)
+        .create_execution("run-1", "orders", None, None)
         .await
         .expect("the request is accepted");
 
     let error = engine
-        .create_execution("run-1", "orders", None)
+        .create_execution("run-1", "orders", None, None)
         .await
         .expect_err("the name is taken");
     assert!(matches!(error, ExecutionError::AlreadyExists(_)));
@@ -232,13 +456,10 @@ async fn creating_the_same_execution_twice_keeps_the_first_run() {
         again.meta.uid, created.meta.uid,
         "the repeated request left the existing run alone"
     );
-    assert!(
-        logstream
-            .stream_read(3)
-            .await
-            .expect("the read succeeds")
-            .is_none(),
-        "the repeated request appended nothing: flow, then execution"
+    assert_eq!(
+        run_creations(&logstream).await,
+        1,
+        "the repeated request appended no second Execution"
     );
 }
 
@@ -247,7 +468,7 @@ async fn a_name_that_is_not_a_label_is_refused() {
     let (engine, logstream) = engine().await;
 
     let error = engine
-        .create_execution("Not A Label", "orders", None)
+        .create_execution("Not A Label", "orders", None, None)
         .await
         .expect_err("the name is refused before it reaches the chain");
     assert!(matches!(error, ExecutionError::InvalidRequest(_)));
@@ -285,11 +506,19 @@ async fn a_restart_rebuilds_executions_from_the_log() {
         .await
         .expect("the request is accepted");
     flow_once_at(&engine, "orders", 1).await;
-    let created = engine
-        .create_execution("run-1", "orders", None)
+    engine
+        .create_execution("run-1", "orders", None, Some(json!({"order": "a"})))
         .await
         .expect("the request is accepted");
-    execution_once_there(&engine, "run-1").await;
+    let completed = execution_until(&engine, "run-1", |execution| {
+        execution.status == ExecutionStatus::Completed
+    })
+    .await;
+    let activity = engine
+        .get_activity("run-1", "Init")
+        .await
+        .expect("the read succeeds")
+        .expect("the run activated its start state");
     drop(engine);
 
     // A fresh projection: what comes back can only come from the log.
@@ -304,5 +533,117 @@ async fn a_restart_rebuilds_executions_from_the_log() {
         .await
         .expect("the read succeeds")
         .expect("the replay rebuilt the execution");
-    assert_eq!(run, created, "the row survived the restart unchanged");
+    assert_eq!(run, completed, "the row survived the restart unchanged");
+    let rebuilt = recovered
+        .get_activity("run-1", "Init")
+        .await
+        .expect("the read succeeds")
+        .expect("the replay rebuilt the activity");
+    assert_eq!(
+        rebuilt, activity,
+        "the activity survived the restart unchanged"
+    );
+}
+
+/// Deleting a run is asynchronous: the request answers with the mark, and the run and its Activity then
+/// remove themselves — the run last, once the Activity it owned is gone.
+#[tokio::test]
+async fn deleting_an_execution_removes_it_and_its_activity() {
+    let (engine, logstream) = engine().await;
+    engine
+        .create_flow("orders", INITIAL)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+    engine
+        .create_execution("run-1", "orders", None, None)
+        .await
+        .expect("the request is accepted");
+    execution_until(&engine, "run-1", |execution| {
+        execution.status == ExecutionStatus::Completed
+    })
+    .await;
+
+    let marked = engine
+        .delete_execution("run-1")
+        .await
+        .expect("the request is accepted");
+    assert!(
+        marked.meta.deletion_timestamp.is_some(),
+        "the answer is the row carrying the mark"
+    );
+
+    execution_gone(&engine, "run-1").await;
+    assert!(
+        engine
+            .get_activity("run-1", "Init")
+            .await
+            .expect("the read succeeds")
+            .is_none(),
+        "the activity went with its run"
+    );
+    assert!(
+        engine
+            .list_activities("run-1")
+            .await
+            .expect("the read succeeds")
+            .is_empty(),
+        "nothing of the run is left behind"
+    );
+    assert_eq!(
+        deletions_of(&logstream, "run-1").await,
+        (1, 1),
+        "each object removes itself exactly once"
+    );
+}
+
+/// There is nothing to mark when the run does not exist, and a refusal writes nothing.
+#[tokio::test]
+async fn deleting_an_absent_execution_is_refused() {
+    let (engine, logstream) = engine().await;
+
+    let error = engine
+        .delete_execution("ghost")
+        .await
+        .expect_err("there is nothing to delete");
+    assert!(matches!(error, ExecutionError::NotFound(_)));
+
+    assert!(
+        logstream
+            .stream_read(1)
+            .await
+            .expect("the read succeeds")
+            .is_none(),
+        "a refused delete appended nothing"
+    );
+}
+
+/// Once the old run is gone, its name is free: a recreated run is a new incarnation, not the old row.
+#[tokio::test]
+async fn a_deleted_execution_name_can_be_reused() {
+    let (engine, _) = engine().await;
+    engine
+        .create_flow("orders", INITIAL)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+    let created = engine
+        .create_execution("run-1", "orders", None, None)
+        .await
+        .expect("the request is accepted");
+
+    engine
+        .delete_execution("run-1")
+        .await
+        .expect("the request is accepted");
+    execution_gone(&engine, "run-1").await;
+
+    let recreated = engine
+        .create_execution("run-1", "orders", None, None)
+        .await
+        .expect("the name is free again");
+    assert_ne!(
+        recreated.meta.uid, created.meta.uid,
+        "the recreated run is a new incarnation"
+    );
 }

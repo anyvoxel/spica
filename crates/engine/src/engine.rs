@@ -1,47 +1,54 @@
 use std::sync::Arc;
 
+use serde_json::Value;
 use tokio::sync::mpsc;
 use tracing::info;
 
-use crate::deps::Deps;
+use spica_logstream::LogStream;
+use spica_protocol::{Activity, Execution, Flow, FlowVersion, ObjectKey, ObjectKind, ObjectName};
+use spica_storage::Storage;
+
+use crate::behaviors::activity::ActivityTaskDispatcher;
+use crate::behaviors::execution::ExecutionTaskDispatcher;
+use crate::behaviors::flow::FlowTaskDispatcher;
 use crate::error::ExecutionError;
-use crate::execution::{Execution, ExecutionReconciler};
-use crate::flow::{Flow, FlowReconciler};
-use crate::flow_version::FlowVersion;
-use crate::logstream::LogStream;
-use crate::object::{ObjectKey, ObjectKind, ObjectName};
-use crate::reconcile::Reconciler;
 use crate::request::Request;
 use crate::runtime::applier::EventApplier;
 use crate::runtime::controller::Controller;
+use crate::runtime::deps::Deps;
+use crate::runtime::dispatch::TaskDispatcher;
 use crate::runtime::informer::Informer;
 use crate::runtime::scheduler::Scheduler;
 use crate::runtime::{Enqueuer, Reply};
-use crate::storage::Storage;
 
 /// Builds a running [`Engine`] over a log stream and a projection.
 pub struct EngineBuilder {
     logstream: Arc<dyn LogStream>,
     storage: Arc<dyn Storage>,
-    reconcilers: Vec<Arc<dyn Reconciler>>,
+    dispatchers: Vec<Arc<dyn TaskDispatcher>>,
     workers: usize,
 }
 
 impl EngineBuilder {
-    /// Wire the engine to its durable seams. The reconcilers the engine ships — the ones that answer Flow
-    /// and Execution requests — are installed here, and [`reconciler`](EngineBuilder::reconciler) adds to
-    /// them: an engine that does not recognize a subject is an engine that cannot maintain it.
+    /// Wire the engine to its durable seams. The dispatchers the engine ships — the ones that answer Flow
+    /// and Execution requests and queue the work that runs Activities — are installed here, and
+    /// [`dispatcher`](EngineBuilder::dispatcher) adds to them: an engine that does not recognize a subject
+    /// is an engine that cannot maintain it.
     pub fn new(logstream: Arc<dyn LogStream>, storage: Arc<dyn Storage>) -> Self {
         Self {
             logstream,
             storage,
-            reconcilers: vec![Arc::new(FlowReconciler), Arc::new(ExecutionReconciler)],
+            dispatchers: vec![
+                Arc::new(FlowTaskDispatcher),
+                Arc::new(ExecutionTaskDispatcher),
+                Arc::new(ActivityTaskDispatcher),
+            ],
             workers: default_workers(),
         }
     }
 
-    pub fn reconciler(mut self, reconciler: Arc<dyn Reconciler>) -> Self {
-        self.reconcilers.push(reconciler);
+    pub fn dispatcher(mut self, dispatcher: Arc<dyn TaskDispatcher>) -> Self {
+        self.dispatchers.push(dispatcher);
         self
     }
 
@@ -60,7 +67,7 @@ impl EngineBuilder {
         // and the pool is handed the other end of it.
         let (scheduler, jobs) = Scheduler::new(deps.clone(), Arc::clone(&self.logstream));
         let enqueuer = Enqueuer::new(Arc::clone(&scheduler));
-        let informer = Arc::new(Informer::new(self.reconcilers, enqueuer));
+        let informer = Arc::new(Informer::new(self.dispatchers, enqueuer));
         let applier = EventApplier::new(
             deps.clone(),
             Arc::clone(&self.logstream),
@@ -102,8 +109,9 @@ pub struct Engine {
 
 impl Engine {
     /// Ask for a Flow named `name`, running `definition` as its first version. §5.3 item 2 gives requests
-    /// their own way in: the request reaches [`FlowReconciler`], which turns it into the task that creates
-    /// the flow and v1 — and from there the create is scheduled and made idempotent like any other work.
+    /// their own way in: the request reaches [`FlowTaskDispatcher`], which turns it into the task that
+    /// creates the flow and v1 — and from there the create is scheduled and made idempotent like any other
+    /// work.
     ///
     /// Returns the Flow the entry carries — its name, uid, timestamps and `latest_version`, already naming
     /// v1 — once that entry is durable on the log, not once it is visible: the projection catches up by
@@ -150,26 +158,50 @@ impl Engine {
     }
 
     /// Ask for an Execution named `name`, running one version of `flow`. `version` names the version to
-    /// run; without one, the create pins whatever the Flow points at when the task decides it.
+    /// run; without one, the create pins whatever the Flow points at when the task decides it. `input` is
+    /// the data the run starts with; without one it starts from `{}`, ASL's default input.
     ///
-    /// Returns the Execution the entry carries — pinned to the version's name and uid — once that entry is
-    /// durable on the log. An absent flow, an unpublished version, or a name already taken is an error.
+    /// Returns the Execution the entry carries — pinned to the version's name and uid, `Running`, with the
+    /// input it was started with — once that entry is durable on the log. An absent flow, an unpublished
+    /// version, or a name already taken is an error; whether the run itself can execute its definition is
+    /// decided afterwards, by the run's own status.
     pub async fn create_execution(
         &self,
         name: impl Into<String>,
         flow: impl Into<String>,
         version: Option<u64>,
+        input: Option<Value>,
     ) -> Result<Execution, ExecutionError> {
         let name = ObjectName::new(name)?;
         let flow = ObjectName::new(flow)?;
+        let input = input.unwrap_or_else(|| Value::Object(serde_json::Map::new()));
         let (reply, answer) = Reply::channel();
         self.request_sender
             .send(Request::CreateExecution {
                 name,
                 flow,
                 version,
+                input,
                 reply,
             })
+            .map_err(|_| ExecutionError::Stopped)?;
+        answer.await.map_err(|_| ExecutionError::Stopped)?
+    }
+
+    /// Ask for the Execution named `name` to be deleted.
+    ///
+    /// Deletion is asynchronous: the request only marks the run, and what removes rows is the run and its
+    /// Activity converging on the mark, each object its own reconciler. So the returned row carries a
+    /// `deletion_timestamp` and the run stays readable — and may still finish its current step — until it is
+    /// gone. A name that is absent, or a run that is already being deleted, is an error.
+    pub async fn delete_execution(
+        &self,
+        name: impl Into<String>,
+    ) -> Result<Execution, ExecutionError> {
+        let name = ObjectName::new(name)?;
+        let (reply, answer) = Reply::channel();
+        self.request_sender
+            .send(Request::DeleteExecution { name, reply })
             .map_err(|_| ExecutionError::Stopped)?;
         answer.await.map_err(|_| ExecutionError::Stopped)?
     }
@@ -185,8 +217,40 @@ impl Engine {
             .await
     }
 
+    /// Read the Activity running one state of an Execution. The address is derived, so a name that is not
+    /// a label names no object and reads as absent.
+    pub async fn get_activity(
+        &self,
+        execution: &str,
+        state: &str,
+    ) -> Result<Option<Activity>, ExecutionError> {
+        let Ok(execution) = ObjectName::new(execution) else {
+            return Ok(None);
+        };
+        self.storage
+            .get_activity(&Activity::key(&execution, state))
+            .await
+    }
+
+    /// Every Activity of one Execution, in address order. An Execution name is a label, so `{execution}.`
+    /// prefixes exactly its activities.
+    pub async fn list_activities(&self, execution: &str) -> Result<Vec<Activity>, ExecutionError> {
+        let Ok(execution) = ObjectName::new(execution) else {
+            return Ok(Vec::new());
+        };
+        let prefix = format!("{execution}.");
+        let activities = self
+            .storage
+            .list_activities()
+            .await?
+            .into_iter()
+            .filter(|activity| activity.meta.name.as_str().starts_with(&prefix))
+            .collect();
+        Ok(activities)
+    }
+
     /// Every Execution, in address order: the same order a restart's synthetic round hands them to the
-    /// reconcilers.
+    /// dispatchers.
     pub async fn list_executions(&self) -> Result<Vec<Execution>, ExecutionError> {
         self.storage.list_executions().await
     }
@@ -203,7 +267,7 @@ impl Engine {
     }
 
     /// Every Flow, in address order: the same order a restart's synthetic round hands them to the
-    /// reconcilers.
+    /// dispatchers.
     pub async fn list_flows(&self) -> Result<Vec<Flow>, ExecutionError> {
         self.storage.list_flows().await
     }

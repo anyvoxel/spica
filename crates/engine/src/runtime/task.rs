@@ -1,13 +1,14 @@
 use async_trait::async_trait;
 
+use spica_protocol::ObjectKey;
+
 use crate::error::ExecutionError;
-use crate::object::ObjectKey;
 use crate::runtime::ReconcileCtx;
 
-/// One unit of work, bound to the reconciler that raised it.
+/// One unit of work, bound to the dispatcher that raised it.
 ///
 /// The executor never matches on a concrete task — §5.3 gives it a single call, `reconcile` — so a new
-/// kind of work is a new task type with its own reconciler, never another branch inside an executor.
+/// kind of work is a new task type with its own dispatcher, never another branch inside an executor.
 #[async_trait]
 pub trait Task: Send + Sync {
     /// The object this task targets. It is the scheduler's conflict key: two tasks naming the same

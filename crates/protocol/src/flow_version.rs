@@ -40,7 +40,9 @@ impl FlowVersion {
 
 /// FNV-1a 64 over the definition's bytes: a stable fingerprint the engine can compare without parsing the
 /// definition, since the JSON semantics are the scheduler's business rather than the engine's.
-pub(crate) fn fnv1a_64(definition: &str) -> u64 {
+///
+/// Public so a reader can verify a row's checksum without reimplementing the algorithm.
+pub fn fnv1a_64(definition: &str) -> u64 {
     const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0000_0100_0000_01b3;
 

@@ -1,0 +1,9 @@
+[package]
+name = "spica-logstream"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+spica-protocol.workspace = true

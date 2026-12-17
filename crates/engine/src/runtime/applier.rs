@@ -2,13 +2,13 @@ use std::sync::Arc;
 
 use tracing::debug;
 
-use crate::deps::Deps;
+use spica_logstream::LogStream;
+use spica_protocol::{Batch, ChangeKind, Object};
+
 use crate::error::ExecutionError;
-use crate::logstream::LogStream;
-use crate::object::Object;
+use crate::runtime::deps::Deps;
 use crate::runtime::informer::Informer;
 use crate::runtime::scheduler::Scheduler;
-use crate::types::{Batch, ChangeKind};
 
 /// §5.3 item 1's applier: what turns a durable entry into the object view, and — only once that has
 /// happened — hands the same events on.
@@ -41,7 +41,7 @@ impl EventApplier {
         }
     }
 
-    /// §5.3 item 3's replay: catch the projection up with the log, and say nothing to the reconcilers.
+    /// §5.3 item 3's replay: catch the projection up with the log, and say nothing to the dispatchers.
     ///
     /// Those changes are already durable, and a restart owes its work through the synthetic round raised
     /// after this — handing the replayed entries on would raise work for changes that already happened.
@@ -55,7 +55,7 @@ impl EventApplier {
     }
 
     /// §5.3 item 1: catch up with everything the log holds, handing each entry on — the projection first,
-    /// then the reconcilers, and only then the objects the entries' tasks still hold.
+    /// then the dispatchers, and only then the objects the entries' tasks still hold.
     ///
     /// The order carries the invariants. Committing first is what lets a task read the change that raised
     /// it; releasing last is what keeps an object occupied until that change is visible, so no task can
@@ -85,11 +85,15 @@ impl EventApplier {
             match (&event.object, event.kind) {
                 (Object::Flow(flow), ChangeKind::Created) => txn.create_flow(flow.clone()),
                 (Object::Flow(flow), ChangeKind::Modified) => txn.update_flow(flow.clone()),
+                (Object::Flow(flow), ChangeKind::Deleted) => txn.delete_flow(flow.clone()),
                 (Object::FlowVersion(version), ChangeKind::Created) => {
                     txn.create_flow_version(version.clone())
                 }
                 (Object::FlowVersion(version), ChangeKind::Modified) => {
                     txn.update_flow_version(version.clone())
+                }
+                (Object::FlowVersion(version), ChangeKind::Deleted) => {
+                    txn.delete_flow_version(version.clone())
                 }
                 (Object::Execution(execution), ChangeKind::Created) => {
                     txn.create_execution(execution.clone())
@@ -97,9 +101,21 @@ impl EventApplier {
                 (Object::Execution(execution), ChangeKind::Modified) => {
                     txn.update_execution(execution.clone())
                 }
+                (Object::Execution(execution), ChangeKind::Deleted) => {
+                    txn.delete_execution(execution.clone())
+                }
+                (Object::Activity(activity), ChangeKind::Created) => {
+                    txn.create_activity(activity.clone())
+                }
+                (Object::Activity(activity), ChangeKind::Modified) => {
+                    txn.update_activity(activity.clone())
+                }
+                (Object::Activity(activity), ChangeKind::Deleted) => {
+                    txn.delete_activity(activity.clone())
+                }
             }
         }
-        txn.advance(position);
+        txn.set_cursor(position);
         txn.commit().await?;
         self.cursor = position;
         debug!(
@@ -117,15 +133,15 @@ mod tests {
 
     use async_channel::Receiver;
 
-    use crate::logstream::InMemoryLogStream;
-    use crate::object::{Object, ObjectKey};
     use crate::runtime::Enqueuer;
     use crate::runtime::Task;
     use crate::runtime::job::Job;
     use crate::runtime::scheduler::Scheduler;
-    use crate::storage::{InMemoryStorage, Storage};
     use crate::testing::{NoopTask, flow, flow_key};
-    use crate::types::Event;
+    use spica_logstream_memory::InMemoryLogStream;
+    use spica_protocol::{Event, ObjectKey};
+    use spica_storage::Storage;
+    use spica_storage_memory::InMemoryStorage;
 
     /// The chain's two seams, plus the scheduler over them and the queue its jobs land in: an object being
     /// occupied is a job handed out for it, so a test watches the queue the pool would.
@@ -136,7 +152,7 @@ mod tests {
         jobs: Receiver<Job>,
     }
 
-    /// An applier wired to seams the test can watch, with no reconcilers: what these tests are about is the
+    /// An applier wired to seams the test can watch, with no dispatchers: what these tests are about is the
     /// projection and what the scheduler is owed, not the work an entry raises.
     fn applier() -> (EventApplier, Seams) {
         let logstream: Arc<dyn LogStream> = Arc::new(InMemoryLogStream::default());
@@ -175,7 +191,7 @@ mod tests {
 
     async fn append(logstream: &Arc<dyn LogStream>, object: impl Into<Object>) {
         logstream
-            .append(&Batch::new(vec![Event::modified(object)]))
+            .append(&Batch::new(vec![Event::created(object)]))
             .await
             .expect("the append succeeds");
     }

@@ -4,12 +4,13 @@ use std::sync::Arc;
 
 use tracing::{debug, error};
 
-use crate::deps::Deps;
+use spica_logstream::LogStream;
+use spica_protocol::ObjectKey;
+
 use crate::error::fatal;
-use crate::logstream::LogStream;
-use crate::object::ObjectKey;
 use crate::runtime::Task;
 use crate::runtime::ctx::ReconcileCtx;
+use crate::runtime::deps::Deps;
 use crate::runtime::scheduler::Scheduler;
 
 /// One task bound with everything it takes to carry it out: the reconcile, the append, and giving the object
@@ -105,14 +106,14 @@ mod tests {
     use super::*;
 
     use crate::error::ExecutionError;
-    use crate::flow::Flow;
-    use crate::logstream::InMemoryLogStream;
-    use crate::object::Object;
     use crate::runtime::Reply;
-    use crate::storage::{InMemoryStorage, Storage};
     use crate::testing::{NoopTask, flow, flow_key};
+    use spica_logstream_memory::InMemoryLogStream;
+    use spica_protocol::{Flow, Object};
+    use spica_storage::Storage;
+    use spica_storage_memory::InMemoryStorage;
 
-    /// A task that stages one update: the shape any reconciler's write takes.
+    /// A task that stages one update: the shape any task's write takes.
     struct Stages {
         key: ObjectKey,
         flow: Flow,
@@ -125,7 +126,7 @@ mod tests {
         }
 
         async fn reconcile(&self, ctx: &mut ReconcileCtx) -> Result<(), ExecutionError> {
-            ctx.update_flow(self.flow.clone());
+            ctx.txn().update_flow(self.flow.clone());
             Ok(())
         }
     }
@@ -154,7 +155,7 @@ mod tests {
         FailAfterAccept,
     }
 
-    /// A task that answers a caller through a side effect, the way a request reconciler does.
+    /// A task that answers a caller through a side effect, the way a dispatcher answering a request does.
     struct ForCaller {
         key: ObjectKey,
         flow: Option<Flow>,
@@ -173,7 +174,7 @@ mod tests {
             match self.answer {
                 Answer::Accept => {
                     if let Some(flow) = &self.flow {
-                        ctx.update_flow(flow.clone());
+                        ctx.txn().update_flow(flow.clone());
                     }
                     ctx.append_side_effect(move || reply.accept(answered()));
                     Ok(())
@@ -201,7 +202,7 @@ mod tests {
         for flow in flows {
             txn.create_flow(flow);
         }
-        txn.advance(0);
+        txn.set_cursor(0);
         txn.commit().await.expect("the write succeeds");
         storage
     }

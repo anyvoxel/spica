@@ -1,5 +1,6 @@
 use std::fmt;
 
+use crate::activity::Activity;
 use crate::error::ExecutionError;
 use crate::execution::Execution;
 use crate::flow::Flow;
@@ -16,6 +17,7 @@ pub enum ObjectKind {
     Flow,
     FlowVersion,
     Execution,
+    Activity,
 }
 
 impl ObjectKind {
@@ -24,6 +26,7 @@ impl ObjectKind {
             Self::Flow => "Flow",
             Self::FlowVersion => "FlowVersion",
             Self::Execution => "Execution",
+            Self::Activity => "Activity",
         }
     }
 }
@@ -238,6 +241,7 @@ pub enum Object {
     Flow(Flow),
     FlowVersion(FlowVersion),
     Execution(Execution),
+    Activity(Activity),
 }
 
 impl From<Flow> for Object {
@@ -258,6 +262,12 @@ impl From<Execution> for Object {
     }
 }
 
+impl From<Activity> for Object {
+    fn from(activity: Activity) -> Self {
+        Self::Activity(activity)
+    }
+}
+
 impl Object {
     /// The metadata of whichever kind it is. Every variant carries one.
     pub fn meta(&self) -> &ObjectMeta {
@@ -265,6 +275,7 @@ impl Object {
             Self::Flow(flow) => &flow.meta,
             Self::FlowVersion(version) => &version.meta,
             Self::Execution(execution) => &execution.meta,
+            Self::Activity(activity) => &activity.meta,
         }
     }
 
