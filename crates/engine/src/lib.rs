@@ -43,8 +43,9 @@ pub use self::runtime::{
 pub use spica_logstream::LogStream;
 pub use spica_logstream_memory::InMemoryLogStream;
 pub use spica_protocol::{
-    Activity, ActivityStatus, Batch, ChangeKind, Event, Execution, ExecutionStatus, Flow,
-    FlowVersion, Object, ObjectKey, ObjectKind, ObjectMeta, ObjectName, ObjectRef, ObjectUid,
+    Activity, ActivityPhase, ActivityStatus, Batch, ChangeKind, Event, Execution, ExecutionPhase,
+    ExecutionStatus, Flow, FlowSpec, FlowStatus, FlowVersion, Object, ObjectKey, ObjectKind,
+    ObjectMeta, ObjectName, ObjectRef, ObjectUid,
 };
 pub use spica_storage::{Storage, Txn};
 pub use spica_storage_memory::InMemoryStorage;

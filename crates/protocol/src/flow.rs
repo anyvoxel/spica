@@ -4,11 +4,24 @@ use crate::object::ObjectMeta;
 
 /// A Flow: the definition layer's named entity (§5.2), which points at the version it currently runs.
 ///
-/// The pointer is part of the flow rather than of its versions so that "which definition is live" is one
-/// read, and a publish moves it in the same batch that appends the version — a flow therefore never names
-/// a version that does not exist.
+/// Its spec is empty because a caller chooses nothing about it beyond its name: what it contains is the set
+/// of versions published to it. The pointer to the live version is therefore status — the engine's record of
+/// what the flow points at — and it moves in the same batch that appends the version it names, so a flow
+/// never names a version that does not exist.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Flow {
     pub meta: ObjectMeta,
+    pub spec: FlowSpec,
+    pub status: FlowStatus,
+}
+
+/// What a caller chooses about a Flow. Nothing yet: keeping the field means every mutable object splits the
+/// caller's intent from the engine's observation the same way, so a choice added later has a place to land.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowSpec {}
+
+/// What the engine has recorded about the Flow: the version it points at.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowStatus {
     pub latest_version: u64,
 }

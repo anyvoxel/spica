@@ -5,10 +5,17 @@ use crate::object::{ObjectKey, ObjectKind, ObjectMeta, ObjectName};
 /// One immutable version of a Flow's definition (§5.2.2).
 ///
 /// A version never changes once written — a new definition is a new version — so the row is the whole
-/// history: what the flow ran, and what it ran before, both read back from the same projection.
+/// history: what the flow ran, and what it ran before, both read back from the same projection. It has no
+/// status: nothing about a version is observed over time, so everything a caller supplied is its spec.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlowVersion {
     pub meta: ObjectMeta,
+    pub spec: FlowVersionSpec,
+}
+
+/// The definition a caller published, as the version records it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowVersionSpec {
     pub version: u64,
     pub definition: String,
     pub checksum: u64,
@@ -22,9 +29,11 @@ impl FlowVersion {
         let checksum = fnv1a_64(&definition);
         Self {
             meta,
-            version,
-            definition,
-            checksum,
+            spec: FlowVersionSpec {
+                version,
+                definition,
+                checksum,
+            },
         }
     }
 
@@ -94,8 +103,8 @@ mod tests {
     fn a_version_fingerprints_its_own_definition() {
         let version = version_of("orders", 1);
 
-        assert_eq!(version.definition, "{}");
-        assert_eq!(version.checksum, 0x08f4_4b07_b590_1a25);
+        assert_eq!(version.spec.definition, "{}");
+        assert_eq!(version.spec.checksum, 0x08f4_4b07_b590_1a25);
         assert_eq!(version.meta.kind, ObjectKind::FlowVersion);
     }
 }

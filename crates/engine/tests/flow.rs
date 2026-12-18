@@ -52,7 +52,7 @@ async fn flow_once_there(engine: &Engine, name: &str) -> Flow {
 async fn flow_once_at(engine: &Engine, name: &str, latest_version: u64) -> Flow {
     for _ in 0..200 {
         if let Some(flow) = engine.get_flow(name).await.expect("the read succeeds")
-            && flow.latest_version == latest_version
+            && flow.status.latest_version == latest_version
         {
             return flow;
         }
@@ -70,7 +70,7 @@ async fn a_created_flow_is_readable_with_its_first_version() {
         .await
         .expect("the request is accepted");
     assert_eq!(
-        created.latest_version, 1,
+        created.status.latest_version, 1,
         "a create answers the flow it wrote, already naming v1"
     );
     engine
@@ -95,7 +95,10 @@ async fn a_created_flow_is_readable_with_its_first_version() {
         )
     );
     assert_eq!(orders.meta.generation, 1, "the first incarnation");
-    assert_eq!(orders.latest_version, 1, "a flow always names a version");
+    assert_eq!(
+        orders.status.latest_version, 1,
+        "a flow always names a version"
+    );
     assert!(!orders.meta.uid.as_str().is_empty(), "a uid was minted");
     assert_eq!(
         created, orders,
@@ -107,8 +110,8 @@ async fn a_created_flow_is_readable_with_its_first_version() {
         .await
         .expect("the read succeeds")
         .expect("v1 was written with the flow");
-    assert_eq!(version.version, 1);
-    assert_eq!(version.definition, INITIAL);
+    assert_eq!(version.spec.version, 1);
+    assert_eq!(version.spec.definition, INITIAL);
     assert_eq!(version.meta.name.as_str(), "orders.v1");
     let owner = version
         .meta
@@ -124,7 +127,7 @@ async fn a_created_flow_is_readable_with_its_first_version() {
         .await
         .expect("the read succeeds");
     assert_eq!(
-        versions.iter().map(|v| v.version).collect::<Vec<_>>(),
+        versions.iter().map(|v| v.spec.version).collect::<Vec<_>>(),
         [1],
         "another flow's versions are not mixed in"
     );
@@ -190,7 +193,7 @@ async fn creating_the_same_flow_twice_keeps_the_first_incarnation() {
     );
     assert_eq!(again.meta.generation, created.meta.generation);
     assert_eq!(
-        again.latest_version, 1,
+        again.status.latest_version, 1,
         "a duplicated create does not publish a version"
     );
     assert_eq!(
@@ -266,7 +269,7 @@ async fn publishing_appends_a_version_and_moves_the_pointer() {
         .await
         .expect("the request is accepted");
     assert_eq!(
-        second_publish.version, 2,
+        second_publish.spec.version, 2,
         "a publish answers the version it appended"
     );
     let third_publish = engine
@@ -276,11 +279,11 @@ async fn publishing_appends_a_version_and_moves_the_pointer() {
     let flow = flow_once_at(&engine, "orders", 3).await;
 
     assert_eq!(
-        third_publish.version, 3,
+        third_publish.spec.version, 3,
         "each publish answers its own version"
     );
     assert_eq!(flow.meta.generation, 3, "two publishes, two updates");
-    assert_eq!(flow.latest_version, 3);
+    assert_eq!(flow.status.latest_version, 3);
 
     let second = engine
         .get_flow_version("orders", 2)
@@ -291,7 +294,7 @@ async fn publishing_appends_a_version_and_moves_the_pointer() {
         second_publish, second,
         "the answer is the version row the projection applied"
     );
-    assert_eq!(second.definition, r#"{"v":2}"#);
+    assert_eq!(second.spec.definition, r#"{"v":2}"#);
     assert_eq!(second.meta.name.as_str(), "orders.v2");
     assert_eq!(
         second
@@ -311,7 +314,7 @@ async fn publishing_appends_a_version_and_moves_the_pointer() {
     assert_eq!(
         versions
             .iter()
-            .map(|v| (v.version, v.definition.as_str()))
+            .map(|v| (v.spec.version, v.spec.definition.as_str()))
             .collect::<Vec<_>>(),
         [(1, INITIAL), (2, r#"{"v":2}"#), (3, r#"{"v":3}"#)],
         "each definition stays readable under its own version"
@@ -348,7 +351,7 @@ async fn versions_list_in_numeric_order() {
         .await
         .expect("the read succeeds");
     assert_eq!(
-        versions.iter().map(|v| v.version).collect::<Vec<_>>(),
+        versions.iter().map(|v| v.spec.version).collect::<Vec<_>>(),
         (1..=11).collect::<Vec<u64>>(),
         "v10 follows v9 even though its name sorts before v2"
     );
@@ -423,7 +426,7 @@ async fn a_restart_rebuilds_flows_and_versions_from_the_log() {
         .await
         .expect("the read succeeds")
         .expect("the replay rebuilt the flow");
-    assert_eq!(orders.latest_version, 2);
+    assert_eq!(orders.status.latest_version, 2);
     let versions = recovered
         .list_flow_versions("orders")
         .await
@@ -431,7 +434,7 @@ async fn a_restart_rebuilds_flows_and_versions_from_the_log() {
     assert_eq!(
         versions
             .iter()
-            .map(|version: &FlowVersion| (version.version, version.definition.as_str()))
+            .map(|version: &FlowVersion| (version.spec.version, version.spec.definition.as_str()))
             .collect::<Vec<_>>(),
         [(1, INITIAL), (2, r#"{"v":2}"#)]
     );

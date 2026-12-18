@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use spica_engine::{
-    Engine, EngineBuilder, Execution, ExecutionError, ExecutionStatus, LogStream, Storage,
+    Engine, EngineBuilder, Execution, ExecutionError, ExecutionPhase, LogStream, Storage,
 };
 use spica_logstream_rocksdb::RocksDbLogStream;
 use spica_storage_rocksdb::RocksDbStorage;
@@ -104,7 +104,7 @@ async fn a_restart_recovers_the_state_and_continues_the_log() {
         .await
         .expect("the run is created");
     execution_until(&engine, "run-1", |run| {
-        run.status == ExecutionStatus::Completed
+        run.status.phase == ExecutionPhase::Completed
     })
     .await;
     let entries = entry_count(&logstream).await;
@@ -119,7 +119,7 @@ async fn a_restart_recovers_the_state_and_continues_the_log() {
         "the flow survived the restart"
     );
     let run = execution_until(&engine, "run-1", |run| {
-        run.status == ExecutionStatus::Completed
+        run.status.phase == ExecutionPhase::Completed
     })
     .await;
     assert_eq!(

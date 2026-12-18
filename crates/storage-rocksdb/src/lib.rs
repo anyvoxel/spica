@@ -570,7 +570,8 @@ mod tests {
     use serde_json::json;
 
     use spica_protocol::{
-        ActivityStatus, ExecutionStatus, ObjectKind, ObjectName, ObjectRef, ObjectUid,
+        ActivityPhase, ActivitySpec, ActivityStatus, ExecutionPhase, ExecutionSpec,
+        ExecutionStatus, ObjectKind, ObjectName, ObjectRef, ObjectUid,
     };
 
     fn key(name: &str) -> ObjectKey {
@@ -583,15 +584,20 @@ mod tests {
     fn execution(name: &str, uid: &str) -> Execution {
         Execution {
             meta: ObjectMeta::new(key(name), ObjectUid::new(uid), 100),
-            flow_version: ObjectRef {
-                kind: ObjectKind::FlowVersion,
-                name: ObjectName::new("f").expect("the fixture name is valid"),
-                uid: ObjectUid::new("uid-f"),
+            spec: ExecutionSpec {
+                flow_version: ObjectRef {
+                    kind: ObjectKind::FlowVersion,
+                    name: ObjectName::new("f").expect("the fixture name is valid"),
+                    uid: ObjectUid::new("uid-f"),
+                },
+                input: json!({}),
+                cancel: false,
             },
-            status: ExecutionStatus::Running,
-            input: json!({}),
-            output: None,
-            reason: None,
+            status: ExecutionStatus {
+                phase: ExecutionPhase::Running,
+                output: None,
+                reason: None,
+            },
         }
     }
 
@@ -607,11 +613,16 @@ mod tests {
                 name: execution.meta.name.clone(),
                 uid: execution.meta.uid.clone(),
             }),
-            state: state.to_string(),
-            status: ActivityStatus::Running,
-            input: json!({}),
-            output: None,
-            reason: None,
+            spec: ActivitySpec {
+                state: state.to_string(),
+                input: json!({}),
+                cancel: false,
+            },
+            status: ActivityStatus {
+                phase: ActivityPhase::Running,
+                output: None,
+                reason: None,
+            },
         }
     }
 

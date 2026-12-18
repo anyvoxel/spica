@@ -152,8 +152,8 @@ mod tests {
     use super::*;
 
     use spica_protocol::{
-        ChangeKind, Event, Execution, ExecutionStatus, ObjectKey, ObjectKind, ObjectMeta,
-        ObjectName, ObjectRef, ObjectUid,
+        ChangeKind, Event, Execution, ExecutionPhase, ExecutionSpec, ExecutionStatus, ObjectKey,
+        ObjectKind, ObjectMeta, ObjectName, ObjectRef, ObjectUid,
     };
 
     fn batch(name: &str) -> Batch {
@@ -168,15 +168,20 @@ mod tests {
                     ObjectUid::new(format!("uid-{name}")),
                     100,
                 ),
-                flow_version: ObjectRef {
-                    kind: ObjectKind::FlowVersion,
-                    name: ObjectName::new("f").expect("the fixture name is valid"),
-                    uid: ObjectUid::new("uid-f"),
+                spec: ExecutionSpec {
+                    flow_version: ObjectRef {
+                        kind: ObjectKind::FlowVersion,
+                        name: ObjectName::new("f").expect("the fixture name is valid"),
+                        uid: ObjectUid::new("uid-f"),
+                    },
+                    input: serde_json::json!({}),
+                    cancel: false,
                 },
-                status: ExecutionStatus::Running,
-                input: serde_json::json!({}),
-                output: None,
-                reason: None,
+                status: ExecutionStatus {
+                    phase: ExecutionPhase::Running,
+                    output: None,
+                    reason: None,
+                },
             }
             .into(),
         }])

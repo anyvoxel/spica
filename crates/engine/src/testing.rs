@@ -4,7 +4,9 @@
 
 use async_trait::async_trait;
 
-use spica_protocol::{Event, Flow, ObjectKey, ObjectKind, ObjectMeta, ObjectName, ObjectUid};
+use spica_protocol::{
+    Event, Flow, FlowSpec, FlowStatus, ObjectKey, ObjectKind, ObjectMeta, ObjectName, ObjectUid,
+};
 
 use crate::error::ExecutionError;
 use crate::request::Request;
@@ -24,7 +26,8 @@ pub(crate) fn flow_key(name: &str) -> ObjectKey {
 pub(crate) fn flow(name: &str, now: i64) -> Flow {
     Flow {
         meta: ObjectMeta::new(flow_key(name), ObjectUid::new(format!("uid-{name}")), now),
-        latest_version: 1,
+        spec: FlowSpec {},
+        status: FlowStatus { latest_version: 1 },
     }
 }
 

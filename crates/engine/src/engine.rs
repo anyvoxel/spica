@@ -214,6 +214,25 @@ impl Engine {
         answer.await.map_err(|_| ExecutionError::Stopped)?
     }
 
+    /// Ask for the Execution named `name` to be cancelled.
+    ///
+    /// Cancelling is a process, not a write: the request records `spec.cancel`, and the run and its
+    /// Activities converge on it — no new state is activated, the running one is told to stop, and the run
+    /// ends `Cancelled` once nothing it owns is still running. So the answer carries the row with the flag,
+    /// and the run's phase is what says the process finished. A name that is absent, a run being deleted, a
+    /// run that already finished, or one that is already being cancelled is an error.
+    pub async fn cancel_execution(
+        &self,
+        name: impl Into<String>,
+    ) -> Result<Execution, ExecutionError> {
+        let name = ObjectName::new(name)?;
+        let (reply, answer) = Reply::channel();
+        self.request_sender
+            .send(Request::CancelExecution { name, reply })
+            .map_err(|_| ExecutionError::Stopped)?;
+        answer.await.map_err(|_| ExecutionError::Stopped)?
+    }
+
     /// Read the Execution's current row. A name that is not a valid label names no object, so it reads as
     /// absent rather than as an error.
     pub async fn get_execution(&self, name: &str) -> Result<Option<Execution>, ExecutionError> {
@@ -310,7 +329,7 @@ impl Engine {
             .into_iter()
             .filter(|version| version.meta.name.as_str().starts_with(&prefix))
             .collect::<Vec<_>>();
-        versions.sort_by_key(|version| version.version);
+        versions.sort_by_key(|version| version.spec.version);
         Ok(versions)
     }
 }
