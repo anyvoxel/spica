@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::object::{ObjectMeta, ObjectRef};
@@ -13,7 +14,7 @@ use crate::object::{ObjectMeta, ObjectRef};
 /// result its last state already produced.
 // TODO(execution): a run ends when its first Activity does. Transitions through Next, cancellation,
 // deletion and timeouts are still absent.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Execution {
     pub meta: ObjectMeta,
     pub flow_version: ObjectRef,
@@ -25,7 +26,7 @@ pub struct Execution {
 }
 
 /// Where a run stands. A run only moves forward: `Running` reaches one of the two terminal states once.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExecutionStatus {
     Running,
     Completed,

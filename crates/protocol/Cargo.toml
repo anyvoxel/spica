@@ -7,4 +7,6 @@ publish.workspace = true
 [dependencies]
 # Rows carry caller data as-is (an Execution's input, an Activity's output), so the value type is JSON.
 serde_json.workspace = true
+# A durable backend records the same rows it folds, so the row types own their wire format.
+serde = { workspace = true }
 thiserror.workspace = true

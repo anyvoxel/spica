@@ -1,10 +1,12 @@
+use serde::{Deserialize, Serialize};
+
 use crate::object::{ObjectKey, ObjectKind, ObjectMeta, ObjectName};
 
 /// One immutable version of a Flow's definition (§5.2.2).
 ///
 /// A version never changes once written — a new definition is a new version — so the row is the whole
 /// history: what the flow ran, and what it ran before, both read back from the same projection.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlowVersion {
     pub meta: ObjectMeta,
     pub version: u64,
