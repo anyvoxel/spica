@@ -4,9 +4,11 @@ members = [
     "crates/engine",
     "crates/logstream",
     "crates/logstream-memory",
+    "crates/logstream-rocksdb",
     "crates/protocol",
     "crates/storage",
     "crates/storage-memory",
+    "crates/storage-rocksdb",
 ]
 resolver = "2"
 
@@ -20,6 +22,7 @@ async-channel = "2"
 async-trait = "0.1"
 jsonata-core = "2"
 jsonptr = { version = "0.8", features = ["serde"] }
+rocksdb = "0.25"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 serde_with = "3.21.0"
@@ -27,9 +30,12 @@ spica-asl = { path = "crates/asl" }
 spica-engine = { path = "crates/engine" }
 spica-logstream = { path = "crates/logstream" }
 spica-logstream-memory = { path = "crates/logstream-memory" }
+spica-logstream-rocksdb = { path = "crates/logstream-rocksdb" }
 spica-protocol = { path = "crates/protocol" }
 spica-storage = { path = "crates/storage" }
 spica-storage-memory = { path = "crates/storage-memory" }
+spica-storage-rocksdb = { path = "crates/storage-rocksdb" }
+tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "sync", "macros"] }
 tracing = "0.1"

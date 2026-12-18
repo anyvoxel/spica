@@ -1,0 +1,17 @@
+[package]
+name = "spica-logstream-rocksdb"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+rocksdb.workspace = true
+serde_json.workspace = true
+spica-logstream.workspace = true
+spica-protocol.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true

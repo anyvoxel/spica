@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::object::{ObjectKey, ObjectKind, ObjectMeta, ObjectName};
@@ -6,7 +7,7 @@ use crate::object::{ObjectKey, ObjectKind, ObjectMeta, ObjectName};
 ///
 /// The row carries `input` and `output` because those are the state's data boundary: the Execution hands
 /// its input in at activation, and what the state produced is what the Execution reads back out.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Activity {
     pub meta: ObjectMeta,
     /// The state this Activity runs. It is a state-machine state name, not a label, so it may contain any
@@ -35,7 +36,7 @@ impl Activity {
 }
 
 /// Where an Activity stands. `Running` reaches one terminal state once.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ActivityStatus {
     Running,
     Completed,

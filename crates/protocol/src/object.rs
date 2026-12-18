@@ -1,5 +1,7 @@
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 use crate::activity::Activity;
 use crate::error::ExecutionError;
 use crate::execution::Execution;
@@ -12,7 +14,7 @@ pub(crate) const DEFAULT_TENANT: &str = "default";
 pub(crate) const DEFAULT_NAMESPACE: &str = "default";
 
 /// What kind of object a key names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ObjectKind {
     Flow,
     FlowVersion,
@@ -41,7 +43,12 @@ impl fmt::Display for ObjectKind {
 ///
 /// Banning dots is what lets a derived name — a FlowVersion's `{flow}.v{n}` — be split without
 /// ambiguity, so the rule lives in the type instead of in every function that accepts a name.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+///
+/// Deserialization is transparent and skips the label check: persisted rows were either validated at
+/// the request that created them or derived by the engine, and a caller's name still enters through
+/// [`new`](Self::new).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct ObjectName(String);
 
 impl ObjectName {
@@ -96,7 +103,7 @@ impl fmt::Display for ObjectName {
 /// Opaque on purpose: a uid is never chosen or parsed by a caller. Its separate type is what keeps it
 /// from being swapped with an [`ObjectName`] — both are strings, but one is an incarnation, not an
 /// address.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ObjectUid(String);
 
 impl ObjectUid {
@@ -120,7 +127,7 @@ impl fmt::Display for ObjectUid {
 /// The field order is also the sort order, and that is load-bearing: a scan over the projection must
 /// produce the same sequence on every run, or a restart's synthetic round would re-raise work in a
 /// different order than the replay that preceded it.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ObjectKey {
     pub tenant: String,
     pub namespace: String,
@@ -154,7 +161,7 @@ impl fmt::Display for ObjectKey {
 ///
 /// Resolution is by `uid`; `kind` and `name` keep the reference typed and readable, so a reference
 /// that was repointed at a recreated object is caught instead of followed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObjectRef {
     pub kind: ObjectKind,
     pub name: ObjectName,
@@ -171,7 +178,7 @@ impl fmt::Display for ObjectRef {
 ///
 /// The address fields sit here directly, as §5.2 spells the meta out; an [`ObjectKey`] is derived on
 /// demand by [`key`](Self::key), so the two can never disagree about which object they describe.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObjectMeta {
     /// The tenant the object belongs to. Standalone pins every object to `"default"` (§5.2).
     pub tenant: String,
@@ -236,7 +243,7 @@ impl ObjectMeta {
 ///
 /// An entry and a projection row hold the whole object rather than a delta, so folding is an upsert and
 /// replay never has to rebuild a field from an earlier event.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Object {
     Flow(Flow),
     FlowVersion(FlowVersion),
