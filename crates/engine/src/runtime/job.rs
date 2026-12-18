@@ -49,7 +49,10 @@ pub(crate) fn bind(
     let held = key.clone();
     let deps = deps.clone();
     let logstream = Arc::clone(logstream);
-    let scheduler = Arc::clone(scheduler);
+    // Weak, because a job waits in the queue the scheduler owns: a strong handle would close a cycle that
+    // keeps the whole runtime alive after the engine holding it is gone. The controller outlives every job it
+    // dispatches, so upgrade only fails once nothing is left to give the object back to.
+    let scheduler = Arc::downgrade(scheduler);
     Job {
         key,
         run: Box::pin(async move {
@@ -60,7 +63,9 @@ pub(crate) fn bind(
                 // staying occupied by a task that wrote nothing — and the side effects go unrun, because
                 // nothing they were waiting for was settled.
                 error!(key = %held, %error, "the reconcile failed");
-                scheduler.release(&held);
+                if let Some(scheduler) = scheduler.upgrade() {
+                    scheduler.release(&held);
+                }
                 return;
             }
 
@@ -76,7 +81,9 @@ pub(crate) fn bind(
                 // since a refused request writes no entry at all.
                 debug!(key = %held, "nothing to write");
                 side_effects.flush();
-                scheduler.release(&held);
+                if let Some(scheduler) = scheduler.upgrade() {
+                    scheduler.release(&held);
+                }
                 return;
             }
 
@@ -91,7 +98,9 @@ pub(crate) fn bind(
                     // The write is durable now, so this is the first moment a side effect may run.
                     side_effects.flush();
                     // Durable, but not yet visible: the object stays held until the applier applies this entry.
-                    scheduler.appended(position, &held);
+                    if let Some(scheduler) = scheduler.upgrade() {
+                        scheduler.appended(position, &held);
+                    }
                 }
                 Err(error) => fatal(&error, "appending to the log failed"),
             }

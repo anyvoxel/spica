@@ -1,0 +1,523 @@
+//! Seams that can hold a running engine at a chosen point, so a test can kill it there.
+//!
+//! The pause lives in decorators over the durable seams rather than in the engine: what a crash test needs
+//! is a task parked at an exact instant, and wrapping the two seams it calls is the whole mechanism. Nothing
+//! the engine ships knows it is being held.
+
+#![allow(dead_code)]
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+
+use spica_engine::{
+    Activity, Batch, Engine, EngineBuilder, Execution, ExecutionError, Flow, FlowVersion,
+    LogStream, ObjectKey, Storage, Txn,
+};
+use spica_logstream_rocksdb::RocksDbLogStream;
+use spica_storage_rocksdb::RocksDbStorage;
+
+/// The three moments a batch passes through on its way to the projection. A crash between any two of them
+/// is a different question about the same invariant: what the engine may assume after it restarts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Point {
+    /// Decided but not yet durable.
+    BeforeAppend,
+    /// Durable but possibly not answered and not yet folded.
+    AfterAppend,
+    /// Folded into the projection but not yet announced to the engine.
+    AfterApply,
+}
+
+/// One registered hold: the point, the object whose batch it waits for (`None` matches any), and which
+/// occurrence to stop on, counted from registration so a test can name "the completion, not the creation".
+struct Hold {
+    point: Point,
+    key: Option<ObjectKey>,
+    nth: usize,
+    seen: usize,
+}
+
+/// The point a seam stopped at, delivered to the test so it can decide what a crash looks like from there.
+pub struct Hit {
+    point: Point,
+    key: Option<ObjectKey>,
+    position: u64,
+    release: oneshot::Sender<()>,
+}
+
+impl Hit {
+    pub fn point(&self) -> Point {
+        self.point
+    }
+
+    pub fn position(&self) -> u64 {
+        self.position
+    }
+
+    /// Let the held task continue. Dropping the `Hit` instead is also a release — the parked task sees its
+    /// sender gone — which is why a crash test must tear the runtime down before it drops the hit.
+    pub fn release(self) {
+        let _ = self.release.send(());
+    }
+}
+
+/// A commit to refuse instead of performing, so a test can see what the engine does when the projection
+/// cannot fold an entry.
+struct Failure {
+    nth: usize,
+    seen: usize,
+}
+
+/// The holds, the refused commits, and the channel a test watches for them.
+pub struct Gate {
+    holds: Mutex<Vec<Hold>>,
+    failures: Mutex<Vec<Failure>>,
+    hits: mpsc::UnboundedSender<Hit>,
+}
+
+/// The test's end of a [`Gate`]. It stays alive across a crash, so the next engine is watched by the same
+/// channel.
+pub struct GateWatcher {
+    hits: mpsc::UnboundedReceiver<Hit>,
+}
+
+impl GateWatcher {
+    /// The next point a seam reached. A seam that reached a point nobody held never reports one.
+    pub async fn next(&mut self) -> Hit {
+        self.hits.recv().await.expect("the gate outlives every hit")
+    }
+}
+
+impl Gate {
+    pub fn new() -> (Arc<Self>, GateWatcher) {
+        let (hits, watcher) = mpsc::unbounded_channel();
+        (
+            Arc::new(Self {
+                holds: Mutex::new(Vec::new()),
+                failures: Mutex::new(Vec::new()),
+                hits,
+            }),
+            GateWatcher { hits: watcher },
+        )
+    }
+
+    /// Stop a task the `nth` time `point` is reached by a batch naming `key`, counted from now. Each hold
+    /// fires once: a later occurrence is left alone, so the test decides every other pause explicitly.
+    pub fn hold(&self, point: Point, key: Option<ObjectKey>, nth: usize) {
+        assert!(nth > 0, "occurrences count from one");
+        self.holds
+            .lock()
+            .expect("the gate is never poisoned")
+            .push(Hold {
+                point,
+                key,
+                nth,
+                seen: 0,
+            });
+    }
+
+    /// Refuse the `nth` commit from now on, counted like [`hold`](Self::hold). The transaction returns the
+    /// same error a failing backend would, without writing anything — a projection that could not fold an
+    /// entry, rather than a crash.
+    pub fn fail_commit(&self, nth: usize) {
+        assert!(nth > 0, "occurrences count from one");
+        self.failures
+            .lock()
+            .expect("the gate is never poisoned")
+            .push(Failure { nth, seen: 0 });
+    }
+
+    /// Whether this commit is the one a test asked to fail.
+    fn should_fail_commit(&self) -> bool {
+        let mut failures = self.failures.lock().expect("the gate is never poisoned");
+        let mut fail = false;
+        for failure in failures.iter_mut() {
+            failure.seen += 1;
+            if failure.seen == failure.nth {
+                fail = true;
+            }
+        }
+        fail
+    }
+
+    /// Report the point and wait for the test to release it — or to crash instead, which drops the task.
+    async fn reach(&self, point: Point, keys: &[ObjectKey], position: u64) {
+        let matched = {
+            let mut holds = self.holds.lock().expect("the gate is never poisoned");
+            let mut matched = None;
+            for hold in holds.iter_mut() {
+                if hold.point != point || !hold.key.as_ref().is_none_or(|key| keys.contains(key)) {
+                    continue;
+                }
+                hold.seen += 1;
+                if hold.seen == hold.nth {
+                    matched = Some(hold.key.clone());
+                    break;
+                }
+            }
+            matched
+        };
+        let Some(key) = matched else {
+            return;
+        };
+        let (release, released) = oneshot::channel();
+        // A send failure means no watcher is left, so there is nothing to stop for: the test is gone and the
+        // engine should not be parked forever waiting for it.
+        if self
+            .hits
+            .send(Hit {
+                point,
+                key,
+                position,
+                release,
+            })
+            .is_ok()
+        {
+            let _ = released.await;
+        }
+    }
+}
+
+/// A log that reports each batch to the gate before and after it is appended.
+pub struct PausingLogStream {
+    inner: RocksDbLogStream,
+    gate: Arc<Gate>,
+}
+
+/// The keys a batch names, which is what a hold matches against.
+fn keys_of(batch: &Batch) -> Vec<ObjectKey> {
+    batch
+        .events()
+        .iter()
+        .map(|event| event.object.key())
+        .collect()
+}
+
+#[async_trait]
+impl LogStream for PausingLogStream {
+    async fn append(&self, batch: &Batch) -> Result<u64, ExecutionError> {
+        let keys = keys_of(batch);
+        self.gate.reach(Point::BeforeAppend, &keys, 0).await;
+        let position = self.inner.append(batch).await?;
+        self.gate.reach(Point::AfterAppend, &keys, position).await;
+        Ok(position)
+    }
+
+    async fn stream_read(&self, position: u64) -> Result<Option<(u64, Batch)>, ExecutionError> {
+        self.inner.stream_read(position).await
+    }
+}
+
+/// A projection that reports each committed transaction to the gate. Reads pass through untouched: a hold
+/// must not change what the engine can observe while it is held.
+pub struct PausingStorage {
+    inner: RocksDbStorage,
+    gate: Arc<Gate>,
+}
+
+impl PausingStorage {
+    pub fn new(inner: RocksDbStorage, gate: Arc<Gate>) -> Self {
+        Self { inner, gate }
+    }
+}
+
+#[async_trait]
+impl Storage for PausingStorage {
+    async fn get_flow(&self, key: &ObjectKey) -> Result<Option<Flow>, ExecutionError> {
+        self.inner.get_flow(key).await
+    }
+
+    async fn list_flows(&self) -> Result<Vec<Flow>, ExecutionError> {
+        self.inner.list_flows().await
+    }
+
+    async fn get_flow_version(
+        &self,
+        key: &ObjectKey,
+    ) -> Result<Option<FlowVersion>, ExecutionError> {
+        self.inner.get_flow_version(key).await
+    }
+
+    async fn list_flow_versions(&self) -> Result<Vec<FlowVersion>, ExecutionError> {
+        self.inner.list_flow_versions().await
+    }
+
+    async fn get_execution(&self, key: &ObjectKey) -> Result<Option<Execution>, ExecutionError> {
+        self.inner.get_execution(key).await
+    }
+
+    async fn list_executions(&self) -> Result<Vec<Execution>, ExecutionError> {
+        self.inner.list_executions().await
+    }
+
+    async fn get_activity(&self, key: &ObjectKey) -> Result<Option<Activity>, ExecutionError> {
+        self.inner.get_activity(key).await
+    }
+
+    async fn list_activities(&self) -> Result<Vec<Activity>, ExecutionError> {
+        self.inner.list_activities().await
+    }
+
+    async fn cursor(&self) -> Result<u64, ExecutionError> {
+        self.inner.cursor().await
+    }
+
+    fn begin(&self) -> Box<dyn Txn> {
+        Box::new(PausingTxn {
+            inner: AsyncMutex::new(self.inner.begin()),
+            gate: Arc::clone(&self.gate),
+            keys: Vec::new(),
+            position: None,
+        })
+    }
+}
+
+/// One transaction, recording what it stages so the gate can match on it once it commits.
+///
+/// The inner transaction sits behind a mutex because the trait's reads take `&self` while the object is only
+/// `Send`: a shared borrow of it could not be held across an await otherwise, and a reconcile's staged
+/// writes still need `&mut` access.
+pub struct PausingTxn {
+    inner: AsyncMutex<Box<dyn Txn>>,
+    gate: Arc<Gate>,
+    keys: Vec<ObjectKey>,
+    position: Option<u64>,
+}
+
+#[async_trait]
+impl Txn for PausingTxn {
+    fn create_flow(&mut self, flow: Flow) {
+        self.keys.push(flow.meta.key());
+        self.inner.get_mut().create_flow(flow);
+    }
+
+    fn update_flow(&mut self, flow: Flow) {
+        self.keys.push(flow.meta.key());
+        self.inner.get_mut().update_flow(flow);
+    }
+
+    fn delete_flow(&mut self, flow: Flow) {
+        self.keys.push(flow.meta.key());
+        self.inner.get_mut().delete_flow(flow);
+    }
+
+    fn create_flow_version(&mut self, version: FlowVersion) {
+        self.keys.push(version.meta.key());
+        self.inner.get_mut().create_flow_version(version);
+    }
+
+    fn update_flow_version(&mut self, version: FlowVersion) {
+        self.keys.push(version.meta.key());
+        self.inner.get_mut().update_flow_version(version);
+    }
+
+    fn delete_flow_version(&mut self, version: FlowVersion) {
+        self.keys.push(version.meta.key());
+        self.inner.get_mut().delete_flow_version(version);
+    }
+
+    fn create_execution(&mut self, execution: Execution) {
+        self.keys.push(execution.meta.key());
+        self.inner.get_mut().create_execution(execution);
+    }
+
+    fn update_execution(&mut self, execution: Execution) {
+        self.keys.push(execution.meta.key());
+        self.inner.get_mut().update_execution(execution);
+    }
+
+    fn delete_execution(&mut self, execution: Execution) {
+        self.keys.push(execution.meta.key());
+        self.inner.get_mut().delete_execution(execution);
+    }
+
+    fn create_activity(&mut self, activity: Activity) {
+        self.keys.push(activity.meta.key());
+        self.inner.get_mut().create_activity(activity);
+    }
+
+    fn update_activity(&mut self, activity: Activity) {
+        self.keys.push(activity.meta.key());
+        self.inner.get_mut().update_activity(activity);
+    }
+
+    fn delete_activity(&mut self, activity: Activity) {
+        self.keys.push(activity.meta.key());
+        self.inner.get_mut().delete_activity(activity);
+    }
+
+    async fn get_flow(&self, key: &ObjectKey) -> Result<Option<Flow>, ExecutionError> {
+        self.inner.lock().await.get_flow(key).await
+    }
+
+    async fn get_flow_version(
+        &self,
+        key: &ObjectKey,
+    ) -> Result<Option<FlowVersion>, ExecutionError> {
+        self.inner.lock().await.get_flow_version(key).await
+    }
+
+    async fn get_execution(&self, key: &ObjectKey) -> Result<Option<Execution>, ExecutionError> {
+        self.inner.lock().await.get_execution(key).await
+    }
+
+    async fn get_activity(&self, key: &ObjectKey) -> Result<Option<Activity>, ExecutionError> {
+        self.inner.lock().await.get_activity(key).await
+    }
+
+    async fn list_activities(&self) -> Result<Vec<Activity>, ExecutionError> {
+        self.inner.lock().await.list_activities().await
+    }
+
+    fn set_cursor(&mut self, position: u64) {
+        self.position = Some(position);
+        self.inner.get_mut().set_cursor(position);
+    }
+
+    fn into_batch(self: Box<Self>) -> Batch {
+        self.inner.into_inner().into_batch()
+    }
+
+    async fn commit(self: Box<Self>) -> Result<(), ExecutionError> {
+        let Self {
+            inner,
+            gate,
+            keys,
+            position,
+        } = *self;
+        if gate.should_fail_commit() {
+            return Err(ExecutionError::Storage(
+                "the projection was made to fail this commit".to_string(),
+            ));
+        }
+        inner.into_inner().commit().await?;
+        gate.reach(Point::AfterApply, &keys, position.unwrap_or(0))
+            .await;
+        Ok(())
+    }
+}
+
+/// A running engine over the pausing seams, with the access a crash test needs from outside the gate.
+pub struct Server {
+    pub engine: Engine,
+    pub gate: Arc<Gate>,
+    logstream: Arc<dyn LogStream>,
+}
+
+impl Server {
+    /// How many entries the log holds. It reads around the gate, since a test may count while a task is held.
+    pub async fn entries(&self) -> u64 {
+        let mut count = 0;
+        while self
+            .logstream
+            .stream_read(count + 1)
+            .await
+            .expect("the read succeeds")
+            .is_some()
+        {
+            count += 1;
+        }
+        count
+    }
+}
+
+/// One thread, so every task the engine spawns runs on the thread the test controls: a crash is then just
+/// stopping the runtime, with nothing left running behind it.
+pub fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime can be built")
+}
+
+/// RocksDB releases a directory only once its last handle is dropped, and the runtime keeps its handles a
+/// moment after the engine it served is gone — so a reopen waits for the lock instead of assuming the
+/// shutdown has already run.
+async fn reopen<T>(mut open: impl FnMut() -> Result<T, ExecutionError>) -> T {
+    let mut last = String::new();
+    for _ in 0..500 {
+        match open() {
+            Ok(seam) => return seam,
+            Err(error) => last = error.to_string(),
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the durable seams did not reopen in time: {last}");
+}
+
+/// An engine over the durable seams at `log` and `storage`, wrapped so its tasks can be held.
+pub async fn start(log: &Path, storage: &Path) -> (Server, GateWatcher) {
+    let (gate, watcher) = Gate::new();
+    (start_with(gate, log, storage).await, watcher)
+}
+
+/// The same engine over a gate the caller already holds and can register holds on before it builds. That is
+/// what a test needs when the work it wants to stop happens during [`build`](EngineBuilder::build)'s replay.
+pub async fn start_with(gate: Arc<Gate>, log: &Path, storage: &Path) -> Server {
+    let logstream: Arc<dyn LogStream> = Arc::new(PausingLogStream {
+        inner: reopen(|| RocksDbLogStream::open(log)).await,
+        gate: Arc::clone(&gate),
+    });
+    let projection: Arc<dyn Storage> = Arc::new(PausingStorage::new(
+        reopen(|| RocksDbStorage::open(storage)).await,
+        Arc::clone(&gate),
+    ));
+    let engine = EngineBuilder::new(Arc::clone(&logstream), projection)
+        .build()
+        .await
+        .expect("the engine builds");
+    Server {
+        engine,
+        gate,
+        logstream,
+    }
+}
+
+/// Kill the engine and everything it spawned: dropping the runtime drops the parked tasks, which is as close
+/// to losing the process as an in-process test can get. The caller must still be holding the `Hit` the engine
+/// stopped at — dropping it first would release the task instead of losing it.
+pub fn crash(server: Server, runtime: tokio::runtime::Runtime) {
+    drop(server);
+    kill(runtime);
+}
+
+/// Kill everything the runtime runs without a server to drop first — the case when the crash lands inside
+/// [`build`](EngineBuilder::build), which never returned one.
+pub fn kill(runtime: tokio::runtime::Runtime) {
+    runtime.shutdown_timeout(Duration::from_secs(5));
+}
+
+/// The position the projection has folded up to, read straight from its directory.
+pub async fn cursor(storage: &Path) -> u64 {
+    let projection = reopen(|| RocksDbStorage::open(storage)).await;
+    projection.cursor().await.expect("the cursor reads back")
+}
+
+/// Drop the projection's cursor so the next start replays the log from the beginning. This is the recovery a
+/// projection that lost some of its rows would need, and it is safe precisely because every entry is a full
+/// post-image: replaying an entry twice writes the same row twice.
+pub fn reset_cursor(storage: &Path) {
+    let mut options = rocksdb::Options::default();
+    options.create_if_missing(false);
+    for _ in 0..500 {
+        let opened = rocksdb::DB::open_cf(
+            &options,
+            storage,
+            ["flows", "flow_versions", "executions", "activities", "meta"],
+        );
+        if let Ok(db) = opened {
+            let meta = db
+                .cf_handle("meta")
+                .expect("the projection keeps a meta column family");
+            db.delete_cf(meta, b"cursor")
+                .expect("the cursor is removed");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the projection did not reopen for the cursor reset");
+}

@@ -88,6 +88,10 @@ impl Scheduler {
     /// that entry has been applied.
     ///
     /// Nothing is handed out here: the writer still holds its object, so this made nothing runnable.
+    // TODO: registration and [`applied`](Self::applied) run on different tasks with no ordering between
+    // them, so on a multi-threaded runtime `applied` can land first and this insert then occupies the
+    // object for good. Track the highest applied position and let this release at once when it is already
+    // past `position`.
     pub(crate) fn appended(&self, position: u64, key: &ObjectKey) {
         self.lock().owed.insert(position, key.clone());
     }
