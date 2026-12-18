@@ -17,9 +17,10 @@
 //! v5 maintains Flows, their versions, and the Executions and Activities of a run: an Execution pins the
 //! version it runs and hands its input to the Activity of the `StartAt` state; the Activity validates and
 //! runs that state and records its output; the Execution reads that outcome back and completes. One state —
-//! a terminal Pass — is all that is supported so far. A restart replays the log before synthesizing a
-//! Created event per object. The seams are still in-memory; the timer and durable
-//! [`LogStream`]/[`Storage`] implementations are absent.
+//! a terminal Pass — is all that is supported so far. A restart replays the log from the projection's
+//! cursor before synthesizing a Created event per object. Both seams are injected rather than built in: a
+//! caller supplies a [`LogStream`] and a [`Storage`], and the in-memory and RocksDB implementations live in
+//! their own crates.
 
 mod behaviors;
 mod engine;

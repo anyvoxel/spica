@@ -140,6 +140,10 @@ impl Engine {
     ///
     /// Returns the version the publish appended: its number, checksum and owner are the row the entry
     /// carries, readable as a definition by that number once the projection catches up.
+    ///
+    /// The request is at-least-once: a publish whose answer never arrived may already have appended its
+    /// version, and asking again publishes another one. The versions read back are what tells the caller
+    /// which publishes landed.
     pub async fn publish_flow_version(
         &self,
         flow: impl Into<String>,
@@ -165,6 +169,10 @@ impl Engine {
     /// input it was started with — once that entry is durable on the log. An absent flow, an unpublished
     /// version, or a name already taken is an error; whether the run itself can execute its definition is
     /// decided afterwards, by the run's own status.
+    ///
+    /// The answer is at-least-once in the same way: a create whose answer never arrived left a run behind,
+    /// so the retry is refused as [`AlreadyExists`](ExecutionError::AlreadyExists) rather than creating a
+    /// second one.
     pub async fn create_execution(
         &self,
         name: impl Into<String>,

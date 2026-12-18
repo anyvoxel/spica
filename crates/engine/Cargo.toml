@@ -27,5 +27,8 @@ uuid.workspace = true
 # The restart test runs the same engine over real directories, so the durable backend is built, not mocked.
 spica-logstream-rocksdb.workspace = true
 spica-storage-rocksdb.workspace = true
+# The crash tests clear the projection's cursor directly, which is the recovery a projection that lost rows
+# would perform.
+rocksdb.workspace = true
 tempfile.workspace = true
 tracing-subscriber.workspace = true
