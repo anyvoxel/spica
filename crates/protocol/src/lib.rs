@@ -13,11 +13,11 @@ pub mod flow_version;
 pub mod object;
 pub mod types;
 
-pub use self::activity::{Activity, ActivityStatus};
+pub use self::activity::{Activity, ActivityPhase, ActivitySpec, ActivityStatus};
 pub use self::error::ExecutionError;
-pub use self::execution::{Execution, ExecutionStatus};
-pub use self::flow::Flow;
-pub use self::flow_version::FlowVersion;
+pub use self::execution::{Execution, ExecutionPhase, ExecutionSpec, ExecutionStatus};
+pub use self::flow::{Flow, FlowSpec, FlowStatus};
+pub use self::flow_version::{FlowVersion, FlowVersionSpec};
 pub use self::object::{
     Object, ObjectKey, ObjectKind, ObjectMeta, ObjectName, ObjectRef, ObjectUid,
 };

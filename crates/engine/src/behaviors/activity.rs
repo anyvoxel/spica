@@ -3,7 +3,9 @@ use serde_json::Value;
 use spica_asl::{State, StateMachine};
 use tracing::{debug, info};
 
-use spica_protocol::{Activity, ActivityStatus, ChangeKind, Event, Object, ObjectKey};
+use spica_protocol::{
+    Activity, ActivityPhase, ActivityStatus, ChangeKind, Event, Object, ObjectKey,
+};
 
 use crate::error::ExecutionError;
 use crate::request::Request;
@@ -18,10 +20,12 @@ impl TaskDispatcher for ActivityTaskDispatcher {
         match &event.object {
             Object::Activity(activity)
                 if event.kind != ChangeKind::Deleted
-                    && (activity.status == ActivityStatus::Running
+                    && (activity.status.phase == ActivityPhase::Running
+                        || activity.status.phase == ActivityPhase::Cancelling
                         || activity.meta.deletion_timestamp.is_some()) =>
             {
-                // A marked Activity still has work even when it is terminal: removing itself.
+                // A marked Activity still has work even when it is terminal: removing itself. An Activity
+                // that is cancelling has its end still to record.
                 queue.enqueue(Box::new(ActivityReconciler {
                     key: activity.meta.key(),
                 }));
@@ -38,7 +42,8 @@ impl TaskDispatcher for ActivityTaskDispatcher {
             Request::CreateFlow { .. }
             | Request::PublishFlowVersion { .. }
             | Request::CreateExecution { .. }
-            | Request::DeleteExecution { .. } => false,
+            | Request::DeleteExecution { .. }
+            | Request::CancelExecution { .. } => false,
         }
     }
 }
@@ -68,7 +73,37 @@ impl Task for ActivityReconciler {
             ctx.txn().delete_activity(activity);
             return Ok(());
         }
-        if activity.status != ActivityStatus::Running {
+        if activity.status.phase == ActivityPhase::Cancelling {
+            // Nothing runs outside this reconcile yet — a Pass ends within the look that starts it — so an
+            // Activity that is stopping has nothing left to wait for: the next look records its end. A step
+            // with work of its own will instead record the end when that work reports back.
+            info!(activity = %self.key, "an activity was cancelled");
+            activity.status = ActivityStatus {
+                phase: ActivityPhase::Cancelled,
+                output: None,
+                reason: None,
+            };
+            activity.meta.generation += 1;
+            activity.meta.updated_at = ctx.now();
+            ctx.txn().update_activity(activity);
+            return Ok(());
+        }
+        if activity.status.phase != ActivityPhase::Running {
+            return Ok(());
+        }
+        if activity.spec.cancel {
+            // The owning run asked this Activity to stop. Accepting is the Activity's own write: the run
+            // never writes a child's phase, and this entry is what keeps the stop moving — the next look
+            // records the end.
+            info!(activity = %self.key, "an activity is cancelling");
+            activity.status = ActivityStatus {
+                phase: ActivityPhase::Cancelling,
+                output: None,
+                reason: None,
+            };
+            activity.meta.generation += 1;
+            activity.meta.updated_at = ctx.now();
+            ctx.txn().update_activity(activity);
             return Ok(());
         }
         let Some(owner) = activity.meta.owner.clone() else {
@@ -98,8 +133,8 @@ impl Task for ActivityReconciler {
             return Ok(());
         }
         let version_key = ObjectKey::new(
-            execution.flow_version.kind,
-            execution.flow_version.name.clone(),
+            execution.spec.flow_version.kind,
+            execution.spec.flow_version.name.clone(),
         );
         let Some(version) = ctx.txn().get_flow_version(&version_key).await? else {
             return self.mark_failed(
@@ -108,7 +143,7 @@ impl Task for ActivityReconciler {
                 format!("the pinned version {version_key} no longer exists"),
             );
         };
-        if version.meta.uid != execution.flow_version.uid {
+        if version.meta.uid != execution.spec.flow_version.uid {
             return self.mark_failed(
                 ctx,
                 activity,
@@ -117,7 +152,7 @@ impl Task for ActivityReconciler {
                 ),
             );
         }
-        let machine: StateMachine = match serde_json::from_str(&version.definition) {
+        let machine: StateMachine = match serde_json::from_str(&version.spec.definition) {
             Ok(machine) => machine,
             Err(error) => {
                 return self.mark_failed(
@@ -127,14 +162,14 @@ impl Task for ActivityReconciler {
                 );
             }
         };
-        let Some(state) = machine.states.get(&activity.state) else {
-            let reason = format!("the state {:?} is not defined", activity.state);
+        let Some(state) = machine.states.get(&activity.spec.state) else {
+            let reason = format!("the state {:?} is not defined", activity.spec.state);
             return self.mark_failed(ctx, activity, reason);
         };
         let State::Pass(pass) = state else {
             let reason = format!(
                 "the state {:?} is a {}, but only Pass is supported",
-                activity.state,
+                activity.spec.state,
                 state_type(state)
             );
             return self.mark_failed(ctx, activity, reason);
@@ -142,31 +177,34 @@ impl Task for ActivityReconciler {
         if pass.next.is_some() || pass.end != Some(true) {
             let reason = format!(
                 "the state {:?} must be a terminal Pass: Next is not supported and End must be true",
-                activity.state
+                activity.spec.state
             );
             return self.mark_failed(ctx, activity, reason);
         }
         if pass.assign.is_some() {
             let reason = format!(
                 "the state {:?} assigns variables, which is not supported yet",
-                activity.state
+                activity.spec.state
             );
             return self.mark_failed(ctx, activity, reason);
         }
         if pass.output.as_ref().is_some_and(contains_expression) {
             let reason = format!(
                 "the Output of {:?} is a JSONata expression, which is not supported yet",
-                activity.state
+                activity.spec.state
             );
             return self.mark_failed(ctx, activity, reason);
         }
         debug!(activity = %self.key, "an activity completed");
-        activity.status = ActivityStatus::Completed;
-        activity.output = Some(
-            pass.output
-                .clone()
-                .unwrap_or_else(|| activity.input.clone()),
-        );
+        activity.status = ActivityStatus {
+            phase: ActivityPhase::Completed,
+            output: Some(
+                pass.output
+                    .clone()
+                    .unwrap_or_else(|| activity.spec.input.clone()),
+            ),
+            reason: None,
+        };
         activity.meta.generation += 1;
         activity.meta.updated_at = ctx.now();
         ctx.txn().update_activity(activity);
@@ -186,8 +224,11 @@ impl ActivityReconciler {
         reason: String,
     ) -> Result<(), ExecutionError> {
         info!(activity = %self.key, %reason, "an activity failed");
-        activity.status = ActivityStatus::Failed;
-        activity.reason = Some(reason);
+        activity.status = ActivityStatus {
+            phase: ActivityPhase::Failed,
+            output: None,
+            reason: Some(reason),
+        };
         activity.meta.generation += 1;
         activity.meta.updated_at = ctx.now();
         ctx.txn().update_activity(activity);
@@ -236,8 +277,8 @@ mod tests {
     use crate::runtime::scheduler::Scheduler;
     use spica_logstream_memory::InMemoryLogStream;
     use spica_protocol::{
-        Batch, ChangeKind, Execution, ExecutionStatus, FlowVersion, ObjectKind, ObjectMeta,
-        ObjectName, ObjectRef, ObjectUid,
+        ActivitySpec, Batch, ChangeKind, Execution, ExecutionPhase, ExecutionSpec, ExecutionStatus,
+        FlowVersion, ObjectKind, ObjectMeta, ObjectName, ObjectRef, ObjectUid,
     };
     use spica_storage::Storage;
     use spica_storage_memory::InMemoryStorage;
@@ -287,15 +328,20 @@ mod tests {
                 ObjectUid::new("uid-run-1"),
                 100,
             ),
-            flow_version: ObjectRef {
-                kind: ObjectKind::FlowVersion,
-                name: version.meta.name.clone(),
-                uid: version.meta.uid.clone(),
+            spec: ExecutionSpec {
+                flow_version: ObjectRef {
+                    kind: ObjectKind::FlowVersion,
+                    name: version.meta.name.clone(),
+                    uid: version.meta.uid.clone(),
+                },
+                input,
+                cancel: false,
             },
-            status: ExecutionStatus::Running,
-            input,
-            output: None,
-            reason: None,
+            status: ExecutionStatus {
+                phase: ExecutionPhase::Running,
+                output: None,
+                reason: None,
+            },
         }
     }
 
@@ -311,11 +357,16 @@ mod tests {
                 name: execution.meta.name.clone(),
                 uid: execution.meta.uid.clone(),
             }),
-            state: state.to_string(),
-            status: ActivityStatus::Running,
-            input: execution.input.clone(),
-            output: None,
-            reason: None,
+            spec: ActivitySpec {
+                state: state.to_string(),
+                input: execution.spec.input.clone(),
+                cancel: false,
+            },
+            status: ActivityStatus {
+                phase: ActivityPhase::Running,
+                output: None,
+                reason: None,
+            },
         }
     }
 
@@ -364,9 +415,9 @@ mod tests {
         let Object::Activity(activity) = &events[0].object else {
             panic!("the entry carries the Activity");
         };
-        assert_eq!(activity.status, ActivityStatus::Completed);
-        assert_eq!(activity.output, Some(json!({"total": 3})));
-        assert_eq!(activity.reason, None);
+        assert_eq!(activity.status.phase, ActivityPhase::Completed);
+        assert_eq!(activity.status.output, Some(json!({"total": 3})));
+        assert_eq!(activity.status.reason, None);
         assert_eq!(activity.meta.generation, 2, "the completion moved it once");
     }
 
@@ -384,8 +435,8 @@ mod tests {
         let Object::Activity(activity) = &batch.events()[0].object else {
             panic!("the entry carries the Activity");
         };
-        assert_eq!(activity.status, ActivityStatus::Completed);
-        assert_eq!(activity.output, Some(json!({"order": "a"})));
+        assert_eq!(activity.status.phase, ActivityPhase::Completed);
+        assert_eq!(activity.status.output, Some(json!({"order": "a"})));
     }
 
     /// A state the engine cannot run fails the Activity with a reason naming it, so the failure reaches the
@@ -404,8 +455,12 @@ mod tests {
         let Object::Activity(activity) = &batch.events()[0].object else {
             panic!("the entry carries the Activity");
         };
-        assert_eq!(activity.status, ActivityStatus::Failed);
-        let reason = activity.reason.as_deref().expect("a failure says why");
+        assert_eq!(activity.status.phase, ActivityPhase::Failed);
+        let reason = activity
+            .status
+            .reason
+            .as_deref()
+            .expect("a failure says why");
         assert!(
             reason.contains("Task"),
             "the reason names the type: {reason}"
@@ -429,8 +484,12 @@ mod tests {
         let Object::Activity(activity) = &batch.events()[0].object else {
             panic!("the entry carries the Activity");
         };
-        assert_eq!(activity.status, ActivityStatus::Failed);
-        let reason = activity.reason.as_deref().expect("a failure says why");
+        assert_eq!(activity.status.phase, ActivityPhase::Failed);
+        let reason = activity
+            .status
+            .reason
+            .as_deref()
+            .expect("a failure says why");
         assert!(
             reason.contains("terminal Pass"),
             "the reason names the supported shape: {reason}"
@@ -452,8 +511,12 @@ mod tests {
         let Object::Activity(activity) = &batch.events()[0].object else {
             panic!("the entry carries the Activity");
         };
-        assert_eq!(activity.status, ActivityStatus::Failed);
-        let reason = activity.reason.as_deref().expect("a failure says why");
+        assert_eq!(activity.status.phase, ActivityPhase::Failed);
+        let reason = activity
+            .status
+            .reason
+            .as_deref()
+            .expect("a failure says why");
         assert!(
             reason.contains("assigns"),
             "the reason names Assign: {reason}"
@@ -478,8 +541,12 @@ mod tests {
         let Object::Activity(activity) = &batch.events()[0].object else {
             panic!("the entry carries the Activity");
         };
-        assert_eq!(activity.status, ActivityStatus::Failed);
-        let reason = activity.reason.as_deref().expect("a failure says why");
+        assert_eq!(activity.status.phase, ActivityPhase::Failed);
+        let reason = activity
+            .status
+            .reason
+            .as_deref()
+            .expect("a failure says why");
         assert!(
             reason.contains("JSONata"),
             "the reason names the expression: {reason}"
@@ -500,8 +567,12 @@ mod tests {
         let Object::Activity(activity) = &batch.events()[0].object else {
             panic!("the entry carries the Activity");
         };
-        assert_eq!(activity.status, ActivityStatus::Failed);
-        let reason = activity.reason.as_deref().expect("a failure says why");
+        assert_eq!(activity.status.phase, ActivityPhase::Failed);
+        let reason = activity
+            .status
+            .reason
+            .as_deref()
+            .expect("a failure says why");
         assert!(
             reason.contains("Ghost"),
             "the reason names the state: {reason}"
@@ -521,8 +592,12 @@ mod tests {
         let Object::Activity(activity) = &batch.events()[0].object else {
             panic!("the entry carries the Activity");
         };
-        assert_eq!(activity.status, ActivityStatus::Failed);
-        let reason = activity.reason.as_deref().expect("a failure says why");
+        assert_eq!(activity.status.phase, ActivityPhase::Failed);
+        let reason = activity
+            .status
+            .reason
+            .as_deref()
+            .expect("a failure says why");
         assert!(
             reason.contains("not a state machine"),
             "the reason says what was read: {reason}"
@@ -535,8 +610,11 @@ mod tests {
         let version = version("orders", PASS_THROUGH);
         let run = execution(&version, json!({}));
         let mut activity = activity(&run, "Init");
-        activity.status = ActivityStatus::Completed;
-        activity.output = Some(json!({"done": true}));
+        activity.status = ActivityStatus {
+            phase: ActivityPhase::Completed,
+            output: Some(json!({"done": true})),
+            reason: None,
+        };
         let deps = seeded(&version, &run, &activity).await;
 
         let batch = stage(&reconcile(activity.meta.key()), &deps).await;
@@ -554,7 +632,7 @@ mod tests {
         let version = version("orders", PASS_THROUGH);
         let run = execution(&version, json!({}));
         let mut activity = activity(&run, "Init");
-        activity.status = ActivityStatus::Completed;
+        activity.status.phase = ActivityPhase::Completed;
         activity.meta.deletion_timestamp = Some(200);
         let deps = seeded(&version, &run, &activity).await;
 
@@ -594,8 +672,23 @@ mod tests {
         let version = version("orders", PASS_THROUGH);
         let run = execution(&version, json!({}));
         let mut activity = activity(&run, "Init");
-        activity.status = ActivityStatus::Completed;
+        activity.status.phase = ActivityPhase::Completed;
         activity.meta.deletion_timestamp = Some(200);
+
+        ActivityTaskDispatcher.changed(&Event::modified(activity.clone()), &queue);
+
+        assert_eq!(queued(&jobs), Some(activity.meta.key()));
+    }
+
+    /// A cancelling Activity raises its reconciler: someone has to record the end it is heading for.
+    #[test]
+    fn a_cancelling_activity_raises_its_reconciler() {
+        let (queue, jobs) = queue();
+        let version = version("orders", PASS_THROUGH);
+        let run = execution(&version, json!({}));
+        let mut activity = activity(&run, "Init");
+        activity.spec.cancel = true;
+        activity.status.phase = ActivityPhase::Cancelling;
 
         ActivityTaskDispatcher.changed(&Event::modified(activity.clone()), &queue);
 
@@ -613,5 +706,80 @@ mod tests {
         ActivityTaskDispatcher.changed(&Event::deleted(activity), &queue);
 
         assert!(queued(&jobs).is_none());
+    }
+
+    /// The owning run asked this Activity to stop: accepting is the Activity's own write, and the run reads
+    /// that entry to know the stop is under way.
+    #[tokio::test]
+    async fn a_marked_activity_enters_cancelling() {
+        let version = version("orders", PASS_OUTPUT);
+        let run = execution(&version, json!({}));
+        let mut activity = activity(&run, "Init");
+        activity.spec.cancel = true;
+        let deps = seeded(&version, &run, &activity).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "accepting the stop is one entry");
+        assert_eq!(events[0].kind, ChangeKind::Modified);
+        let Object::Activity(activity) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(activity.status.phase, ActivityPhase::Cancelling);
+        assert_eq!(
+            activity.status.output, None,
+            "a stopping state produced nothing"
+        );
+        assert_eq!(activity.meta.generation, 2, "the stop moved it once");
+    }
+
+    /// With nothing outside the reconcile to wait for, the next look records the end — the step a longer
+    /// running Activity will spend waiting for its work to acknowledge the stop.
+    #[tokio::test]
+    async fn a_cancelling_activity_records_the_cancelled_phase() {
+        let version = version("orders", PASS_OUTPUT);
+        let run = execution(&version, json!({}));
+        let mut activity = activity(&run, "Init");
+        activity.spec.cancel = true;
+        activity.status.phase = ActivityPhase::Cancelling;
+        let deps = seeded(&version, &run, &activity).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "recording the end is one entry");
+        assert_eq!(events[0].kind, ChangeKind::Modified);
+        let Object::Activity(activity) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(activity.status.phase, ActivityPhase::Cancelled);
+        assert_eq!(
+            activity.status.output, None,
+            "a cancelled state produced nothing"
+        );
+        assert_eq!(activity.meta.generation, 2, "the end moved it once");
+    }
+
+    /// A cancel mark does not revive a finished Activity: its recorded outcome is the truth.
+    #[tokio::test]
+    async fn a_cancelled_terminal_activity_stages_nothing() {
+        let version = version("orders", PASS_OUTPUT);
+        let run = execution(&version, json!({}));
+        let mut activity = activity(&run, "Init");
+        activity.status = ActivityStatus {
+            phase: ActivityPhase::Completed,
+            output: Some(json!({"total": 3})),
+            reason: None,
+        };
+        activity.spec.cancel = true;
+        let deps = seeded(&version, &run, &activity).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        assert!(
+            batch.events().is_empty(),
+            "a finished Activity must not be cancelled afterwards"
+        );
     }
 }

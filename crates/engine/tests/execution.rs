@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use serde_json::json;
 use spica_engine::{
-    ActivityStatus, ChangeKind, Engine, EngineBuilder, Execution, ExecutionError, ExecutionStatus,
+    ActivityPhase, ChangeKind, Engine, EngineBuilder, Execution, ExecutionError, ExecutionPhase,
     InMemoryLogStream, InMemoryStorage, LogStream, Object, ObjectKind, Storage,
 };
 
@@ -60,7 +60,7 @@ async fn flow_once_at(engine: &Engine, name: &str, latest_version: u64) {
             .get_flow(name)
             .await
             .expect("the read succeeds")
-            .is_some_and(|flow| flow.latest_version == latest_version)
+            .is_some_and(|flow| flow.status.latest_version == latest_version)
         {
             return;
         }
@@ -156,25 +156,25 @@ async fn a_created_execution_names_the_version_it_runs() {
         .create_execution("run-1", "orders", None, None)
         .await
         .expect("the request is accepted");
-    assert_eq!(created.status, ExecutionStatus::Running);
+    assert_eq!(created.status.phase, ExecutionPhase::Running);
     assert_eq!(
-        created.input,
+        created.spec.input,
         json!({}),
         "without an input the run starts from ASL's default"
     );
 
     let completed = execution_until(&engine, "run-1", |execution| {
-        execution.status == ExecutionStatus::Completed
+        execution.status.phase == ExecutionPhase::Completed
     })
     .await;
     assert_eq!(
-        completed.output,
+        completed.status.output,
         Some(json!({})),
         "the Pass passed the input through as its output"
     );
-    assert_eq!(created.flow_version.kind, ObjectKind::FlowVersion);
+    assert_eq!(created.spec.flow_version.kind, ObjectKind::FlowVersion);
     assert_eq!(
-        created.flow_version.name.as_str(),
+        created.spec.flow_version.name.as_str(),
         "orders.v1",
         "without a version, the create pins the one the flow names"
     );
@@ -191,7 +191,7 @@ async fn a_created_execution_names_the_version_it_runs() {
         .expect("the read succeeds")
         .expect("v1 was written with the flow");
     assert_eq!(
-        created.flow_version.uid, version.meta.uid,
+        created.spec.flow_version.uid, version.meta.uid,
         "the row pins the version's own incarnation"
     );
     assert_eq!(
@@ -233,28 +233,28 @@ async fn an_execution_pins_the_version_it_was_created_with() {
         .await
         .expect("the request is accepted");
 
-    assert_eq!(latest.flow_version.name.as_str(), "orders.v2");
-    assert_eq!(pinned.flow_version.name.as_str(), "orders.v1");
+    assert_eq!(latest.spec.flow_version.name.as_str(), "orders.v2");
+    assert_eq!(pinned.spec.flow_version.name.as_str(), "orders.v1");
     assert_ne!(
-        latest.flow_version.uid, pinned.flow_version.uid,
+        latest.spec.flow_version.uid, pinned.spec.flow_version.uid,
         "each execution carries the version it actually runs"
     );
 
     let latest = execution_until(&engine, "run-latest", |execution| {
-        execution.status == ExecutionStatus::Completed
+        execution.status.phase == ExecutionPhase::Completed
     })
     .await;
     assert_eq!(
-        latest.output,
+        latest.status.output,
         Some(json!({"total": 3})),
         "the latest run executes v2's definition"
     );
     let pinned = execution_until(&engine, "run-pinned", |execution| {
-        execution.status == ExecutionStatus::Completed
+        execution.status.phase == ExecutionPhase::Completed
     })
     .await;
     assert_eq!(
-        pinned.output,
+        pinned.status.output,
         Some(json!({})),
         "the pinned run executes v1's definition, not the newest"
     );
@@ -275,23 +275,23 @@ async fn a_run_hands_its_input_to_the_start_state_and_reads_its_output_back() {
         .create_execution("run-1", "orders", None, Some(json!({"order": "a"})))
         .await
         .expect("the request is accepted");
-    assert_eq!(created.input, json!({"order": "a"}));
+    assert_eq!(created.spec.input, json!({"order": "a"}));
 
     let completed = execution_until(&engine, "run-1", |execution| {
-        execution.status == ExecutionStatus::Completed
+        execution.status.phase == ExecutionPhase::Completed
     })
     .await;
-    assert_eq!(completed.output, Some(json!({"order": "a"})));
+    assert_eq!(completed.status.output, Some(json!({"order": "a"})));
 
     let activity = engine
         .get_activity("run-1", "Init")
         .await
         .expect("the read succeeds")
         .expect("the run activated its start state");
-    assert_eq!(activity.status, ActivityStatus::Completed);
-    assert_eq!(activity.state, "Init");
-    assert_eq!(activity.input, json!({"order": "a"}));
-    assert_eq!(activity.output, Some(json!({"order": "a"})));
+    assert_eq!(activity.status.phase, ActivityPhase::Completed);
+    assert_eq!(activity.spec.state, "Init");
+    assert_eq!(activity.spec.input, json!({"order": "a"}));
+    assert_eq!(activity.status.output, Some(json!({"order": "a"})));
     assert_eq!(
         activity
             .meta
@@ -318,11 +318,11 @@ async fn a_literal_output_replaces_the_input() {
         .await
         .expect("the request is accepted");
     let completed = execution_until(&engine, "run-1", |execution| {
-        execution.status == ExecutionStatus::Completed
+        execution.status.phase == ExecutionPhase::Completed
     })
     .await;
 
-    assert_eq!(completed.output, Some(json!({"total": 3})));
+    assert_eq!(completed.status.output, Some(json!({"total": 3})));
 }
 
 /// A definition the engine cannot run fails the run, not the create: the create only pins a definition,
@@ -341,16 +341,16 @@ async fn a_definition_the_engine_cannot_run_fails_the_run() {
         .await
         .expect("the request is accepted");
     assert_eq!(
-        created.status,
-        ExecutionStatus::Running,
+        created.status.phase,
+        ExecutionPhase::Running,
         "the create succeeds; the run decides the rest"
     );
 
     let failed = execution_until(&engine, "run-1", |execution| {
-        execution.status == ExecutionStatus::Failed
+        execution.status.phase == ExecutionPhase::Failed
     })
     .await;
-    let reason = failed.reason.as_deref().expect("a failure says why");
+    let reason = failed.status.reason.as_deref().expect("a failure says why");
     assert!(
         reason.contains("JSONata"),
         "the reason names the unsupported expression: {reason}"
@@ -361,9 +361,9 @@ async fn a_definition_the_engine_cannot_run_fails_the_run() {
         .await
         .expect("the read succeeds")
         .expect("the run activated its start state");
-    assert_eq!(activity.status, ActivityStatus::Failed);
+    assert_eq!(activity.status.phase, ActivityPhase::Failed);
     assert_eq!(
-        activity.reason, failed.reason,
+        activity.status.reason, failed.status.reason,
         "the run carries the activity's reason"
     );
 }
@@ -511,7 +511,7 @@ async fn a_restart_rebuilds_executions_from_the_log() {
         .await
         .expect("the request is accepted");
     let completed = execution_until(&engine, "run-1", |execution| {
-        execution.status == ExecutionStatus::Completed
+        execution.status.phase == ExecutionPhase::Completed
     })
     .await;
     let activity = engine
@@ -560,7 +560,7 @@ async fn deleting_an_execution_removes_it_and_its_activity() {
         .await
         .expect("the request is accepted");
     execution_until(&engine, "run-1", |execution| {
-        execution.status == ExecutionStatus::Completed
+        execution.status.phase == ExecutionPhase::Completed
     })
     .await;
 
@@ -646,4 +646,60 @@ async fn a_deleted_execution_name_can_be_reused() {
         recreated.meta.uid, created.meta.uid,
         "the recreated run is a new incarnation"
     );
+}
+
+/// Cancelling names a run that exists: an absent one is an error rather than a silent no-op, and nothing
+/// is appended.
+#[tokio::test]
+async fn cancelling_an_absent_execution_is_refused() {
+    let (engine, logstream) = engine().await;
+
+    let error = engine
+        .cancel_execution("ghost")
+        .await
+        .expect_err("there is nothing to cancel");
+    assert!(matches!(error, ExecutionError::NotFound(_)));
+
+    assert!(
+        logstream
+            .stream_read(1)
+            .await
+            .expect("the read succeeds")
+            .is_none(),
+        "a refused cancel appended nothing"
+    );
+}
+
+/// A run that already finished has nothing left to stop: the cancel is refused, and the recorded outcome
+/// stands.
+#[tokio::test]
+async fn cancelling_a_finished_execution_is_refused() {
+    let (engine, _) = engine().await;
+    engine
+        .create_flow("orders", INITIAL)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+    engine
+        .create_execution("run-1", "orders", None, None)
+        .await
+        .expect("the request is accepted");
+    execution_until(&engine, "run-1", |execution| {
+        execution.status.phase == ExecutionPhase::Completed
+    })
+    .await;
+
+    let error = engine
+        .cancel_execution("run-1")
+        .await
+        .expect_err("the run has already finished");
+    assert!(matches!(error, ExecutionError::InvalidRequest(_)));
+
+    let row = engine
+        .get_execution("run-1")
+        .await
+        .expect("the read succeeds")
+        .expect("the run is still there");
+    assert_eq!(row.status.phase, ExecutionPhase::Completed);
+    assert!(!row.spec.cancel, "the refused cancel left the spec alone");
 }

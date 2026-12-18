@@ -1,6 +1,8 @@
 use async_trait::async_trait;
 
-use spica_protocol::{Event, Flow, FlowVersion, ObjectKey, ObjectKind, ObjectMeta, ObjectRef};
+use spica_protocol::{
+    Event, Flow, FlowSpec, FlowStatus, FlowVersion, ObjectKey, ObjectKind, ObjectMeta, ObjectRef,
+};
 
 use crate::error::ExecutionError;
 use crate::request::Request;
@@ -43,7 +45,9 @@ impl TaskDispatcher for FlowTaskDispatcher {
                 true
             }
             // Another kind's request is not this dispatcher's to answer.
-            Request::CreateExecution { .. } | Request::DeleteExecution { .. } => false,
+            Request::CreateExecution { .. }
+            | Request::DeleteExecution { .. }
+            | Request::CancelExecution { .. } => false,
         }
     }
 }
@@ -78,7 +82,8 @@ impl Task for CreateFlow {
         let now = ctx.now();
         let flow = Flow {
             meta: ObjectMeta::new(self.key.clone(), ctx.next_uid(), now),
-            latest_version: 1,
+            spec: FlowSpec {},
+            status: FlowStatus { latest_version: 1 },
         };
         // The version is built from the flow it belongs to, so the owner it names is this incarnation.
         let version = FlowVersion::new(
@@ -127,7 +132,7 @@ impl Task for PublishFlowVersion {
             ctx.append_side_effect(move || reply.reject(error));
             return Ok(());
         };
-        let version = flow.latest_version + 1;
+        let version = flow.status.latest_version + 1;
         // One batch shares one timestamp: the version and the pointer it moves describe one publish.
         let now = ctx.now();
         let next = FlowVersion::new(
@@ -144,7 +149,7 @@ impl Task for PublishFlowVersion {
             version,
             self.definition.clone(),
         );
-        flow.latest_version = version;
+        flow.status.latest_version = version;
         flow.meta.generation += 1;
         flow.meta.updated_at = now;
         ctx.txn().create_flow_version(next.clone());
@@ -219,7 +224,10 @@ mod tests {
         assert_eq!(flow.meta.key(), flow_key("orders"));
         assert_eq!(flow.meta.generation, 1, "the first incarnation");
         assert!(!flow.meta.uid.as_str().is_empty(), "a uid was minted");
-        assert_eq!(flow.latest_version, 1, "a flow always names a version");
+        assert_eq!(
+            flow.status.latest_version, 1,
+            "a flow always names a version"
+        );
         assert_eq!(
             flow.meta.created_at, flow.meta.updated_at,
             "a fresh object has not been updated since it was created"
@@ -229,9 +237,9 @@ mod tests {
             panic!("v1 follows its flow");
         };
         assert_eq!(version.meta.key(), FlowVersion::key(&flow.meta.name, 1));
-        assert_eq!(version.version, 1);
-        assert_eq!(version.definition, "{}");
-        assert_eq!(version.checksum, fnv1a_64("{}"));
+        assert_eq!(version.spec.version, 1);
+        assert_eq!(version.spec.definition, "{}");
+        assert_eq!(version.spec.checksum, fnv1a_64("{}"));
         let owner = version.meta.owner.as_ref().expect("v1 belongs to its flow");
         assert_eq!(owner.kind, ObjectKind::Flow);
         assert_eq!(owner.name, flow.meta.name);
@@ -247,7 +255,7 @@ mod tests {
             "the caller hears yes with the row the entry carries"
         );
         assert_eq!(
-            answered.latest_version, 1,
+            answered.status.latest_version, 1,
             "the answer names its first version"
         );
     }
@@ -314,9 +322,9 @@ mod tests {
         let Object::FlowVersion(version) = &events[0].object else {
             panic!("the version comes first");
         };
-        assert_eq!(version.version, 2);
-        assert_eq!(version.definition, "{\"v\":2}");
-        assert_eq!(version.checksum, fnv1a_64("{\"v\":2}"));
+        assert_eq!(version.spec.version, 2);
+        assert_eq!(version.spec.definition, "{\"v\":2}");
+        assert_eq!(version.spec.checksum, fnv1a_64("{\"v\":2}"));
         assert_eq!(version.meta.name.as_str(), "orders.v2");
         let owner = version.meta.owner.as_ref().expect("v2 belongs to its flow");
         assert_eq!(owner.kind, ObjectKind::Flow);
@@ -331,7 +339,7 @@ mod tests {
         let Object::Flow(flow) = &events[1].object else {
             panic!("the pointer update follows its version");
         };
-        assert_eq!(flow.latest_version, 2);
+        assert_eq!(flow.status.latest_version, 2);
         assert_eq!(flow.meta.generation, 2, "the pointer moved once");
         assert!(
             flow.meta.updated_at > flow.meta.created_at,
@@ -348,7 +356,7 @@ mod tests {
             "the caller hears yes with the version row the entry carries"
         );
         assert_eq!(
-            answered.version, 2,
+            answered.spec.version, 2,
             "the answer names the version just appended"
         );
     }

@@ -52,6 +52,14 @@ pub enum Request {
         name: ObjectName,
         reply: Reply<Execution>,
     },
+
+    /// Ask for the Execution named `name` to stop. The answer is the row carrying `spec.cancel`: the run
+    /// and its Activities converge on the flag afterwards, so the caller learns the cancel was accepted —
+    /// the run's phase is what says it has stopped.
+    CancelExecution {
+        name: ObjectName,
+        reply: Reply<Execution>,
+    },
 }
 
 impl Request {
@@ -63,6 +71,7 @@ impl Request {
             Self::PublishFlowVersion { reply, .. } => reply.reject(error),
             Self::CreateExecution { reply, .. } => reply.reject(error),
             Self::DeleteExecution { reply, .. } => reply.reject(error),
+            Self::CancelExecution { reply, .. } => reply.reject(error),
         }
     }
 }
