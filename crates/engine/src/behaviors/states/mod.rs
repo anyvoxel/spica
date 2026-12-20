@@ -1,13 +1,17 @@
 //! What each state type does. An Activity resolves the definition its state comes from, then hands the
-//! parsed state to the reconciler for its type; this module owns the dispatch and the two outcomes every
-//! type shares: the engine's verdict, and the definition's.
+//! parsed state to the reconciler for its type; this module owns the dispatch, the outcomes every type
+//! shares, and the evaluation the definitions' expressions go through.
 
+pub(crate) mod choice;
 pub(crate) mod fail;
 pub(crate) mod pass;
 pub(crate) mod succeed;
 
-use serde_json::Value;
-use spica_asl::{State, StateMachine};
+use std::fmt::Display;
+
+use serde_json::{Map, Value};
+use spica_asl::{AssignObject, State, StateMachine};
+use spica_jsonata::EvaluationContext;
 use spica_protocol::{Activity, Continuation, Ending, Termination};
 use tracing::info;
 
@@ -15,9 +19,13 @@ use crate::behaviors::activity::terminate_activity;
 use crate::error::ExecutionError;
 use crate::runtime::ReconcileCtx;
 
+use self::choice::ChoiceStateReconciler;
 use self::fail::FailStateReconciler;
 use self::pass::PassStateReconciler;
 use self::succeed::SucceedStateReconciler;
+
+/// The error ASL reports when a state's expression cannot be evaluated.
+pub(crate) const QUERY_EVALUATION_ERROR: &str = "States.QueryEvaluationError";
 
 /// Run one state of the machine to its end, through the Activity that activated it.
 pub(crate) fn reconcile_state(
@@ -28,17 +36,84 @@ pub(crate) fn reconcile_state(
 ) -> Result<(), ExecutionError> {
     match state {
         State::Pass(pass) => PassStateReconciler::reconcile(ctx, activity, pass, machine),
+        State::Choice(choice) => ChoiceStateReconciler::reconcile(ctx, activity, choice, machine),
         State::Succeed(succeed) => SucceedStateReconciler::reconcile(ctx, activity, succeed),
         State::Fail(fail) => FailStateReconciler::reconcile(ctx, activity, fail),
         other => {
             let reason = format!(
-                "the state {:?} is a {}, but only Pass, Succeed and Fail are supported",
+                "the state {:?} is a {}, but only Pass, Choice, Succeed and Fail are supported",
                 activity.spec.state,
                 state_type(other)
             );
             terminate_inconsistent(ctx, activity, reason)
         }
     }
+}
+
+/// The expressions of a state are evaluated against what the state entered with.
+fn evaluation_context(activity: &Activity) -> EvaluationContext<'_> {
+    EvaluationContext {
+        input: &activity.spec.input,
+        variables: &activity.spec.variables,
+    }
+}
+
+/// Evaluate one JSONata field, naming the field in the cause when it cannot be evaluated.
+pub(crate) fn evaluate_field(
+    activity: &Activity,
+    description: impl Display,
+    value: &Value,
+) -> Result<Value, String> {
+    spica_jsonata::evaluate_value(value, evaluation_context(activity))
+        .map_err(|error| format!("{description} could not be evaluated: {error}"))
+}
+
+/// A state's or rule's `Output`: evaluated when it declares one, otherwise the input passes through.
+pub(crate) fn evaluate_output(
+    activity: &Activity,
+    output: &Option<Value>,
+    description: impl Display,
+) -> Result<Value, String> {
+    match output {
+        Some(value) => evaluate_field(activity, description, value),
+        None => Ok(activity.spec.input.clone()),
+    }
+}
+
+/// The variables an `Assign` object declares, evaluated against what the state entered with. `owner`
+/// names the Assign field, e.g. `the Assign of "Init"`.
+pub(crate) fn evaluate_assign(
+    activity: &Activity,
+    assign: &Option<AssignObject>,
+    owner: impl Display,
+) -> Result<Option<Map<String, Value>>, String> {
+    let Some(assign) = assign else {
+        return Ok(None);
+    };
+    let mut assigned = Map::with_capacity(assign.0.len());
+    for (name, value) in &assign.0 {
+        let value = evaluate_field(
+            activity,
+            format!("{owner} for the variable {name:?}"),
+            value,
+        )?;
+        assigned.insert(name.clone(), value);
+    }
+    Ok(Some(assigned))
+}
+
+/// End the step as ASL's query evaluation error, carrying the cause that names what failed.
+pub(crate) fn fail_query_evaluation(
+    ctx: &mut ReconcileCtx,
+    activity: Activity,
+    cause: String,
+) -> Result<(), ExecutionError> {
+    complete_failed_step(
+        ctx,
+        activity,
+        Some(QUERY_EVALUATION_ERROR.to_string()),
+        Some(cause),
+    )
 }
 
 /// Record that the definition ended the step as a failure: a `Fail` state, or an expression the state could
