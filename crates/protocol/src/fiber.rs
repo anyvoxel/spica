@@ -9,8 +9,7 @@ use crate::stop::StopCause;
 ///
 /// A run is not re-derived from its definition each time it wakes: the frame records which step it waits
 /// on (`current_activity`) and the scope that step reads (`variables`), so a wake-up reads only that step.
-// TODO(fiber): a run opens only its root frame; `Parallel` and `Map` will open child frames, each with
-// its own scope, and the root will own them instead of standing alone.
+// TODO(fiber): `Parallel` will open child frames the way `Map` does, one per branch.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fiber {
     pub meta: ObjectMeta,
@@ -26,6 +25,14 @@ pub struct FiberSpec {
     /// The JSON Pointer of the scope this frame holds. A root frame is `/root`; a nested frame extends its
     /// parent's path with the key it was entered under.
     pub scope_path: String,
+    /// The input the frame's first step starts with. `None` means the run's own input: a child frame opened
+    /// for a Map item overrides it with that item, so the same activation path serves a run and an item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<Value>,
+    /// The position of this frame in the array its owner assembles. Recorded on the frame rather than
+    /// derived from its name, so results stay ordered however the children are read back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u64>,
     /// The stop the owning run or frame asked for. The flag is recorded by the owner; the frame's own
     /// reconcile carries it out.
     pub stop: Option<StopCause>,
@@ -37,6 +44,8 @@ impl FiberSpec {
         Self {
             execution,
             scope_path: "/root".to_string(),
+            input: None,
+            slot: None,
             stop: None,
         }
     }

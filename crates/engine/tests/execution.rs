@@ -128,6 +128,23 @@ const FAIL_STATE: &str = r#"{"StartAt":"Init","States":{"Init":{
     "Type":"Fail","Error":"ErrorA","Cause":"Invalid response."
 }}}"#;
 
+/// A `Map` whose `ItemProcessor` is a Pass: each item comes back as the result at its own position.
+const MAP_ITEMS: &str = r#"{"StartAt":"Each","States":{
+    "Each":{"Type":"Map",
+        "ItemProcessor":{"StartAt":"Work","States":{"Work":{"Type":"Pass","End":true}}},
+        "End":true}
+}}"#;
+
+/// A `Map` whose `ItemProcessor` always fails: an item's failure is the run's failure when none is
+/// tolerated.
+const MAP_ITEM_FAILS: &str = r#"{"StartAt":"Each","States":{
+    "Each":{"Type":"Map",
+        "ItemProcessor":{"StartAt":"Work","States":{"Work":{
+            "Type":"Fail","Error":"Boom","Cause":"the item was rejected"
+        }}},
+        "End":true}
+}}"#;
+
 /// An engine over fresh in-memory seams, with the log it was built on.
 async fn engine() -> (Engine, Arc<dyn LogStream>) {
     let logstream: Arc<dyn LogStream> = Arc::new(InMemoryLogStream::default());
@@ -797,7 +814,7 @@ async fn a_definition_the_engine_cannot_run_terminates_the_run() {
     assert!(
         termination
             .reason
-            .contains("only Pass, Wait, Choice, Succeed and Fail"),
+            .contains("only Pass, Wait, Choice, Map, Succeed and Fail"),
         "the reason names what the engine can run: {}",
         termination.reason
     );
@@ -1355,6 +1372,58 @@ async fn a_choice_definition_the_engine_cannot_run_terminates_the_run() {
             termination.reason
         );
     }
+}
+
+/// A `Map` runs its `ItemProcessor` once per item and the run ends with the results in item order.
+#[tokio::test]
+async fn a_map_runs_its_item_processor_for_every_item_and_returns_the_results() {
+    let (engine, _) = engine().await;
+    engine
+        .create_flow("orders", MAP_ITEMS)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+
+    engine
+        .create_execution("run-1", "orders", None, Some(json!(["a", "b", "c"])))
+        .await
+        .expect("the request is accepted");
+
+    let done = execution_until(&engine, "run-1", |execution| {
+        execution.status.state.is_terminal()
+    })
+    .await;
+    let ExecutionState::Completed(Completion::Succeeded { output }) = &done.status.state else {
+        panic!("the run completed: {:?}", done.status.state);
+    };
+    assert_eq!(*output, json!(["a", "b", "c"]));
+}
+
+/// An item that fails without a tolerated-failure threshold fails the run with that item's error and
+/// cause.
+#[tokio::test]
+async fn a_map_fails_the_run_when_an_item_fails() {
+    let (engine, _) = engine().await;
+    engine
+        .create_flow("orders", MAP_ITEM_FAILS)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+
+    engine
+        .create_execution("run-1", "orders", None, Some(json!(["a", "b"])))
+        .await
+        .expect("the request is accepted");
+
+    let done = execution_until(&engine, "run-1", |execution| {
+        execution.status.state.is_terminal()
+    })
+    .await;
+    let ExecutionState::Completed(Completion::Failed { error, cause }) = &done.status.state else {
+        panic!("the run failed: {:?}", done.status.state);
+    };
+    assert_eq!(error.as_deref(), Some("Boom"));
+    assert_eq!(cause.as_deref(), Some("the item was rejected"));
 }
 
 #[tokio::test]

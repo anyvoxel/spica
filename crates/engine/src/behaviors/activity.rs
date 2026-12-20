@@ -2,8 +2,8 @@ use async_trait::async_trait;
 use tracing::{debug, info};
 
 use spica_protocol::{
-    Activity, ActivityState, ChangeKind, Event, Object, ObjectKey, ObjectKind, StopCause,
-    Termination,
+    Activity, ActivityState, ChangeKind, Event, Fiber, Object, ObjectKey, ObjectKind, ObjectRef,
+    StopCause, Termination,
 };
 
 use super::machine::{self, MachineError};
@@ -33,8 +33,18 @@ impl TaskDispatcher for ActivityTaskDispatcher {
             // A terminal Activity has nothing left to run: its outcome is the run's to read. A removed one
             // cannot be read at all.
             Object::Activity(_) => {}
-            // A step is owned by its frame; the frame's own changes are not this step's to run.
-            Object::Fiber(_) | Object::Flow(_) | Object::FlowVersion(_) | Object::Execution(_) => {}
+            // A step owns no frame's progress, but the frames it opened — one per Map item — are what it
+            // aggregates, and their removal is what tells a marked step its last child is gone.
+            Object::Fiber(fiber) => {
+                if let Some(owner) = &fiber.meta.owner
+                    && owner.kind == ObjectKind::Activity
+                {
+                    queue.enqueue(Box::new(ActivityReconciler {
+                        key: ObjectKey::new(ObjectKind::Activity, owner.name.clone()),
+                    }));
+                }
+            }
+            Object::Flow(_) | Object::FlowVersion(_) | Object::Execution(_) => {}
         }
     }
 
@@ -78,14 +88,12 @@ impl Task for ActivityReconciler {
         // A marked Activity's job is to leave: it does not need its owner to still be readable, and a
         // terminal one is removed just the same.
         if activity.meta.deletion_timestamp.is_some() {
-            info!(activity = %self.key, "an activity was removed");
-            ctx.txn().delete_activity(activity);
-            return Ok(());
+            return self.reconcile_deletion(ctx, activity).await;
         }
         // A step under a stop ends it before anything else: the owner — or the step's own earlier look —
         // decided its outcome, so running the state would only overwrite it.
         if let Some(cause) = stop_cause(&activity) {
-            return reconcile_stop(ctx, activity, cause);
+            return reconcile_stop(ctx, activity, cause).await;
         }
         if activity.status.state != ActivityState::Running {
             return Ok(());
@@ -95,7 +103,8 @@ impl Task for ActivityReconciler {
                 ctx,
                 activity,
                 "the activity names no fiber".to_string(),
-            );
+            )
+            .await;
         };
         if owner.kind != ObjectKind::Fiber {
             return states::terminate_inconsistent(
@@ -105,7 +114,8 @@ impl Task for ActivityReconciler {
                     "the activity is owned by a {}, but an activity belongs to a fiber",
                     owner.kind
                 ),
-            );
+            )
+            .await;
         }
         let fiber_key = ObjectKey::new(ObjectKind::Fiber, owner.name);
         let Some(fiber) = ctx.txn().get_fiber(&fiber_key).await? else {
@@ -113,14 +123,16 @@ impl Task for ActivityReconciler {
                 ctx,
                 activity,
                 format!("the fiber {fiber_key} no longer exists"),
-            );
+            )
+            .await;
         };
         if fiber.meta.uid != owner.uid {
             return states::terminate_inconsistent(
                 ctx,
                 activity,
                 format!("the fiber {fiber_key} was recreated after this activity was activated"),
-            );
+            )
+            .await;
         }
         if fiber.meta.deletion_timestamp.is_some() {
             // Running the step would write an outcome for a frame that is on its way out — and the frame's
@@ -137,14 +149,44 @@ impl Task for ActivityReconciler {
             }
             Err(MachineError::Storage(error)) => return Err(error),
             Err(MachineError::Inconsistent(reason)) => {
-                return states::terminate_inconsistent(ctx, activity, reason);
+                return states::terminate_inconsistent(ctx, activity, reason).await;
             }
         };
         let Some(state) = machine.states.get(&activity.spec.state) else {
             let reason = format!("the state {:?} is not defined", activity.spec.state);
-            return states::terminate_inconsistent(ctx, activity, reason);
+            return states::terminate_inconsistent(ctx, activity, reason).await;
         };
-        states::reconcile_state(ctx, activity, state, &machine)
+        states::reconcile_state(ctx, activity, state, &machine, &fiber).await
+    }
+}
+
+impl ActivityReconciler {
+    /// Converge a marked step towards deletion: mark every frame it owns, and remove the step itself once
+    /// none are left. A child's own reconcile removes it, and its removal wakes this step to look again.
+    async fn reconcile_deletion(
+        &self,
+        ctx: &mut ReconcileCtx,
+        activity: Activity,
+    ) -> Result<(), ExecutionError> {
+        let children = owned_fibers(ctx, &activity).await?;
+        if children.is_empty() {
+            info!(activity = %self.key, "an activity was removed");
+            ctx.txn().delete_activity(activity);
+            return Ok(());
+        }
+        let now = ctx.now();
+        for mut child in children {
+            if child.meta.deletion_timestamp.is_some() {
+                debug!(activity = %self.key, fiber = %child.meta.key(), "waiting for a marked frame to be removed");
+                continue;
+            }
+            child.meta.deletion_timestamp = Some(now);
+            child.meta.generation += 1;
+            child.meta.updated_at = now;
+            info!(activity = %self.key, fiber = %child.meta.key(), "marked an owned frame for deletion");
+            ctx.txn().update_fiber(child);
+        }
+        Ok(())
     }
 }
 
@@ -168,9 +210,11 @@ fn stop_cause(activity: &Activity) -> Option<StopCause> {
 /// The first look accepts the cause and moves the step to `Cancelling` or `Terminating`; the next one
 /// settles it. The two are separate entries so a crash between them replays the half that is missing, and
 /// so a step with work of its own has somewhere to wait for that work to stop.
-// TODO(activity): `Task`, `Map` and `Parallel` will end their work here — including the frames a
-// `Map`/`Parallel` owns — and settle only once it reports back. A `Pass` has nothing in flight.
-fn reconcile_stop(
+///
+/// The work a step has in flight is the frames it opened, one per Map item. Like a frame's own stop, the
+/// step never writes a child's end: it records the cause on the child's `spec`, the child's reconcile
+/// settles it, and the child's change wakes this task to look again.
+async fn reconcile_stop(
     ctx: &mut ReconcileCtx,
     mut activity: Activity,
     cause: StopCause,
@@ -180,8 +224,29 @@ fn reconcile_stop(
         return Ok(());
     }
     let now = ctx.now();
+    let mut moving = false;
+    for mut child in owned_fibers(ctx, &activity).await? {
+        if child.status.state.is_terminal() {
+            continue;
+        }
+        moving = true;
+        if child.spec.stop.as_ref() == Some(&cause) {
+            debug!(activity = %activity.meta.key(), fiber = %child.meta.key(), "waiting for a stopped frame to settle");
+            continue;
+        }
+        child.spec.stop = Some(cause.clone());
+        child.meta.generation += 1;
+        child.meta.updated_at = now;
+        info!(activity = %activity.meta.key(), fiber = %child.meta.key(), "asked an item frame to stop");
+        ctx.txn().update_fiber(child);
+    }
+    // A child that settled under the cause is the event that wakes this task, so the step keeps its
+    // stopping state until none is left.
     match (&cause, &activity.status.state) {
         (StopCause::Cancel, ActivityState::Cancelling) => {
+            if moving {
+                return Ok(());
+            }
             info!(activity = %activity.meta.key(), "an activity was cancelled");
             activity.enter_cancelled(now);
         }
@@ -190,6 +255,9 @@ fn reconcile_stop(
             activity.enter_cancelling(now);
         }
         (StopCause::Terminate(termination), ActivityState::Terminating { .. }) => {
+            if moving {
+                return Ok(());
+            }
             info!(activity = %activity.meta.key(), reason = %termination.reason, "an activity was terminated");
             activity.enter_terminated(termination.clone(), now);
         }
@@ -204,18 +272,46 @@ fn reconcile_stop(
 
 /// Decide the step cannot go on and record its end.
 ///
-/// A `Pass` ends where it starts, so the verdict and the end it implies land in one entry. Once a step owns
-/// work (`Map`, `Parallel`) this will instead record the termination, enter `Terminating`, stop what it owns
-/// and settle once that work reports back — the shape `reconcile_stop` already gives an owner's cause.
-pub(super) fn terminate_activity(
+/// A step with no frames of its own — every state but a Map, and a Map that failed before opening any —
+/// settles in one entry. A step that owns frames records the verdict in `Terminating` first: the stop it
+/// implies is carried out by the next look, which marks every frame still moving and settles once none is.
+pub(super) async fn terminate_activity(
     ctx: &mut ReconcileCtx,
     mut activity: Activity,
     termination: Termination,
 ) -> Result<(), ExecutionError> {
     info!(activity = %activity.meta.key(), code = ?termination.code, reason = %termination.reason, "an activity terminated itself");
-    activity.enter_terminated(termination, ctx.now());
+    let moving = owned_fibers(ctx, &activity)
+        .await?
+        .iter()
+        .any(|child| !child.status.state.is_terminal());
+    if moving {
+        activity.enter_terminating(termination, ctx.now());
+    } else {
+        activity.enter_terminated(termination, ctx.now());
+    }
     ctx.txn().update_activity(activity);
     Ok(())
+}
+
+/// Every frame this step opened for its items, addressed by the step's own reference so a recreated step's
+/// children are not taken for this one's.
+pub(super) async fn owned_fibers(
+    ctx: &mut ReconcileCtx,
+    activity: &Activity,
+) -> Result<Vec<Fiber>, ExecutionError> {
+    let owner = ObjectRef {
+        kind: ObjectKind::Activity,
+        name: activity.meta.name.clone(),
+        uid: activity.meta.uid,
+    };
+    Ok(ctx
+        .txn()
+        .list_fibers()
+        .await?
+        .into_iter()
+        .filter(|fiber| fiber.meta.owner.as_ref() == Some(&owner))
+        .collect())
 }
 
 #[cfg(test)]
@@ -236,10 +332,10 @@ mod tests {
     use crate::runtime::scheduler::Scheduler;
     use spica_logstream_memory::InMemoryLogStream;
     use spica_protocol::{
-        Activity, ActivitySpec, ActivityState, ActivityStatus, Batch, ChangeKind, Continuation,
-        Ending, Execution, ExecutionSpec, ExecutionState, ExecutionStatus, Fiber, FiberSpec,
-        FiberStatus, FlowVersion, ObjectKind, ObjectMeta, ObjectName, ObjectRef, ObjectUid,
-        Termination,
+        Activity, ActivitySpec, ActivityState, ActivityStatus, Batch, ChangeKind, Completion,
+        Continuation, Ending, Execution, ExecutionSpec, ExecutionState, ExecutionStatus, Fiber,
+        FiberSpec, FiberStatus, FlowVersion, ObjectKind, ObjectMeta, ObjectName, ObjectRef,
+        ObjectUid, Termination,
     };
     use spica_storage::Storage;
     use spica_storage_memory::InMemoryStorage;
@@ -251,6 +347,22 @@ mod tests {
 
     /// A Pass that passes its input through.
     const PASS_THROUGH: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","End":true}}}"#;
+
+    /// A Map that runs a Pass item processor over the two items it declares.
+    const MAP_ITEMS: &str = r#"{"StartAt":"Each","States":{
+        "Each":{"Type":"Map",
+            "Items":[{"n":0},{"n":1}],
+            "ItemProcessor":{"StartAt":"Work","States":{"Work":{"Type":"Pass","End":true}}},
+            "End":true}
+    }}"#;
+
+    /// A Map over three items: enough for one to fail while a sibling is still running.
+    const MAP_THREE_ITEMS: &str = r#"{"StartAt":"Each","States":{
+        "Each":{"Type":"Map",
+            "Items":["a","b","c"],
+            "ItemProcessor":{"StartAt":"Work","States":{"Work":{"Type":"Pass","End":true}}},
+            "End":true}
+    }}"#;
 
     async fn stage(task: &dyn Task, deps: &Deps) -> Batch {
         stage_with_effects(task, deps).await.0
@@ -366,12 +478,48 @@ mod tests {
         (run, frame, activity)
     }
 
-    /// A projection holding the version, the run, its frame and the Activity to advance.
-    async fn seeded(
+    /// An item frame the step opened: owned by the step, carrying its slot and its item as input.
+    fn item(execution: &Execution, activity: &Activity, slot: u64, state: ExecutionState) -> Fiber {
+        let uid = ObjectUid::new(100 + slot);
+        Fiber {
+            meta: ObjectMeta::new(Fiber::child_key(&execution.meta.name, &uid), uid, 100)
+                .with_owner(ObjectRef {
+                    kind: ObjectKind::Activity,
+                    name: activity.meta.name.clone(),
+                    uid: activity.meta.uid,
+                }),
+            spec: FiberSpec {
+                execution: ObjectRef {
+                    kind: ObjectKind::Execution,
+                    name: execution.meta.name.clone(),
+                    uid: execution.meta.uid,
+                },
+                scope_path: format!("/root/{slot}"),
+                input: Some(json!({ "n": slot })),
+                slot: Some(slot),
+                stop: None,
+            },
+            status: FiberStatus {
+                state,
+                current_activity: None,
+                variables: Map::new(),
+            },
+        }
+    }
+
+    /// The end a Map item reaches when its processor completed successfully.
+    fn succeeded(output: Value) -> ExecutionState {
+        ExecutionState::Completed(Completion::Succeeded { output })
+    }
+
+    /// A projection holding the version, the run, its frame, the Activity to advance and the item frames the
+    /// Activity already opened.
+    async fn seeded_with_fibers(
         version: &FlowVersion,
         execution: &Execution,
         frame: &Fiber,
         activity: &Activity,
+        children: Vec<Fiber>,
     ) -> Deps {
         let storage = Arc::new(InMemoryStorage::default());
         let mut txn = storage.begin();
@@ -379,9 +527,22 @@ mod tests {
         txn.create_execution(execution.clone());
         txn.create_fiber(frame.clone());
         txn.create_activity(activity.clone());
+        for child in children {
+            txn.create_fiber(child);
+        }
         txn.set_cursor(0);
         txn.commit().await.expect("the write succeeds");
         Deps::new(storage)
+    }
+
+    /// A projection holding the version, the run, its frame and the Activity to advance.
+    async fn seeded(
+        version: &FlowVersion,
+        execution: &Execution,
+        frame: &Fiber,
+        activity: &Activity,
+    ) -> Deps {
+        seeded_with_fibers(version, execution, frame, activity, Vec::new()).await
     }
 
     async fn seeded_at(
@@ -1432,5 +1593,346 @@ mod tests {
             batch.events().is_empty(),
             "a finished Activity must not be cancelled afterwards"
         );
+    }
+
+    /// A Map opens one frame per item, each owned by the step and carrying its item and its slot: the step
+    /// itself does no work.
+    #[tokio::test]
+    async fn a_map_opens_one_frame_per_item() {
+        let version = version("orders", MAP_ITEMS);
+        let (run, frame, activity) = started(&version, json!({}), "Each");
+        let deps = seeded(&version, &run, &frame, &activity).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 2, "one frame per item");
+        for (slot, event) in events.iter().enumerate() {
+            assert_eq!(event.kind, ChangeKind::Created);
+            let Object::Fiber(child) = &event.object else {
+                panic!("the entry carries an item frame");
+            };
+            assert_eq!(child.spec.slot, Some(slot as u64));
+            assert_eq!(child.spec.input, Some(json!({ "n": slot })));
+            assert_eq!(
+                child.meta.owner.as_ref(),
+                Some(&ObjectRef {
+                    kind: ObjectKind::Activity,
+                    name: activity.meta.name.clone(),
+                    uid: activity.meta.uid,
+                }),
+                "the step owns the frame it opened"
+            );
+            assert_eq!(
+                child.meta.name,
+                Fiber::child_key(&run.meta.name, &child.meta.uid).name,
+                "the frame is addressed by its own uid"
+            );
+        }
+    }
+
+    /// Once every item settled, the step completes with their results in slot order — the slot, not the
+    /// order the rows are read back in, is what keeps them in place.
+    #[tokio::test]
+    async fn a_map_completes_with_its_item_results_in_slot_order() {
+        let version = version("orders", MAP_ITEMS);
+        let (run, frame, activity) = started(&version, json!({}), "Each");
+        let second = item(&run, &activity, 1, succeeded(json!({ "n": 1 })));
+        let first = item(&run, &activity, 0, succeeded(json!({ "n": 0 })));
+        let deps = seeded_with_fibers(&version, &run, &frame, &activity, vec![second, first]).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let Object::Activity(activity) = &batch.events()[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(completed(activity).0, &json!([{ "n": 0 }, { "n": 1 }]));
+        assert_eq!(completed(activity).1, &Continuation::End(Ending::Succeed));
+    }
+
+    /// A Map over no items completes with the empty array, not with the input a Pass would hand on.
+    #[tokio::test]
+    async fn a_map_with_no_items_completes_with_the_empty_array() {
+        let definition = r#"{"StartAt":"Each","States":{
+            "Each":{"Type":"Map","Items":[],
+                "ItemProcessor":{"StartAt":"Work","States":{"Work":{"Type":"Pass","End":true}}},
+                "End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, activity) = started(&version, json!({"order": "a"}), "Each");
+        let deps = seeded(&version, &run, &frame, &activity).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let Object::Activity(activity) = &batch.events()[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(completed(activity).0, &json!([]));
+    }
+
+    /// An item's failure fails the state with that item's verdict, and the siblings still running are asked
+    /// to stop: the work they would do can no longer be read.
+    #[tokio::test]
+    async fn a_failed_item_fails_the_map_and_stops_its_siblings() {
+        let version = version("orders", MAP_THREE_ITEMS);
+        let (run, frame, activity) = started(&version, json!({}), "Each");
+        let first = item(&run, &activity, 0, succeeded(json!("a")));
+        let second = item(
+            &run,
+            &activity,
+            1,
+            ExecutionState::Completed(Completion::Failed {
+                error: Some("Boom".to_string()),
+                cause: Some("b was rejected".to_string()),
+            }),
+        );
+        let third = item(&run, &activity, 2, ExecutionState::Running);
+        let deps = seeded_with_fibers(
+            &version,
+            &run,
+            &frame,
+            &activity,
+            vec![first, second, third],
+        )
+        .await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 2, "the sibling's stop and the state's end");
+        let Object::Fiber(sibling) = &events[0].object else {
+            panic!("the running sibling comes first");
+        };
+        assert_eq!(sibling.spec.stop, Some(StopCause::Cancel));
+        let Object::Activity(activity) = &events[1].object else {
+            panic!("the state's end follows");
+        };
+        let (error, cause) = failing_end(activity);
+        assert_eq!(error.as_deref(), Some("Boom"));
+        assert_eq!(cause.as_deref(), Some("b was rejected"));
+    }
+
+    /// An item the engine had to terminate terminates the state with the same verdict once no other item is
+    /// still moving.
+    #[tokio::test]
+    async fn a_terminated_item_terminates_the_map() {
+        let version = version("orders", MAP_ITEMS);
+        let (run, frame, activity) = started(&version, json!({}), "Each");
+        let first = item(
+            &run,
+            &activity,
+            0,
+            ExecutionState::Terminated {
+                termination: Termination::inconsistent("the item could not run"),
+            },
+        );
+        let second = item(&run, &activity, 1, succeeded(json!({ "n": 1 })));
+        let deps = seeded_with_fibers(&version, &run, &frame, &activity, vec![first, second]).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let Object::Activity(activity) = &batch.events()[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(
+            terminated(activity),
+            &Termination::inconsistent("the item could not run")
+        );
+    }
+
+    /// With no Items, the state reads its input as the items; a non-array input ends the step as ASL's query
+    /// evaluation error.
+    #[tokio::test]
+    async fn a_map_over_a_non_array_input_fails_the_step() {
+        let definition = r#"{"StartAt":"Each","States":{
+            "Each":{"Type":"Map",
+                "ItemProcessor":{"StartAt":"Work","States":{"Work":{"Type":"Pass","End":true}}},
+                "End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, activity) = started(&version, json!({"order": "a"}), "Each");
+        let deps = seeded(&version, &run, &frame, &activity).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let Object::Activity(activity) = &batch.events()[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        let (error, cause) = failing_end(activity);
+        assert_eq!(error.as_deref(), Some("States.QueryEvaluationError"));
+        let cause = cause.as_deref().expect("the failure explains itself");
+        assert!(
+            cause.contains("not an array"),
+            "the cause names the input: {cause}"
+        );
+    }
+
+    /// A MaxConcurrency the state cannot honor is refused instead of silently ignored: the items would run
+    /// in a shape the definition did not ask for.
+    #[tokio::test]
+    async fn a_map_with_a_concurrency_limit_terminates() {
+        let definition = r#"{"StartAt":"Each","States":{
+            "Each":{"Type":"Map",
+                "Items":[{"n":0}],
+                "MaxConcurrency":1,
+                "ItemProcessor":{"StartAt":"Work","States":{"Work":{"Type":"Pass","End":true}}},
+                "End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, activity) = started(&version, json!({}), "Each");
+        let deps = seeded(&version, &run, &frame, &activity).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let Object::Activity(activity) = &batch.events()[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert!(
+            terminated(activity).reason.contains("MaxConcurrency"),
+            "the reason names the field: {}",
+            terminated(activity).reason
+        );
+    }
+
+    /// A Map without an ItemProcessor has nothing to run, so the step is terminated rather than completed.
+    #[tokio::test]
+    async fn a_map_without_an_item_processor_terminates() {
+        let definition = r#"{"StartAt":"Each","States":{
+            "Each":{"Type":"Map","Items":[{"n":0}],"End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, activity) = started(&version, json!({}), "Each");
+        let deps = seeded(&version, &run, &frame, &activity).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let Object::Activity(activity) = &batch.events()[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert!(
+            terminated(activity).reason.contains("ItemProcessor"),
+            "the reason names the missing field: {}",
+            terminated(activity).reason
+        );
+    }
+
+    /// A stop on a Map reaches its item frames first and holds the step in `Cancelling` until they settle.
+    #[tokio::test]
+    async fn cancelling_a_map_asks_its_item_frames_to_stop_first() {
+        let version = version("orders", MAP_ITEMS);
+        let (run, frame, mut activity) = started(&version, json!({}), "Each");
+        let first = item(&run, &activity, 0, ExecutionState::Running);
+        let second = item(&run, &activity, 1, ExecutionState::Running);
+        activity.spec.stop = Some(StopCause::Cancel);
+        let deps = seeded_with_fibers(&version, &run, &frame, &activity, vec![first, second]).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            3,
+            "both marks and the step's state, one batch"
+        );
+        for event in &events[..2] {
+            let Object::Fiber(child) = &event.object else {
+                panic!("the marks come first");
+            };
+            assert_eq!(child.spec.stop, Some(StopCause::Cancel));
+        }
+        let Object::Activity(cancelling) = &events[2].object else {
+            panic!("the step's state follows");
+        };
+        assert_eq!(cancelling.status.state, ActivityState::Cancelling);
+    }
+
+    /// An item frame that already carries the cause holds the step back: its own settle is the wake-up.
+    #[tokio::test]
+    async fn a_cancelling_map_waits_for_a_marked_item() {
+        let version = version("orders", MAP_ITEMS);
+        let (run, frame, mut activity) = started(&version, json!({}), "Each");
+        let mut first = item(&run, &activity, 0, ExecutionState::Running);
+        first.spec.stop = Some(StopCause::Cancel);
+        activity.spec.stop = Some(StopCause::Cancel);
+        activity.status.state = ActivityState::Cancelling;
+        let deps = seeded_with_fibers(&version, &run, &frame, &activity, vec![first]).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        assert!(
+            batch.events().is_empty(),
+            "the item is already on its way out"
+        );
+    }
+
+    /// With no item frame still moving, a cancelling Map settles `Cancelled`.
+    #[tokio::test]
+    async fn a_cancelling_map_whose_items_settled_ends_cancelled() {
+        let version = version("orders", MAP_ITEMS);
+        let (run, frame, mut activity) = started(&version, json!({}), "Each");
+        activity.spec.stop = Some(StopCause::Cancel);
+        activity.status.state = ActivityState::Cancelling;
+        let first = item(&run, &activity, 0, ExecutionState::Cancelled);
+        let second = item(&run, &activity, 1, ExecutionState::Cancelled);
+        let deps = seeded_with_fibers(&version, &run, &frame, &activity, vec![first, second]).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let Object::Activity(activity) = &batch.events()[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(activity.status.state, ActivityState::Cancelled);
+    }
+
+    /// A marked Map marks the item frames it owns; their removal is what brings it back to remove itself.
+    #[tokio::test]
+    async fn a_marked_map_marks_its_item_frames() {
+        let version = version("orders", MAP_ITEMS);
+        let (run, frame, mut activity) = started(&version, json!({}), "Each");
+        activity.meta.deletion_timestamp = Some(150);
+        let first = item(&run, &activity, 0, succeeded(json!({ "n": 0 })));
+        let deps = seeded_with_fibers(&version, &run, &frame, &activity, vec![first]).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "marking the frame is one entry");
+        let Object::Fiber(marked) = &events[0].object else {
+            panic!("the entry carries the Fiber");
+        };
+        assert!(marked.meta.deletion_timestamp.is_some());
+        assert_eq!(marked.meta.generation, 2, "the mark moved it once");
+    }
+
+    /// A marked Map with no item frames left removes itself.
+    #[tokio::test]
+    async fn a_marked_map_with_no_item_frames_removes_itself() {
+        let version = version("orders", MAP_ITEMS);
+        let (run, frame, mut activity) = started(&version, json!({}), "Each");
+        activity.meta.deletion_timestamp = Some(150);
+        let deps = seeded(&version, &run, &frame, &activity).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "removing itself is one entry");
+        assert_eq!(events[0].kind, ChangeKind::Deleted);
+    }
+
+    /// An item frame's change — its removal included — wakes the step that opened it: that event is how a
+    /// Map learns an item settled or is gone.
+    #[test]
+    fn an_item_frame_event_wakes_its_map() {
+        let (enqueuer, jobs) = queue();
+        let version = version("orders", MAP_ITEMS);
+        let (run, _frame, activity) = started(&version, json!({}), "Each");
+        let child = item(&run, &activity, 0, ExecutionState::Running);
+
+        ActivityTaskDispatcher.changed(&Event::modified(child.clone()), &enqueuer);
+        assert_eq!(queued(&jobs), Some(activity.meta.key()));
+
+        let (second, second_jobs) = queue();
+        ActivityTaskDispatcher.changed(&Event::deleted(child), &second);
+        assert_eq!(queued(&second_jobs), Some(activity.meta.key()));
     }
 }

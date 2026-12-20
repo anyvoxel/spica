@@ -4,6 +4,7 @@
 
 pub(crate) mod choice;
 pub(crate) mod fail;
+pub(crate) mod map;
 pub(crate) mod pass;
 pub(crate) mod succeed;
 pub(crate) mod wait;
@@ -13,7 +14,7 @@ use std::fmt::Display;
 use serde_json::{Map, Value};
 use spica_asl::{AssignObject, State, StateMachine, Transition};
 use spica_jsonata::EvaluationContext;
-use spica_protocol::{Activity, Continuation, Ending, Termination};
+use spica_protocol::{Activity, Continuation, Ending, Fiber, Termination};
 use tracing::info;
 
 use crate::behaviors::activity::terminate_activity;
@@ -22,6 +23,7 @@ use crate::runtime::ReconcileCtx;
 
 use self::choice::ChoiceStateReconciler;
 use self::fail::FailStateReconciler;
+use self::map::MapStateReconciler;
 use self::pass::PassStateReconciler;
 use self::succeed::SucceedStateReconciler;
 use self::wait::WaitStateReconciler;
@@ -30,25 +32,29 @@ use self::wait::WaitStateReconciler;
 pub(crate) const QUERY_EVALUATION_ERROR: &str = "States.QueryEvaluationError";
 
 /// Run one state of the machine to its end, through the Activity that activated it.
-pub(crate) fn reconcile_state(
+pub(crate) async fn reconcile_state(
     ctx: &mut ReconcileCtx,
     activity: Activity,
     state: &State,
     machine: &StateMachine,
+    fiber: &Fiber,
 ) -> Result<(), ExecutionError> {
     match state {
-        State::Pass(pass) => PassStateReconciler::reconcile(ctx, activity, pass, machine),
-        State::Wait(wait) => WaitStateReconciler::reconcile(ctx, activity, wait, machine),
-        State::Choice(choice) => ChoiceStateReconciler::reconcile(ctx, activity, choice, machine),
+        State::Pass(pass) => PassStateReconciler::reconcile(ctx, activity, pass, machine).await,
+        State::Wait(wait) => WaitStateReconciler::reconcile(ctx, activity, wait, machine).await,
+        State::Choice(choice) => {
+            ChoiceStateReconciler::reconcile(ctx, activity, choice, machine).await
+        }
         State::Succeed(succeed) => SucceedStateReconciler::reconcile(ctx, activity, succeed),
         State::Fail(fail) => FailStateReconciler::reconcile(ctx, activity, fail),
+        State::Map(map) => MapStateReconciler::reconcile(ctx, activity, map, machine, fiber).await,
         other => {
             let reason = format!(
-                "the state {:?} is a {}, but only Pass, Wait, Choice, Succeed and Fail are supported",
+                "the state {:?} is a {}, but only Pass, Wait, Choice, Map, Succeed and Fail are supported",
                 activity.spec.state,
                 state_type(other)
             );
-            terminate_inconsistent(ctx, activity, reason)
+            terminate_inconsistent(ctx, activity, reason).await
         }
     }
 }
@@ -171,14 +177,14 @@ pub(crate) fn complete_failed_step(
 ///
 /// Every shape the engine does not support lands here rather than in an error: a definition the engine
 /// cannot run is a fact about the run, not a fault of the engine.
-pub(crate) fn terminate_inconsistent(
+pub(crate) async fn terminate_inconsistent(
     ctx: &mut ReconcileCtx,
     activity: Activity,
     reason: String,
 ) -> Result<(), ExecutionError> {
     // The only termination code until a timeout controller exists: every current termination is the run
     // disagreeing with the definition it was given.
-    terminate_activity(ctx, activity, Termination::inconsistent(reason))
+    terminate_activity(ctx, activity, Termination::inconsistent(reason)).await
 }
 
 /// The ASL name of a state's type, for a failure message about a state the engine cannot run.

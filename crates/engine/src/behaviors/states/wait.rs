@@ -23,7 +23,7 @@ enum DeadlineError {
 }
 
 impl WaitStateReconciler {
-    pub(crate) fn reconcile(
+    pub(crate) async fn reconcile(
         ctx: &mut ReconcileCtx,
         mut activity: Activity,
         wait: &WaitState,
@@ -33,7 +33,7 @@ impl WaitStateReconciler {
         if let Continuation::Next(next) = &continuation
             && let Err(reason) = require_defined(machine, &activity.spec.state, next)
         {
-            return terminate_inconsistent(ctx, activity, reason);
+            return terminate_inconsistent(ctx, activity, reason).await;
         }
         if activity.status.state != ActivityState::Running {
             return Ok(());
@@ -53,7 +53,7 @@ impl WaitStateReconciler {
         let until = match Self::deadline(&activity, wait, now) {
             Ok(until) => until,
             Err(DeadlineError::Inconsistent(reason)) => {
-                return terminate_inconsistent(ctx, activity, reason);
+                return terminate_inconsistent(ctx, activity, reason).await;
             }
             Err(DeadlineError::Evaluation(cause)) => {
                 return fail_query_evaluation(ctx, activity, cause);

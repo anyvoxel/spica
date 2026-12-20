@@ -15,7 +15,7 @@ use super::{
 pub(crate) struct ChoiceStateReconciler;
 
 impl ChoiceStateReconciler {
-    pub(crate) fn reconcile(
+    pub(crate) async fn reconcile(
         ctx: &mut ReconcileCtx,
         mut activity: Activity,
         choice: &ChoiceState,
@@ -29,7 +29,7 @@ impl ChoiceStateReconciler {
                         "the rule {index} of the state {:?} declares no Condition",
                         activity.spec.state
                     );
-                    return terminate_inconsistent(ctx, activity, reason);
+                    return terminate_inconsistent(ctx, activity, reason).await;
                 }
                 Some(ChoiceCondition::Bool(condition)) => *condition,
                 Some(ChoiceCondition::Expr(expression)) => {
@@ -57,7 +57,7 @@ impl ChoiceStateReconciler {
         let (next, output, assigned) = match selected {
             Some((index, rule)) => {
                 if let Err(reason) = require_defined(machine, &activity.spec.state, &rule.next) {
-                    return terminate_inconsistent(ctx, activity, reason);
+                    return terminate_inconsistent(ctx, activity, reason).await;
                 }
                 let output = match evaluate_output(
                     &activity,
@@ -91,7 +91,7 @@ impl ChoiceStateReconciler {
                     );
                 };
                 if let Err(reason) = require_defined(machine, &activity.spec.state, default) {
-                    return terminate_inconsistent(ctx, activity, reason);
+                    return terminate_inconsistent(ctx, activity, reason).await;
                 }
                 let output = match evaluate_output(
                     &activity,

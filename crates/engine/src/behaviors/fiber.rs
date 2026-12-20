@@ -156,8 +156,8 @@ impl FiberReconciler {
         }
     }
 
-    /// Activate `StartAt` for a frame that has not started yet, with the run's own input and the scope the
-    /// frame holds.
+    /// Activate `StartAt` for a frame that has not started yet, with the input the frame starts from and the
+    /// scope it holds.
     async fn activate_start(
         &self,
         ctx: &mut ReconcileCtx,
@@ -210,6 +210,12 @@ impl FiberReconciler {
             name: activity_key.name.clone(),
             uid,
         };
+        // A child frame starts from the item it was opened for; a root frame starts from the run's input.
+        let input = fiber
+            .spec
+            .input
+            .clone()
+            .unwrap_or_else(|| execution.spec.input.clone());
         // The frame's pointer and the step it points at land together: a crash cannot leave a frame
         // waiting on a step that was never created, or a step nobody is waiting on.
         fiber.status.current_activity = Some(activity_ref);
@@ -221,7 +227,7 @@ impl FiberReconciler {
             meta: ObjectMeta::new(activity_key, uid, now).with_owner(fiber_ref(&fiber)),
             spec: ActivitySpec {
                 state,
-                input: execution.spec.input.clone(),
+                input,
                 variables: fiber.status.variables.clone(),
                 stop: None,
             },
@@ -1452,5 +1458,76 @@ mod tests {
         let (second, second_jobs) = queue();
         FiberTaskDispatcher.changed(&Event::deleted(done), &second);
         assert_eq!(queued(&second_jobs), Some(frame.meta.key()));
+    }
+
+    /// A child frame opened by a Map runs the state's `ItemProcessor`, and starts from its own item rather
+    /// than the run's input: the same activation path serves a run and an item.
+    #[tokio::test]
+    async fn a_child_frame_activates_the_item_processor_with_its_item() {
+        let definition = r#"{"StartAt":"Each","States":{
+            "Each":{"Type":"Map","Items":[{"n":0}],
+                "ItemProcessor":{"StartAt":"Work","States":{"Work":{"Type":"Pass","End":true}}},
+                "End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let run = execution(&version, json!({"order": "a"}));
+        let root = fiber(&run);
+        let each = running_step(&root, "Each");
+        let child_uid = ObjectUid::new(9);
+        let child = Fiber {
+            meta: ObjectMeta::new(Fiber::child_key(&run.meta.name, &child_uid), child_uid, 100)
+                .with_owner(ObjectRef {
+                    kind: ObjectKind::Activity,
+                    name: each.meta.name.clone(),
+                    uid: each.meta.uid,
+                }),
+            spec: FiberSpec {
+                execution: ObjectRef {
+                    kind: ObjectKind::Execution,
+                    name: run.meta.name.clone(),
+                    uid: run.meta.uid,
+                },
+                scope_path: "/root/0".to_string(),
+                input: Some(json!({"n": 0})),
+                slot: Some(0),
+                stop: None,
+            },
+            status: FiberStatus {
+                state: ExecutionState::Running,
+                current_activity: None,
+                variables: Map::new(),
+            },
+        };
+        let storage = Arc::new(InMemoryStorage::default());
+        let mut txn = storage.begin();
+        txn.create_flow_version(version.clone());
+        txn.create_execution(run.clone());
+        txn.create_fiber(root.clone());
+        txn.create_activity(each.clone());
+        txn.create_fiber(child.clone());
+        txn.set_cursor(0);
+        txn.commit().await.expect("the write succeeds");
+        let deps = Deps::new(storage);
+
+        let batch = stage(&reconcile(&child), &deps).await;
+
+        let Object::Activity(activity) = &batch.events()[1].object else {
+            panic!("the step follows its pointer");
+        };
+        assert_eq!(activity.spec.state, "Work");
+        assert_eq!(
+            activity.spec.input,
+            json!({"n": 0}),
+            "the child starts from its item, not from the run's input"
+        );
+        assert_eq!(
+            activity.meta.owner.as_ref(),
+            Some(&ObjectRef {
+                kind: ObjectKind::Fiber,
+                name: child.meta.name.clone(),
+                uid: child_uid,
+            }),
+            "the step belongs to the child frame"
+        );
     }
 }

@@ -616,6 +616,25 @@ impl Txn for RocksDbTxn {
         Ok(activities.into_values().collect())
     }
 
+    async fn list_fibers(&self) -> Result<Vec<Fiber>, ExecutionError> {
+        let mut fibers: BTreeMap<ObjectKey, Fiber> = self
+            .list_rows::<Fiber>(FIBERS)?
+            .into_iter()
+            .map(|fiber| (fiber.meta.key(), fiber))
+            .collect();
+        for (key, staged) in &self.staged_fibers {
+            match staged {
+                Some(fiber) => {
+                    fibers.insert(key.clone(), fiber.clone());
+                }
+                None => {
+                    fibers.remove(key);
+                }
+            }
+        }
+        Ok(fibers.into_values().collect())
+    }
+
     fn set_cursor(&mut self, position: u64) {
         self.position = position;
     }
