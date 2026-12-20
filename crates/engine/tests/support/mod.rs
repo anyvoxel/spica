@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
 use spica_engine::{
-    Activity, Batch, Engine, EngineBuilder, Execution, ExecutionError, Flow, FlowVersion,
+    Activity, Batch, Engine, EngineBuilder, Execution, ExecutionError, Fiber, Flow, FlowVersion,
     LogStream, ObjectKey, Storage, Txn,
 };
 use spica_logstream_rocksdb::RocksDbLogStream;
@@ -254,6 +254,14 @@ impl Storage for PausingStorage {
         self.inner.list_executions().await
     }
 
+    async fn get_fiber(&self, key: &ObjectKey) -> Result<Option<Fiber>, ExecutionError> {
+        self.inner.get_fiber(key).await
+    }
+
+    async fn list_fibers(&self) -> Result<Vec<Fiber>, ExecutionError> {
+        self.inner.list_fibers().await
+    }
+
     async fn get_activity(&self, key: &ObjectKey) -> Result<Option<Activity>, ExecutionError> {
         self.inner.get_activity(key).await
     }
@@ -335,6 +343,21 @@ impl Txn for PausingTxn {
         self.inner.get_mut().delete_execution(execution);
     }
 
+    fn create_fiber(&mut self, fiber: Fiber) {
+        self.keys.push(fiber.meta.key());
+        self.inner.get_mut().create_fiber(fiber);
+    }
+
+    fn update_fiber(&mut self, fiber: Fiber) {
+        self.keys.push(fiber.meta.key());
+        self.inner.get_mut().update_fiber(fiber);
+    }
+
+    fn delete_fiber(&mut self, fiber: Fiber) {
+        self.keys.push(fiber.meta.key());
+        self.inner.get_mut().delete_fiber(fiber);
+    }
+
     fn create_activity(&mut self, activity: Activity) {
         self.keys.push(activity.meta.key());
         self.inner.get_mut().create_activity(activity);
@@ -363,6 +386,10 @@ impl Txn for PausingTxn {
 
     async fn get_execution(&self, key: &ObjectKey) -> Result<Option<Execution>, ExecutionError> {
         self.inner.lock().await.get_execution(key).await
+    }
+
+    async fn get_fiber(&self, key: &ObjectKey) -> Result<Option<Fiber>, ExecutionError> {
+        self.inner.lock().await.get_fiber(key).await
     }
 
     async fn get_activity(&self, key: &ObjectKey) -> Result<Option<Activity>, ExecutionError> {
@@ -507,7 +534,14 @@ pub fn reset_cursor(storage: &Path) {
         let opened = rocksdb::DB::open_cf(
             &options,
             storage,
-            ["flows", "flow_versions", "executions", "activities", "meta"],
+            [
+                "flows",
+                "flow_versions",
+                "executions",
+                "fibers",
+                "activities",
+                "meta",
+            ],
         );
         if let Ok(db) = opened {
             let meta = db

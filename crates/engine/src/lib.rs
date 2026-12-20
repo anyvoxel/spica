@@ -14,14 +14,15 @@
 //! chain. Reconcile is level-triggered — a task reads the object's current state and computes the next
 //! step from it, so a stale or duplicated task finds nothing left to do.
 //!
-//! v5 maintains Flows, their versions, and the Executions and Activities of a run: an Execution pins the
-//! version it runs and walks from `StartAt`, activating the Activity of each state it reaches; the Activity
-//! runs its state and records the output, the variables it assigned, and the state that follows; the
-//! Execution merges those variables into the run's scope and follows the transition, completing when a
-//! state ends the run. Only the Pass state runs so far. A restart replays the log from the projection's
-//! cursor before synthesizing a Created event per object. Both seams are injected rather than built in: a
-//! caller supplies a [`LogStream`] and a [`Storage`], and the in-memory and RocksDB implementations live in
-//! their own crates.
+//! v5 maintains Flows, their versions, and the Executions, Fibers and Activities of a run: an Execution
+//! pins the version it runs and owns a Fiber, the frame that walks the definition — it activates the
+//! Activity of each state from `StartAt`, merges the variables that Activity assigned into its scope, and
+//! follows the transition to the next state's Activity, completing once a state ends the run. The Activity
+//! runs one state and records its output, the variables it assigned, and the state that follows. The run
+//! itself never reads the definition: it copies the outcome its frame reached. Only the Pass and Fail
+//! states run so far. A restart replays the log from the projection's cursor before synthesizing a Created
+//! event per object. Both seams are injected rather than built in: a caller supplies a [`LogStream`] and a
+//! [`Storage`], and the in-memory and RocksDB implementations live in their own crates.
 
 mod behaviors;
 mod engine;
@@ -33,6 +34,7 @@ mod testing;
 
 pub use self::behaviors::ActivityTaskDispatcher;
 pub use self::behaviors::ExecutionTaskDispatcher;
+pub use self::behaviors::FiberTaskDispatcher;
 pub use self::behaviors::FlowTaskDispatcher;
 pub use self::engine::{Engine, EngineBuilder};
 pub use self::error::ExecutionError;
@@ -44,9 +46,10 @@ pub use self::runtime::{
 pub use spica_logstream::LogStream;
 pub use spica_logstream_memory::InMemoryLogStream;
 pub use spica_protocol::{
-    Activity, ActivityPhase, ActivityStatus, Batch, ChangeKind, Event, Execution, ExecutionPhase,
-    ExecutionStatus, Flow, FlowSpec, FlowStatus, FlowVersion, Object, ObjectKey, ObjectKind,
-    ObjectMeta, ObjectName, ObjectRef, ObjectUid,
+    Activity, ActivityState, ActivityStatus, Batch, ChangeKind, Completion, Continuation, Ending,
+    Event, Execution, ExecutionState, ExecutionStatus, Fiber, FiberSpec, FiberState, FiberStatus,
+    Flow, FlowSpec, FlowStatus, FlowVersion, Object, ObjectKey, ObjectKind, ObjectMeta, ObjectName,
+    ObjectRef, ObjectUid, StopCause, Termination, TerminationCode,
 };
 pub use spica_storage::{Storage, Txn};
 pub use spica_storage_memory::InMemoryStorage;

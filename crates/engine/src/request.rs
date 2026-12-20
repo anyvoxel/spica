@@ -53,9 +53,9 @@ pub enum Request {
         reply: Reply<Execution>,
     },
 
-    /// Ask for the Execution named `name` to stop. The answer is the row carrying `spec.cancel`: the run
-    /// and its Activities converge on the flag afterwards, so the caller learns the cancel was accepted —
-    /// the run's phase is what says it has stopped.
+    /// Ask for the Execution named `name` to stop. The answer is the row carrying `spec.stop`: the run
+    /// and its Activities converge on the cause afterwards, so the caller learns the cancel was accepted —
+    /// the run's state is what says it has stopped.
     CancelExecution {
         name: ObjectName,
         reply: Reply<Execution>,

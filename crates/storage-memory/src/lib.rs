@@ -7,7 +7,8 @@ use async_trait::async_trait;
 use tracing::debug;
 
 use spica_protocol::{
-    Activity, Batch, Event, Execution, ExecutionError, Flow, FlowVersion, ObjectKey, ObjectMeta,
+    Activity, Batch, Event, Execution, ExecutionError, Fiber, Flow, FlowVersion, ObjectKey,
+    ObjectMeta,
 };
 use spica_storage::{Storage, Txn};
 
@@ -17,12 +18,13 @@ use spica_storage::{Storage, Txn};
 /// Each map is ordered by address, so its list yields the same sequence on every run without a sort: a
 /// restart's synthetic round must raise work in the order the replay left behind, and a kind sorts by its
 /// position in [`ObjectKind`](spica_protocol::ObjectKind) — flows, then versions, then executions, then
-/// activities.
+/// fibers, then activities.
 #[derive(Default)]
 pub struct InMemoryStorage {
     flows: Arc<Mutex<BTreeMap<ObjectKey, Flow>>>,
     flow_versions: Arc<Mutex<BTreeMap<ObjectKey, FlowVersion>>>,
     executions: Arc<Mutex<BTreeMap<ObjectKey, Execution>>>,
+    fibers: Arc<Mutex<BTreeMap<ObjectKey, Fiber>>>,
     activities: Arc<Mutex<BTreeMap<ObjectKey, Activity>>>,
     cursor: Arc<Mutex<u64>>,
 }
@@ -89,6 +91,25 @@ impl Storage for InMemoryStorage {
             .collect())
     }
 
+    async fn get_fiber(&self, key: &ObjectKey) -> Result<Option<Fiber>, ExecutionError> {
+        Ok(self
+            .fibers
+            .lock()
+            .expect("the projection lock is never poisoned")
+            .get(key)
+            .cloned())
+    }
+
+    async fn list_fibers(&self) -> Result<Vec<Fiber>, ExecutionError> {
+        Ok(self
+            .fibers
+            .lock()
+            .expect("the projection lock is never poisoned")
+            .values()
+            .cloned()
+            .collect())
+    }
+
     async fn get_activity(&self, key: &ObjectKey) -> Result<Option<Activity>, ExecutionError> {
         Ok(self
             .activities
@@ -120,6 +141,7 @@ impl Storage for InMemoryStorage {
             flows: Arc::clone(&self.flows),
             flow_versions: Arc::clone(&self.flow_versions),
             executions: Arc::clone(&self.executions),
+            fibers: Arc::clone(&self.fibers),
             activities: Arc::clone(&self.activities),
             cursor: Arc::clone(&self.cursor),
             position: *self
@@ -129,6 +151,7 @@ impl Storage for InMemoryStorage {
             staged_flows: BTreeMap::new(),
             staged_flow_versions: BTreeMap::new(),
             staged_executions: BTreeMap::new(),
+            staged_fibers: BTreeMap::new(),
             staged_activities: BTreeMap::new(),
             events: Vec::new(),
         })
@@ -168,6 +191,7 @@ struct InMemoryTxn {
     flows: Arc<Mutex<BTreeMap<ObjectKey, Flow>>>,
     flow_versions: Arc<Mutex<BTreeMap<ObjectKey, FlowVersion>>>,
     executions: Arc<Mutex<BTreeMap<ObjectKey, Execution>>>,
+    fibers: Arc<Mutex<BTreeMap<ObjectKey, Fiber>>>,
     activities: Arc<Mutex<BTreeMap<ObjectKey, Activity>>>,
     cursor: Arc<Mutex<u64>>,
     position: u64,
@@ -176,6 +200,7 @@ struct InMemoryTxn {
     staged_flows: BTreeMap<ObjectKey, Option<Flow>>,
     staged_flow_versions: BTreeMap<ObjectKey, Option<FlowVersion>>,
     staged_executions: BTreeMap<ObjectKey, Option<Execution>>,
+    staged_fibers: BTreeMap<ObjectKey, Option<Fiber>>,
     staged_activities: BTreeMap<ObjectKey, Option<Activity>>,
     events: Vec<Event>,
 }
@@ -290,6 +315,42 @@ impl Txn for InMemoryTxn {
         self.events.push(Event::deleted(execution));
     }
 
+    fn create_fiber(&mut self, fiber: Fiber) {
+        self.staged_fibers
+            .insert(fiber.meta.key(), Some(fiber.clone()));
+        self.events.push(Event::created(fiber));
+    }
+
+    fn update_fiber(&mut self, fiber: Fiber) {
+        let key = fiber.meta.key();
+        let Some(committed) = current(&self.staged_fibers, &self.fibers, &key) else {
+            debug!(key = %key, "dropped an update: the row no longer exists");
+            return;
+        };
+        if committed.meta.uid != fiber.meta.uid {
+            debug!(key = %key, "dropped an update: the row belongs to another incarnation");
+            return;
+        }
+        let mut fiber = fiber;
+        keep_deletion_timestamp(&mut fiber.meta, committed.meta.deletion_timestamp);
+        self.staged_fibers.insert(key, Some(fiber.clone()));
+        self.events.push(Event::modified(fiber));
+    }
+
+    fn delete_fiber(&mut self, fiber: Fiber) {
+        let key = fiber.meta.key();
+        let Some(committed) = current(&self.staged_fibers, &self.fibers, &key) else {
+            debug!(key = %key, "dropped a delete: the row no longer exists");
+            return;
+        };
+        if committed.meta.uid != fiber.meta.uid {
+            debug!(key = %key, "dropped a delete: the row belongs to another incarnation");
+            return;
+        }
+        self.staged_fibers.insert(key, None);
+        self.events.push(Event::deleted(fiber));
+    }
+
     fn create_activity(&mut self, activity: Activity) {
         self.staged_activities
             .insert(activity.meta.key(), Some(activity.clone()));
@@ -366,6 +427,18 @@ impl Txn for InMemoryTxn {
             .cloned())
     }
 
+    async fn get_fiber(&self, key: &ObjectKey) -> Result<Option<Fiber>, ExecutionError> {
+        if let Some(staged) = self.staged_fibers.get(key) {
+            return Ok(staged.clone());
+        }
+        Ok(self
+            .fibers
+            .lock()
+            .expect("the projection lock is never poisoned")
+            .get(key)
+            .cloned())
+    }
+
     async fn get_activity(&self, key: &ObjectKey) -> Result<Option<Activity>, ExecutionError> {
         if let Some(staged) = self.staged_activities.get(key) {
             return Ok(staged.clone());
@@ -410,12 +483,14 @@ impl Txn for InMemoryTxn {
             flows,
             flow_versions,
             executions,
+            fibers,
             activities,
             cursor,
             position,
             staged_flows,
             staged_flow_versions,
             staged_executions,
+            staged_fibers,
             staged_activities,
             ..
         } = *self;
@@ -428,12 +503,16 @@ impl Txn for InMemoryTxn {
         let mut executions = executions
             .lock()
             .expect("the projection lock is never poisoned");
+        let mut fibers = fibers
+            .lock()
+            .expect("the projection lock is never poisoned");
         let mut activities = activities
             .lock()
             .expect("the projection lock is never poisoned");
         fold(&mut flows, staged_flows);
         fold(&mut flow_versions, staged_flow_versions);
         fold(&mut executions, staged_executions);
+        fold(&mut fibers, staged_fibers);
         fold(&mut activities, staged_activities);
         *cursor.lock().expect("the cursor lock is never poisoned") = position;
         Ok(())
@@ -461,7 +540,7 @@ mod tests {
     use serde_json::{Map, json};
 
     use spica_protocol::{
-        ActivityPhase, ActivitySpec, ActivityStatus, ExecutionPhase, ExecutionSpec,
+        ActivitySpec, ActivityState, ActivityStatus, ExecutionSpec, ExecutionState,
         ExecutionStatus, ObjectKind, ObjectName, ObjectRef, ObjectUid,
     };
 
@@ -482,13 +561,10 @@ mod tests {
                     uid: ObjectUid::new("uid-f"),
                 },
                 input: json!({}),
-                cancel: false,
+                stop: None,
             },
             status: ExecutionStatus {
-                phase: ExecutionPhase::Running,
-                variables: Map::new(),
-                output: None,
-                reason: None,
+                state: ExecutionState::Running,
             },
         }
     }
@@ -521,14 +597,10 @@ mod tests {
                 state: state.to_string(),
                 input: json!({}),
                 variables: Map::new(),
-                cancel: false,
+                stop: None,
             },
             status: ActivityStatus {
-                phase: ActivityPhase::Running,
-                output: None,
-                next: None,
-                assigned: None,
-                reason: None,
+                state: ActivityState::Running,
             },
         }
     }

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::activity::Activity;
 use crate::error::ExecutionError;
 use crate::execution::Execution;
+use crate::fiber::Fiber;
 use crate::flow::Flow;
 use crate::flow_version::FlowVersion;
 
@@ -19,6 +20,7 @@ pub enum ObjectKind {
     Flow,
     FlowVersion,
     Execution,
+    Fiber,
     Activity,
 }
 
@@ -28,6 +30,7 @@ impl ObjectKind {
             Self::Flow => "Flow",
             Self::FlowVersion => "FlowVersion",
             Self::Execution => "Execution",
+            Self::Fiber => "Fiber",
             Self::Activity => "Activity",
         }
     }
@@ -248,6 +251,7 @@ pub enum Object {
     Flow(Flow),
     FlowVersion(FlowVersion),
     Execution(Execution),
+    Fiber(Fiber),
     Activity(Activity),
 }
 
@@ -269,6 +273,12 @@ impl From<Execution> for Object {
     }
 }
 
+impl From<Fiber> for Object {
+    fn from(fiber: Fiber) -> Self {
+        Self::Fiber(fiber)
+    }
+}
+
 impl From<Activity> for Object {
     fn from(activity: Activity) -> Self {
         Self::Activity(activity)
@@ -282,6 +292,7 @@ impl Object {
             Self::Flow(flow) => &flow.meta,
             Self::FlowVersion(version) => &version.meta,
             Self::Execution(execution) => &execution.meta,
+            Self::Fiber(fiber) => &fiber.meta,
             Self::Activity(activity) => &activity.meta,
         }
     }

@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use serde_json::json;
 use spica_engine::{
-    ActivityPhase, ChangeKind, Engine, EngineBuilder, Execution, ExecutionError, ExecutionPhase,
-    InMemoryLogStream, InMemoryStorage, LogStream, Object, ObjectKind, Storage,
+    ActivityState, ChangeKind, Completion, Continuation, Ending, Engine, EngineBuilder, Execution,
+    ExecutionError, ExecutionState, InMemoryLogStream, InMemoryStorage, LogStream, Object,
+    ObjectKind, Storage,
 };
 
 /// A Pass that ends the run and passes its input through: an Execution of it hands its input to the
@@ -21,9 +22,15 @@ const LITERAL: &str =
 /// A definition whose `Output` projects a field from the run's input with JSONata.
 const JSONATA: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","Output":{"total":"{% $states.input.order %}"},"End":true}}}"#;
 
-/// A definition this stage cannot run: a `Wait` needs a scheduler, and only the Pass state has a runner.
+/// A definition this stage cannot run: a `Wait` needs a scheduler, and only the Pass and Fail states have a
+/// runner.
 const WAIT_STATE: &str =
     r#"{"StartAt":"Init","States":{"Init":{"Type":"Wait","Seconds":1,"End":true}}}"#;
+
+/// A `Fail` that ends the run without touching the data: the error and cause are what the caller reads.
+const FAIL_STATE: &str = r#"{"StartAt":"Init","States":{"Init":{
+    "Type":"Fail","Error":"ErrorA","Cause":"Invalid response."
+}}}"#;
 
 /// An engine over fresh in-memory seams, with the log it was built on.
 async fn engine() -> (Engine, Arc<dyn LogStream>) {
@@ -116,10 +123,11 @@ async fn execution_gone(engine: &Engine, name: &str) {
     panic!("the engine did not remove the execution {name:?} in time");
 }
 
-/// How many Deleted entries for one run and its Activities the log carries: one per object, and nothing
-/// more than once.
-async fn deletions_of(logstream: &Arc<dyn LogStream>, execution: &str) -> (usize, usize) {
+/// How many Deleted entries for one run, its frame and its Activities the log carries: one per object, and
+/// nothing more than once.
+async fn deletions_of(logstream: &Arc<dyn LogStream>, execution: &str) -> (usize, usize, usize) {
     let mut executions = 0;
+    let mut fibers = 0;
     let mut activities = 0;
     let prefix = format!("{execution}.");
     let mut position = 1;
@@ -134,6 +142,7 @@ async fn deletions_of(logstream: &Arc<dyn LogStream>, execution: &str) -> (usize
             }
             match &event.object {
                 Object::Execution(row) if row.meta.name.as_str() == execution => executions += 1,
+                Object::Fiber(row) if row.meta.name.as_str() == execution => fibers += 1,
                 Object::Activity(row) if row.meta.name.as_str().starts_with(&prefix) => {
                     activities += 1;
                 }
@@ -142,7 +151,7 @@ async fn deletions_of(logstream: &Arc<dyn LogStream>, execution: &str) -> (usize
         }
         position += 1;
     }
-    (executions, activities)
+    (executions, fibers, activities)
 }
 
 /// An Execution names a version, not a flow: the version's owner already names its flow and pins that
@@ -160,7 +169,7 @@ async fn a_created_execution_names_the_version_it_runs() {
         .create_execution("run-1", "orders", None, None)
         .await
         .expect("the request is accepted");
-    assert_eq!(created.status.phase, ExecutionPhase::Running);
+    assert_eq!(created.status.state, ExecutionState::Running);
     assert_eq!(
         created.spec.input,
         json!({}),
@@ -168,12 +177,12 @@ async fn a_created_execution_names_the_version_it_runs() {
     );
 
     let completed = execution_until(&engine, "run-1", |execution| {
-        execution.status.phase == ExecutionPhase::Completed
+        matches!(execution.status.state, ExecutionState::Completed(_))
     })
     .await;
     assert_eq!(
-        completed.status.output,
-        Some(json!({})),
+        completed.status.state,
+        ExecutionState::Completed(Completion::Succeeded { output: json!({}) }),
         "the Pass passed the input through as its output"
     );
     assert_eq!(created.spec.flow_version.kind, ObjectKind::FlowVersion);
@@ -245,21 +254,23 @@ async fn an_execution_pins_the_version_it_was_created_with() {
     );
 
     let latest = execution_until(&engine, "run-latest", |execution| {
-        execution.status.phase == ExecutionPhase::Completed
+        matches!(execution.status.state, ExecutionState::Completed(_))
     })
     .await;
     assert_eq!(
-        latest.status.output,
-        Some(json!({"total": 3})),
+        latest.status.state,
+        ExecutionState::Completed(Completion::Succeeded {
+            output: json!({"total": 3})
+        }),
         "the latest run executes v2's definition"
     );
     let pinned = execution_until(&engine, "run-pinned", |execution| {
-        execution.status.phase == ExecutionPhase::Completed
+        matches!(execution.status.state, ExecutionState::Completed(_))
     })
     .await;
     assert_eq!(
-        pinned.status.output,
-        Some(json!({})),
+        pinned.status.state,
+        ExecutionState::Completed(Completion::Succeeded { output: json!({}) }),
         "the pinned run executes v1's definition, not the newest"
     );
 }
@@ -282,28 +293,41 @@ async fn a_run_hands_its_input_to_the_start_state_and_reads_its_output_back() {
     assert_eq!(created.spec.input, json!({"order": "a"}));
 
     let completed = execution_until(&engine, "run-1", |execution| {
-        execution.status.phase == ExecutionPhase::Completed
+        matches!(execution.status.state, ExecutionState::Completed(_))
     })
     .await;
-    assert_eq!(completed.status.output, Some(json!({"order": "a"})));
+    assert_eq!(
+        completed.status.state,
+        ExecutionState::Completed(Completion::Succeeded {
+            output: json!({"order": "a"})
+        })
+    );
 
     let activity = engine
         .get_activity("run-1", "Init")
         .await
         .expect("the read succeeds")
         .expect("the run activated its start state");
-    assert_eq!(activity.status.phase, ActivityPhase::Completed);
+    let ActivityState::Completed { output, .. } = &activity.status.state else {
+        panic!("the start state completed");
+    };
     assert_eq!(activity.spec.state, "Init");
     assert_eq!(activity.spec.input, json!({"order": "a"}));
-    assert_eq!(activity.status.output, Some(json!({"order": "a"})));
+    assert_eq!(output, &json!({"order": "a"}));
+    let frame = engine
+        .get_fiber("run-1")
+        .await
+        .expect("the read succeeds")
+        .expect("the run opened its frame");
+    let owner = activity
+        .meta
+        .owner
+        .as_ref()
+        .expect("the activity names its frame");
+    assert_eq!(owner.kind, ObjectKind::Fiber);
     assert_eq!(
-        activity
-            .meta
-            .owner
-            .as_ref()
-            .expect("the activity names its run")
-            .uid,
-        created.meta.uid
+        owner.uid, frame.meta.uid,
+        "the activity belongs to the frame that activated it"
     );
 }
 
@@ -322,11 +346,16 @@ async fn a_literal_output_replaces_the_input() {
         .await
         .expect("the request is accepted");
     let completed = execution_until(&engine, "run-1", |execution| {
-        execution.status.phase == ExecutionPhase::Completed
+        matches!(execution.status.state, ExecutionState::Completed(_))
     })
     .await;
 
-    assert_eq!(completed.status.output, Some(json!({"total": 3})));
+    assert_eq!(
+        completed.status.state,
+        ExecutionState::Completed(Completion::Succeeded {
+            output: json!({"total": 3})
+        })
+    );
 }
 
 /// A JSONata `Output` is evaluated against the run's input, and what it produces is the run's output.
@@ -344,11 +373,16 @@ async fn a_jsonata_output_is_evaluated_by_the_run() {
         .await
         .expect("the request is accepted");
     let completed = execution_until(&engine, "run-1", |execution| {
-        execution.status.phase == ExecutionPhase::Completed
+        matches!(execution.status.state, ExecutionState::Completed(_))
     })
     .await;
 
-    assert_eq!(completed.status.output, Some(json!({"total": "a"})));
+    assert_eq!(
+        completed.status.state,
+        ExecutionState::Completed(Completion::Succeeded {
+            output: json!({"total": "a"})
+        })
+    );
 }
 
 /// A run follows `Next` from one state to the next, and each state's output becomes the next state's input.
@@ -370,25 +404,35 @@ async fn a_run_follows_next_to_the_end() {
         .await
         .expect("the request is accepted");
     let completed = execution_until(&engine, "run-1", |execution| {
-        execution.status.phase == ExecutionPhase::Completed
+        matches!(execution.status.state, ExecutionState::Completed(_))
     })
     .await;
 
-    assert_eq!(completed.status.output, Some(json!({"memo": "a-done"})));
+    assert_eq!(
+        completed.status.state,
+        ExecutionState::Completed(Completion::Succeeded {
+            output: json!({"memo": "a-done"})
+        })
+    );
     let init = engine
         .get_activity("run-1", "Init")
         .await
         .expect("the read succeeds")
         .expect("the start state ran");
-    assert_eq!(init.status.phase, ActivityPhase::Completed);
-    assert_eq!(init.status.next.as_deref(), Some("After"));
+    let ActivityState::Completed { continuation, .. } = &init.status.state else {
+        panic!("the start state completed");
+    };
+    assert_eq!(continuation, &Continuation::Next("After".to_string()));
     let after = engine
         .get_activity("run-1", "After")
         .await
         .expect("the read succeeds")
         .expect("the run activated the next state");
+    let ActivityState::Completed { output, .. } = &after.status.state else {
+        panic!("the next state completed");
+    };
     assert_eq!(after.spec.input, json!({"order": "a"}));
-    assert_eq!(after.status.output, Some(json!({"memo": "a-done"})));
+    assert_eq!(output, &json!({"memo": "a-done"}));
 }
 
 /// An assignment is in scope for the states that follow it: the run merges what the Activity recorded and
@@ -411,23 +455,36 @@ async fn an_assignment_is_in_scope_for_the_states_that_follow() {
         .await
         .expect("the request is accepted");
     let completed = execution_until(&engine, "run-1", |execution| {
-        execution.status.phase == ExecutionPhase::Completed
+        matches!(execution.status.state, ExecutionState::Completed(_))
     })
     .await;
 
-    assert_eq!(completed.status.output, Some(json!({"memo": "a-memo"})));
     assert_eq!(
-        completed.status.variables.get("memo"),
+        completed.status.state,
+        ExecutionState::Completed(Completion::Succeeded {
+            output: json!({"memo": "a-memo"})
+        })
+    );
+    let frame = engine
+        .get_fiber("run-1")
+        .await
+        .expect("the read succeeds")
+        .expect("the run opened its frame");
+    assert_eq!(
+        frame.status.variables.get("memo"),
         Some(&json!("a-memo")),
-        "the run keeps the variables its states assigned"
+        "the frame keeps the variables its states assigned"
     );
     let init = engine
         .get_activity("run-1", "Init")
         .await
         .expect("the read succeeds")
         .expect("the start state ran");
+    let ActivityState::Completed { assigned, .. } = &init.status.state else {
+        panic!("the start state completed");
+    };
     assert_eq!(
-        init.status.assigned.expect("Init assigned").get("memo"),
+        assigned.as_ref().expect("Init assigned").get("memo"),
         Some(&json!("a-memo"))
     );
     let after = engine
@@ -442,10 +499,10 @@ async fn an_assignment_is_in_scope_for_the_states_that_follow() {
     );
 }
 
-/// A definition the engine cannot run fails the run, not the create: the create only pins a definition,
+/// A definition the engine cannot run terminates the run, not the create: the create only pins a definition,
 /// and what it turns out to do is the run's business.
 #[tokio::test]
-async fn a_definition_the_engine_cannot_run_fails_the_run() {
+async fn a_definition_the_engine_cannot_run_terminates_the_run() {
     let (engine, _) = engine().await;
     engine
         .create_flow("orders", WAIT_STATE)
@@ -458,19 +515,22 @@ async fn a_definition_the_engine_cannot_run_fails_the_run() {
         .await
         .expect("the request is accepted");
     assert_eq!(
-        created.status.phase,
-        ExecutionPhase::Running,
+        created.status.state,
+        ExecutionState::Running,
         "the create succeeds; the run decides the rest"
     );
 
-    let failed = execution_until(&engine, "run-1", |execution| {
-        execution.status.phase == ExecutionPhase::Failed
+    let terminated = execution_until(&engine, "run-1", |execution| {
+        matches!(execution.status.state, ExecutionState::Terminated { .. })
     })
     .await;
-    let reason = failed.status.reason.as_deref().expect("a failure says why");
+    let ExecutionState::Terminated { termination } = &terminated.status.state else {
+        panic!("the run was terminated");
+    };
     assert!(
-        reason.contains("only Pass"),
-        "the reason names what the engine can run: {reason}"
+        termination.reason.contains("only Pass and Fail"),
+        "the reason names what the engine can run: {}",
+        termination.reason
     );
 
     let activity = engine
@@ -478,10 +538,63 @@ async fn a_definition_the_engine_cannot_run_fails_the_run() {
         .await
         .expect("the read succeeds")
         .expect("the run activated its start state");
-    assert_eq!(activity.status.phase, ActivityPhase::Failed);
+    let ActivityState::Terminated {
+        termination: activity_termination,
+    } = &activity.status.state
+    else {
+        panic!("the activity was terminated");
+    };
     assert_eq!(
-        activity.status.reason, failed.status.reason,
-        "the run carries the activity's reason"
+        activity_termination, termination,
+        "the run carries the activity's termination"
+    );
+}
+
+/// A `Fail` state completes the run as a failure with the error and cause it declared, and its Activity is a
+/// completed step — the definition's verdict travels in the ending, not in the step's state.
+#[tokio::test]
+async fn a_fail_state_completes_the_run_as_a_failure_with_its_error_and_cause() {
+    let (engine, _) = engine().await;
+    engine
+        .create_flow("orders", FAIL_STATE)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+
+    engine
+        .create_execution("run-1", "orders", None, Some(json!({})))
+        .await
+        .expect("the request is accepted");
+
+    let failed = execution_until(&engine, "run-1", |execution| {
+        matches!(
+            execution.status.state,
+            ExecutionState::Completed(Completion::Failed { .. })
+        )
+    })
+    .await;
+    assert_eq!(
+        failed.status.state,
+        ExecutionState::Completed(Completion::Failed {
+            error: Some("ErrorA".to_string()),
+            cause: Some("Invalid response.".to_string()),
+        })
+    );
+
+    let activity = engine
+        .get_activity("run-1", "Init")
+        .await
+        .expect("the read succeeds")
+        .expect("the run activated its start state");
+    let ActivityState::Completed { continuation, .. } = &activity.status.state else {
+        panic!("the step completed: {:?}", activity.status.state);
+    };
+    assert_eq!(
+        continuation,
+        &Continuation::End(Ending::Fail {
+            error: Some("ErrorA".to_string()),
+            cause: Some("Invalid response.".to_string()),
+        })
     );
 }
 
@@ -628,7 +741,7 @@ async fn a_restart_rebuilds_executions_from_the_log() {
         .await
         .expect("the request is accepted");
     let completed = execution_until(&engine, "run-1", |execution| {
-        execution.status.phase == ExecutionPhase::Completed
+        matches!(execution.status.state, ExecutionState::Completed(_))
     })
     .await;
     let activity = engine
@@ -636,6 +749,11 @@ async fn a_restart_rebuilds_executions_from_the_log() {
         .await
         .expect("the read succeeds")
         .expect("the run activated its start state");
+    let frame = engine
+        .get_fiber("run-1")
+        .await
+        .expect("the read succeeds")
+        .expect("the run opened its frame");
     drop(engine);
 
     // A fresh projection: what comes back can only come from the log.
@@ -660,6 +778,15 @@ async fn a_restart_rebuilds_executions_from_the_log() {
         rebuilt, activity,
         "the activity survived the restart unchanged"
     );
+    let rebuilt_frame = recovered
+        .get_fiber("run-1")
+        .await
+        .expect("the read succeeds")
+        .expect("the replay rebuilt the frame");
+    assert_eq!(
+        rebuilt_frame, frame,
+        "the frame survived the restart unchanged"
+    );
 }
 
 /// Deleting a run is asynchronous: the request answers with the mark, and the run and its Activity then
@@ -677,7 +804,7 @@ async fn deleting_an_execution_removes_it_and_its_activity() {
         .await
         .expect("the request is accepted");
     execution_until(&engine, "run-1", |execution| {
-        execution.status.phase == ExecutionPhase::Completed
+        matches!(execution.status.state, ExecutionState::Completed(_))
     })
     .await;
 
@@ -709,8 +836,8 @@ async fn deleting_an_execution_removes_it_and_its_activity() {
     );
     assert_eq!(
         deletions_of(&logstream, "run-1").await,
-        (1, 1),
-        "each object removes itself exactly once"
+        (1, 1, 1),
+        "the run, its frame and its activity each remove themselves exactly once"
     );
 }
 
@@ -802,7 +929,7 @@ async fn cancelling_a_finished_execution_is_refused() {
         .await
         .expect("the request is accepted");
     execution_until(&engine, "run-1", |execution| {
-        execution.status.phase == ExecutionPhase::Completed
+        matches!(execution.status.state, ExecutionState::Completed(_))
     })
     .await;
 
@@ -817,6 +944,9 @@ async fn cancelling_a_finished_execution_is_refused() {
         .await
         .expect("the read succeeds")
         .expect("the run is still there");
-    assert_eq!(row.status.phase, ExecutionPhase::Completed);
-    assert!(!row.spec.cancel, "the refused cancel left the spec alone");
+    assert!(matches!(row.status.state, ExecutionState::Completed(_)));
+    assert!(
+        row.spec.stop.is_none(),
+        "the refused cancel left the spec alone"
+    );
 }

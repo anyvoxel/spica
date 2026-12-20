@@ -3,9 +3,11 @@
 
 pub(crate) mod activity;
 pub(crate) mod execution;
+pub(crate) mod fiber;
 pub(crate) mod flow;
 pub(crate) mod states;
 
 pub use self::activity::ActivityTaskDispatcher;
 pub use self::execution::ExecutionTaskDispatcher;
+pub use self::fiber::FiberTaskDispatcher;
 pub use self::flow::FlowTaskDispatcher;

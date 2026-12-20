@@ -12,20 +12,27 @@ use serde::de::DeserializeOwned;
 use tracing::debug;
 
 use spica_protocol::{
-    Activity, Batch, Event, Execution, ExecutionError, Flow, FlowVersion, ObjectKey, ObjectMeta,
+    Activity, Batch, Event, Execution, ExecutionError, Fiber, Flow, FlowVersion, ObjectKey,
+    ObjectMeta,
 };
 use spica_storage::{Storage, Txn};
 
 const FLOWS: &str = "flows";
 const FLOW_VERSIONS: &str = "flow_versions";
 const EXECUTIONS: &str = "executions";
+const FIBERS: &str = "fibers";
 const ACTIVITIES: &str = "activities";
 /// The projection's own bookkeeping: the format marker and the cursor.
 const META: &str = "meta";
 const FORMAT_VERSION_KEY: &[u8] = b"format_version";
 const CURSOR_KEY: &[u8] = b"cursor";
 /// Bumped whenever an existing directory would be misread by the code that opens it.
-const FORMAT_VERSION: u64 = 1;
+///
+/// Format 2 added the `fibers` column family and moved the run's variables onto its frame. Format 3
+/// replaced `cancel: bool` with a typed `stop`, and folded each status's separate phase, output, reason
+/// and termination fields into one tagged `state`, so a format-2 row would read as never stopped and with
+/// no state at all.
+const FORMAT_VERSION: u64 = 3;
 
 /// A projection kept in one RocksDB directory. It is a cache of the log, so it may be discarded at any
 /// time; what it does have to do is commit its rows and its cursor together.
@@ -42,7 +49,7 @@ impl RocksDbStorage {
         let db = DB::open_cf(
             &options,
             path,
-            [FLOWS, FLOW_VERSIONS, EXECUTIONS, ACTIVITIES, META],
+            [FLOWS, FLOW_VERSIONS, EXECUTIONS, FIBERS, ACTIVITIES, META],
         )
         .map_err(|error| {
             ExecutionError::Storage(format!(
@@ -179,6 +186,16 @@ impl Storage for RocksDbStorage {
         Ok(executions)
     }
 
+    async fn get_fiber(&self, key: &ObjectKey) -> Result<Option<Fiber>, ExecutionError> {
+        self.read_row(FIBERS, key)
+    }
+
+    async fn list_fibers(&self) -> Result<Vec<Fiber>, ExecutionError> {
+        let mut fibers: Vec<Fiber> = self.list_rows(FIBERS)?;
+        fibers.sort_by_key(|fiber| fiber.meta.key());
+        Ok(fibers)
+    }
+
     async fn get_activity(&self, key: &ObjectKey) -> Result<Option<Activity>, ExecutionError> {
         self.read_row(ACTIVITIES, key)
     }
@@ -210,6 +227,7 @@ impl Storage for RocksDbStorage {
             staged_flows: BTreeMap::new(),
             staged_flow_versions: BTreeMap::new(),
             staged_executions: BTreeMap::new(),
+            staged_fibers: BTreeMap::new(),
             staged_activities: BTreeMap::new(),
             events: Vec::new(),
             fault: Mutex::new(fault),
@@ -230,6 +248,7 @@ struct RocksDbTxn {
     staged_flows: BTreeMap<ObjectKey, Option<Flow>>,
     staged_flow_versions: BTreeMap<ObjectKey, Option<FlowVersion>>,
     staged_executions: BTreeMap<ObjectKey, Option<Execution>>,
+    staged_fibers: BTreeMap<ObjectKey, Option<Fiber>>,
     staged_activities: BTreeMap<ObjectKey, Option<Activity>>,
     events: Vec<Event>,
     /// The first failure of a guard's read. A write that could not be guarded must not be staged, and a batch
@@ -439,6 +458,42 @@ impl Txn for RocksDbTxn {
         self.events.push(Event::deleted(execution));
     }
 
+    fn create_fiber(&mut self, fiber: Fiber) {
+        self.staged_fibers
+            .insert(fiber.meta.key(), Some(fiber.clone()));
+        self.events.push(Event::created(fiber));
+    }
+
+    fn update_fiber(&mut self, fiber: Fiber) {
+        let key = fiber.meta.key();
+        let Some(committed) = self.current(&self.staged_fibers, FIBERS, &key) else {
+            debug!(key = %key, "dropped an update: the row no longer exists");
+            return;
+        };
+        if committed.meta.uid != fiber.meta.uid {
+            debug!(key = %key, "dropped an update: the row belongs to another incarnation");
+            return;
+        }
+        let mut fiber = fiber;
+        self.keep_deletion_timestamp(&mut fiber.meta, committed.meta.deletion_timestamp);
+        self.staged_fibers.insert(key, Some(fiber.clone()));
+        self.events.push(Event::modified(fiber));
+    }
+
+    fn delete_fiber(&mut self, fiber: Fiber) {
+        let key = fiber.meta.key();
+        let Some(committed) = self.current(&self.staged_fibers, FIBERS, &key) else {
+            debug!(key = %key, "dropped a delete: the row no longer exists");
+            return;
+        };
+        if committed.meta.uid != fiber.meta.uid {
+            debug!(key = %key, "dropped a delete: the row belongs to another incarnation");
+            return;
+        }
+        self.staged_fibers.insert(key, None);
+        self.events.push(Event::deleted(fiber));
+    }
+
     fn create_activity(&mut self, activity: Activity) {
         self.staged_activities
             .insert(activity.meta.key(), Some(activity.clone()));
@@ -500,6 +555,13 @@ impl Txn for RocksDbTxn {
         self.read_row(EXECUTIONS, key)
     }
 
+    async fn get_fiber(&self, key: &ObjectKey) -> Result<Option<Fiber>, ExecutionError> {
+        if let Some(staged) = self.staged_fibers.get(key) {
+            return Ok(staged.clone());
+        }
+        self.read_row(FIBERS, key)
+    }
+
     async fn get_activity(&self, key: &ObjectKey) -> Result<Option<Activity>, ExecutionError> {
         if let Some(staged) = self.staged_activities.get(key) {
             return Ok(staged.clone());
@@ -551,6 +613,8 @@ impl Txn for RocksDbTxn {
         txn.fold_into_batch(&mut batch, FLOW_VERSIONS, staged)?;
         let staged = std::mem::take(&mut txn.staged_executions);
         txn.fold_into_batch(&mut batch, EXECUTIONS, staged)?;
+        let staged = std::mem::take(&mut txn.staged_fibers);
+        txn.fold_into_batch(&mut batch, FIBERS, staged)?;
         let staged = std::mem::take(&mut txn.staged_activities);
         txn.fold_into_batch(&mut batch, ACTIVITIES, staged)?;
         batch.put_cf(txn.cf(META), CURSOR_KEY, txn.position.to_be_bytes());
@@ -570,7 +634,7 @@ mod tests {
     use serde_json::{Map, json};
 
     use spica_protocol::{
-        ActivityPhase, ActivitySpec, ActivityStatus, ExecutionPhase, ExecutionSpec,
+        ActivitySpec, ActivityState, ActivityStatus, ExecutionSpec, ExecutionState,
         ExecutionStatus, ObjectKind, ObjectName, ObjectRef, ObjectUid,
     };
 
@@ -591,13 +655,10 @@ mod tests {
                     uid: ObjectUid::new("uid-f"),
                 },
                 input: json!({}),
-                cancel: false,
+                stop: None,
             },
             status: ExecutionStatus {
-                phase: ExecutionPhase::Running,
-                variables: Map::new(),
-                output: None,
-                reason: None,
+                state: ExecutionState::Running,
             },
         }
     }
@@ -618,14 +679,10 @@ mod tests {
                 state: state.to_string(),
                 input: json!({}),
                 variables: Map::new(),
-                cancel: false,
+                stop: None,
             },
             status: ActivityStatus {
-                phase: ActivityPhase::Running,
-                output: None,
-                next: None,
-                assigned: None,
-                reason: None,
+                state: ActivityState::Running,
             },
         }
     }

@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::object::{ObjectKey, ObjectKind, ObjectMeta, ObjectName};
+use crate::stop::{StopCause, Termination};
 
 /// One state activated by an Execution (§5.2): the unit a run makes progress through.
 ///
@@ -28,39 +29,81 @@ pub struct ActivitySpec {
     /// is everything the state's expressions can read, fixed at entry.
     #[serde(default)]
     pub variables: Map<String, Value>,
-    /// The owning Execution asked this Activity to stop. The Activity's own reconcile takes it to its end.
-    pub cancel: bool,
+    /// The stop the owning object asked for. The Activity's own reconcile takes it to its end.
+    pub stop: Option<StopCause>,
 }
 
-/// Where the engine has taken the Activity: its phase, and the result it reached.
+/// Where the engine has taken the Activity: one state, carrying what that state produced.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivityStatus {
-    pub phase: ActivityPhase,
-    pub output: Option<Value>,
-    /// The state the run should activate after this one; `None` when this state ended the run.
-    ///
-    /// The transition is recorded on the child because the child is what read the definition: the run
-    /// follows the row rather than parsing the machine a second time to learn where it goes next.
-    #[serde(default)]
-    pub next: Option<String>,
-    /// The variables the state assigned, for the Execution to merge into the run's scope; `None` when the
-    /// state assigned none.
-    #[serde(default)]
-    pub assigned: Option<Map<String, Value>>,
-    /// Why it failed; only a `Failed` Activity carries one.
-    pub reason: Option<String>,
+    pub state: ActivityState,
 }
 
-/// Where an Activity stands. `Running` reaches one terminal phase once.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ActivityPhase {
+/// Where an Activity stands: the engine's handling of one unit of work, not the business result of the
+/// state it ran.
+///
+/// `Completed` carries what the state produced, so a failing state is a completed step whose path ends as
+/// a failure, not a failed step; only being stopped — by the caller or by the engine — is a state of its own.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ActivityState {
     Running,
-    /// The Activity accepted the stop it was asked for and is stopping: whatever the step has in flight is
-    /// being ended, and the Activity records `Cancelled` once nothing is.
+    /// The Activity accepted a caller's stop and is stopping: whatever the step has in flight is being
+    /// ended, and the Activity records `Cancelled` once nothing is.
     Cancelling,
-    Completed,
-    Failed,
+    /// The Activity accepted a stop the engine decided and is stopping its work. It records `Terminated`
+    /// once nothing is left, carrying the termination it was stopped by.
+    Terminating {
+        termination: Termination,
+    },
+    Completed {
+        output: Value,
+        /// What the frame does after this state.
+        ///
+        /// The continuation is recorded on the child because the child is what read the definition: the
+        /// frame follows the row rather than parsing the machine a second time to learn where it goes next.
+        continuation: Continuation,
+        /// The variables the state assigned, for the frame to merge into its scope; `None` when the state
+        /// assigned none.
+        assigned: Option<Map<String, Value>>,
+    },
     Cancelled,
+    Terminated {
+        termination: Termination,
+    },
+}
+
+impl ActivityState {
+    /// A terminal state records an outcome and never moves again.
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Completed { .. } | Self::Cancelled | Self::Terminated { .. }
+        )
+    }
+}
+
+/// What a completed state said happens after it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Continuation {
+    /// The frame activates this state next.
+    Next(String),
+    /// Nothing follows this state: the path ends, and the ending says how.
+    End(Ending),
+}
+
+/// How the path ended, as the state that reached its end declared it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ending {
+    /// The execution ends normally; the run's result is the state's output.
+    Succeed,
+    /// The execution ends as a failure, with the error a `Fail` state declared or one nothing caught.
+    Fail {
+        error: Option<String>,
+        cause: Option<String>,
+    },
 }
 
 impl Activity {
@@ -76,50 +119,50 @@ impl Activity {
         )
     }
 
-    /// Accept the stop the owning Execution asked for, with work still in flight to end.
+    /// Accept a caller's stop, with work still in flight to end.
     pub fn enter_cancelling(&mut self, now: i64) {
-        self.enter(ActivityPhase::Cancelling, now);
+        self.enter(ActivityState::Cancelling, now);
+    }
+
+    /// Accept a stop the engine decided, with work still in flight to end.
+    pub fn enter_terminating(&mut self, termination: Termination, now: i64) {
+        self.enter(ActivityState::Terminating { termination }, now);
     }
 
     /// Record that nothing is left in flight: the stop is complete.
     pub fn enter_cancelled(&mut self, now: i64) {
-        self.enter(ActivityPhase::Cancelled, now);
+        self.enter(ActivityState::Cancelled, now);
     }
 
-    /// Record that the state produced `output`, assigned `assigned`, and, unless it ended the run, the
-    /// state that runs next.
+    /// Record that the engine ended the Activity: the termination it was stopped by is the outcome.
+    pub fn enter_terminated(&mut self, termination: Termination, now: i64) {
+        self.enter(ActivityState::Terminated { termination }, now);
+    }
+
+    /// Record that the state produced `output`, assigned `assigned`, and what the frame does next.
     pub fn enter_completed(
         &mut self,
         output: Value,
-        next: Option<String>,
+        continuation: Continuation,
         assigned: Option<Map<String, Value>>,
         now: i64,
     ) {
-        let status = self.enter(ActivityPhase::Completed, now);
-        status.output = Some(output);
-        status.next = next;
-        status.assigned = assigned;
+        self.enter(
+            ActivityState::Completed {
+                output,
+                continuation,
+                assigned,
+            },
+            now,
+        );
     }
 
-    /// Record that the state could not run, with the reason the run reports.
-    pub fn enter_failed(&mut self, reason: String, now: i64) {
-        self.enter(ActivityPhase::Failed, now).reason = Some(reason);
-    }
-
-    /// The one place a phase moves: generation and updated_at travel with the status, so no reader is left
-    /// seeing a changed phase on a revision that did not move. The caller fills in the data its phase
-    /// carries.
-    fn enter(&mut self, phase: ActivityPhase, now: i64) -> &mut ActivityStatus {
-        self.status = ActivityStatus {
-            phase,
-            output: None,
-            next: None,
-            assigned: None,
-            reason: None,
-        };
+    /// The one place a state moves: generation and updated_at travel with the status, so no reader is left
+    /// seeing a changed state on a revision that did not move.
+    fn enter(&mut self, state: ActivityState, now: i64) {
+        self.status.state = state;
         self.meta.generation += 1;
         self.meta.updated_at = now;
-        &mut self.status
     }
 }
 
@@ -144,31 +187,91 @@ mod tests {
                 state: "Init".to_string(),
                 input: json!({"order": "a"}),
                 variables: Map::new(),
-                cancel: false,
+                stop: None,
             },
             status: ActivityStatus {
-                phase: ActivityPhase::Running,
-                output: None,
-                next: None,
-                assigned: None,
-                reason: None,
+                state: ActivityState::Running,
             },
         }
     }
 
-    /// A row written before `next` existed still reads: the field is a transition a completed state adds,
-    /// so its absence means the row ended the run.
+    /// The state and what it produced share one field: a completed row names its continuation, and the
+    /// continuation says whether a step follows or the frame's path ends.
     #[test]
-    fn an_activity_status_without_next_deserializes() {
-        let status: ActivityStatus = serde_json::from_value(serde_json::json!({
-            "phase": "Completed",
-            "output": null,
-            "reason": null
-        }))
-        .expect("an older row reads");
+    fn a_completed_state_round_trips_with_its_continuation() {
+        let status = ActivityStatus {
+            state: ActivityState::Completed {
+                output: json!({"order": "a"}),
+                continuation: Continuation::Next("After".to_string()),
+                assigned: None,
+            },
+        };
 
-        assert_eq!(status.next, None);
-        assert_eq!(status.assigned, None);
+        let encoded = serde_json::to_value(&status).expect("the status encodes");
+        assert_eq!(
+            encoded,
+            json!({
+                "state": {
+                    "state": "completed",
+                    "output": {"order": "a"},
+                    "continuation": {"next": "After"},
+                    "assigned": null
+                }
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<ActivityStatus>(encoded).expect("the status decodes"),
+            status
+        );
+
+        let ended = ActivityStatus {
+            state: ActivityState::Completed {
+                output: json!({"done": true}),
+                continuation: Continuation::End(Ending::Succeed),
+                assigned: None,
+            },
+        };
+        let encoded = serde_json::to_value(&ended).expect("the status encodes");
+        assert_eq!(encoded["state"]["continuation"], json!({"end": "succeed"}));
+        assert_eq!(
+            serde_json::from_value::<ActivityStatus>(encoded).expect("the status decodes"),
+            ended
+        );
+    }
+
+    /// A failing end is still a completion: the step runs to its end, and the ending carries the error the
+    /// state declared.
+    #[test]
+    fn a_failing_end_round_trips_as_a_completed_step() {
+        let status = ActivityStatus {
+            state: ActivityState::Completed {
+                output: Value::Null,
+                continuation: Continuation::End(Ending::Fail {
+                    error: Some("ErrorA".to_string()),
+                    cause: Some("Invalid response.".to_string()),
+                }),
+                assigned: None,
+            },
+        };
+
+        let encoded = serde_json::to_value(&status).expect("the status encodes");
+        assert_eq!(
+            encoded,
+            json!({
+                "state": {
+                    "state": "completed",
+                    "output": null,
+                    "continuation": {
+                        "end": {"fail": {"error": "ErrorA", "cause": "Invalid response."}}
+                    },
+                    "assigned": null
+                }
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<ActivityStatus>(encoded).expect("the status decodes"),
+            status
+        );
     }
 
     /// An Activity activated before variables existed reads with nothing in scope.
@@ -177,15 +280,16 @@ mod tests {
         let spec: ActivitySpec = serde_json::from_value(serde_json::json!({
             "state": "Init",
             "input": {"order": "a"},
-            "cancel": false
+            "stop": null
         }))
         .expect("an older row reads");
 
         assert!(spec.variables.is_empty());
+        assert!(spec.stop.is_none());
     }
 
-    /// A completion carries what the state produced, what it assigned, and where the run goes next, and
-    /// the write moves the revision so an observer can tell its view is behind.
+    /// A completion carries what the state produced, what it assigned, and what follows it, and the write
+    /// moves the revision so an observer can tell its view is behind.
     #[test]
     fn entering_completed_records_the_outcome_and_moves_the_generation() {
         let mut activity = running_activity();
@@ -194,61 +298,105 @@ mod tests {
 
         activity.enter_completed(
             json!({"order": "a"}),
-            Some("After".to_string()),
+            Continuation::Next("After".to_string()),
             Some(assigned.clone()),
             200,
         );
 
-        assert_eq!(activity.status.phase, ActivityPhase::Completed);
-        assert_eq!(activity.status.output, Some(json!({"order": "a"})));
-        assert_eq!(activity.status.next.as_deref(), Some("After"));
-        assert_eq!(activity.status.assigned, Some(assigned));
-        assert_eq!(activity.status.reason, None);
+        assert_eq!(
+            activity.status.state,
+            ActivityState::Completed {
+                output: json!({"order": "a"}),
+                continuation: Continuation::Next("After".to_string()),
+                assigned: Some(assigned),
+            }
+        );
         assert_eq!(activity.meta.generation, 2);
         assert_eq!(activity.meta.updated_at, 200);
     }
 
-    /// A failure carries only its reason: neither an output nor a transition is left behind for the run to
-    /// misread.
+    /// A failing ending carries only the error: whatever the state had recorded cannot survive into another
+    /// state's result.
     #[test]
-    fn entering_failed_records_the_reason_and_drops_the_outcome() {
+    fn entering_a_failing_end_records_only_the_error() {
         let mut activity = running_activity();
-        activity.status.output = Some(json!({"stale": true}));
-        activity.status.next = Some("Stale".to_string());
+        activity.enter_completed(
+            json!({"stale": true}),
+            Continuation::Next("Stale".to_string()),
+            None,
+            150,
+        );
 
-        activity.enter_failed(
-            "States.QueryEvaluationError: bad expression".to_string(),
+        activity.enter_completed(
+            Value::Null,
+            Continuation::End(Ending::Fail {
+                error: Some("States.QueryEvaluationError".to_string()),
+                cause: Some("bad expression".to_string()),
+            }),
+            None,
             200,
         );
 
-        assert_eq!(activity.status.phase, ActivityPhase::Failed);
-        assert_eq!(activity.status.output, None);
-        assert_eq!(activity.status.next, None);
         assert_eq!(
-            activity.status.reason.as_deref(),
-            Some("States.QueryEvaluationError: bad expression")
+            activity.status.state,
+            ActivityState::Completed {
+                output: Value::Null,
+                continuation: Continuation::End(Ending::Fail {
+                    error: Some("States.QueryEvaluationError".to_string()),
+                    cause: Some("bad expression".to_string()),
+                }),
+                assigned: None,
+            }
         );
-        assert_eq!(activity.meta.generation, 2);
+        assert_eq!(activity.meta.generation, 3);
         assert_eq!(activity.meta.updated_at, 200);
     }
 
-    /// Both halves of a stop produce nothing, and each one is a recorded move of its own.
+    /// Both halves of a stop carry no outcome, and each one is a recorded move of its own.
     #[test]
-    fn the_cancel_phases_carry_no_outcome() {
+    fn a_cancel_records_each_half_of_the_stop() {
         let mut activity = running_activity();
 
         activity.enter_cancelling(200);
-        assert_eq!(activity.status.phase, ActivityPhase::Cancelling);
-        assert_eq!(activity.status.output, None);
-        assert_eq!(activity.status.next, None);
-        assert_eq!(activity.status.reason, None);
+        assert_eq!(activity.status.state, ActivityState::Cancelling);
 
         activity.enter_cancelled(300);
-        assert_eq!(activity.status.phase, ActivityPhase::Cancelled);
-        assert_eq!(activity.status.output, None);
-        assert_eq!(activity.status.next, None);
-        assert_eq!(activity.status.reason, None);
+        assert_eq!(activity.status.state, ActivityState::Cancelled);
         assert_eq!(activity.meta.generation, 3);
         assert_eq!(activity.meta.updated_at, 300);
+    }
+
+    /// The termination a stop is carried out by travels in the state itself, so the settle reports the
+    /// reason it was decided by.
+    #[test]
+    fn a_terminating_activity_carries_the_termination_until_it_settles() {
+        let mut activity = running_activity();
+        let termination = Termination::inconsistent("the state is a Task");
+
+        activity.enter_terminating(termination.clone(), 200);
+        assert_eq!(
+            activity.status.state,
+            ActivityState::Terminating {
+                termination: termination.clone()
+            }
+        );
+
+        activity.enter_terminated(termination.clone(), 300);
+        assert_eq!(
+            activity.status.state,
+            ActivityState::Terminated { termination }
+        );
+    }
+
+    /// A caller's cancel wins over a termination that was in progress: the terminal state follows the cause
+    /// the owner decided on, and the pending termination is dropped by the state move.
+    #[test]
+    fn a_cancel_drops_a_pending_termination() {
+        let mut activity = running_activity();
+        activity.enter_terminating(Termination::inconsistent("the state is a Task"), 200);
+
+        activity.enter_cancelled(300);
+
+        assert_eq!(activity.status.state, ActivityState::Cancelled);
     }
 }

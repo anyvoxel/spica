@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::object::{ObjectMeta, ObjectRef};
+use crate::stop::{StopCause, Termination};
 
 /// One run of one FlowVersion (§5.2).
 ///
@@ -22,59 +23,141 @@ pub struct Execution {
     pub status: ExecutionStatus,
 }
 
-/// What the caller asked this run to do: the definition it pins, the data it starts with, and whether it
-/// should be cancelled.
+/// What the caller asked this run to do: the definition it pins, the data it starts with, and the stop the
+/// caller or the engine has asked for.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionSpec {
     pub flow_version: ObjectRef,
     pub input: Value,
-    /// The caller asked the run to stop. A request only records the intent; moving the run to its end is the
-    /// run's own reconcile.
-    pub cancel: bool,
+    /// The stop this run was asked for. A request only records the intent; moving the run — and everything
+    /// it owns — to its end is the run's own reconcile.
+    pub stop: Option<StopCause>,
 }
 
-/// Where the engine has taken the run: its phase, the variables in scope, and the result it reached.
+/// Where the engine has taken the run: one state, carrying the result that state reached.
+///
+/// The variables in scope are not here: they belong to the frame that holds the scope (see [`Fiber`]),
+/// and the run reads its result from that frame when it converges.
+///
+/// [`Fiber`]: crate::fiber::Fiber
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionStatus {
-    pub phase: ExecutionPhase,
-    /// The variables the run has assigned so far.
-    ///
-    /// They belong to the run rather than to the definition, and live here so a restart resumes with them:
-    /// an Activity is given a copy at activation, and hands back what it assigned on completion, which the
-    /// Execution merges here.
-    #[serde(default)]
-    pub variables: Map<String, Value>,
-    pub output: Option<Value>,
-    /// Why it failed; only a `Failed` run carries one.
-    pub reason: Option<String>,
+    pub state: ExecutionState,
 }
 
-/// Where a run stands. A run only moves forward, and reaches exactly one terminal phase.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ExecutionPhase {
+/// Where a run stands. A run only moves forward, and reaches exactly one terminal state.
+///
+/// `Completed` is the definition reaching its end, and the completion says what that end was: the run adopts
+/// the definition's verdict rather than judging it. `Cancelled` is the caller's verdict and `Terminated` the
+/// engine's — a run stopped by either never completes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ExecutionState {
     Running,
-    /// The run accepted a cancel and is stopping its Activities: no new state is activated, and the
-    /// running one is asked to stop, but not every one of them has reached its end yet.
+    /// The run accepted a cancel and is stopping its Activities: no new state is activated, and every
+    /// running one is asked to stop. The run reaches `Cancelled` once none are left.
     Cancelling,
+    /// The run accepted a stop the engine decided and is stopping its Activities. It reaches `Terminated`
+    /// once none are left, carrying the termination it was stopped by.
+    Terminating {
+        termination: Termination,
+    },
     Cancelled,
-    Completed,
-    Failed,
+    /// The definition reached its end; what it ended as is the run's result.
+    Completed(Completion),
+    Terminated {
+        termination: Termination,
+    },
+}
+
+impl ExecutionState {
+    /// A terminal state records an outcome and never moves again.
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Cancelled | Self::Completed(_) | Self::Terminated { .. }
+        )
+    }
+}
+
+/// What a completed run ended as.
+///
+/// The two verdicts are the pair a step declares through [`Ending`](crate::activity::Ending), so a run and
+/// the step that ended it never disagree about how the path ended; each variant carries the result because
+/// the run is the row a caller reads it from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Completion {
+    /// The definition ended normally; the result is what its last state produced.
+    Succeeded { output: Value },
+    /// The definition ended as a failure, with the error a `Fail` state declared or one nothing caught.
+    Failed {
+        error: Option<String>,
+        cause: Option<String>,
+    },
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
-    /// A run written before variables existed reads with an empty scope rather than failing to load.
+    /// The state says the definition ran to its end and the completion says what it produced, so a caller
+    /// reads whether the run succeeded and its result from the one row.
     #[test]
-    fn an_execution_status_without_variables_has_an_empty_scope() {
-        let status: ExecutionStatus = serde_json::from_value(serde_json::json!({
-            "phase": "Running",
-            "output": null,
-            "reason": null
-        }))
-        .expect("an older row reads");
+    fn a_successful_run_completes_with_its_output() {
+        let status = ExecutionStatus {
+            state: ExecutionState::Completed(Completion::Succeeded {
+                output: json!({"total": 3}),
+            }),
+        };
 
-        assert!(status.variables.is_empty());
+        let encoded = serde_json::to_value(&status).expect("the status encodes");
+        assert_eq!(
+            encoded,
+            json!({
+                "state": {
+                    "state": "completed",
+                    "succeeded": {"output": {"total": 3}}
+                }
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<ExecutionStatus>(encoded).expect("the status decodes"),
+            status
+        );
+        assert!(status.state.is_terminal());
+    }
+
+    /// A failed definition is a completed run: the failure is the definition's verdict, not a stop, so it
+    /// travels inside the completion rather than as a state of its own.
+    #[test]
+    fn a_failed_definition_completes_the_run_as_a_failure() {
+        let status = ExecutionStatus {
+            state: ExecutionState::Completed(Completion::Failed {
+                error: Some("ErrorA".to_string()),
+                cause: Some("Invalid response.".to_string()),
+            }),
+        };
+
+        let encoded = serde_json::to_value(&status).expect("the status encodes");
+        assert_eq!(
+            encoded,
+            json!({
+                "state": {
+                    "state": "completed",
+                    "failed": {
+                        "error": "ErrorA",
+                        "cause": "Invalid response."
+                    }
+                }
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<ExecutionStatus>(encoded).expect("the status decodes"),
+            status
+        );
+        assert!(status.state.is_terminal());
     }
 }
