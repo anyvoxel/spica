@@ -4,6 +4,7 @@
 
 pub(crate) mod fail;
 pub(crate) mod pass;
+pub(crate) mod succeed;
 
 use serde_json::Value;
 use spica_asl::{State, StateMachine};
@@ -16,6 +17,7 @@ use crate::runtime::ReconcileCtx;
 
 use self::fail::FailStateReconciler;
 use self::pass::PassStateReconciler;
+use self::succeed::SucceedStateReconciler;
 
 /// Run one state of the machine to its end, through the Activity that activated it.
 pub(crate) fn reconcile_state(
@@ -26,10 +28,11 @@ pub(crate) fn reconcile_state(
 ) -> Result<(), ExecutionError> {
     match state {
         State::Pass(pass) => PassStateReconciler::reconcile(ctx, activity, pass, machine),
+        State::Succeed(succeed) => SucceedStateReconciler::reconcile(ctx, activity, succeed),
         State::Fail(fail) => FailStateReconciler::reconcile(ctx, activity, fail),
         other => {
             let reason = format!(
-                "the state {:?} is a {}, but only Pass and Fail are supported",
+                "the state {:?} is a {}, but only Pass, Succeed and Fail are supported",
                 activity.spec.state,
                 state_type(other)
             );
