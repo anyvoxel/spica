@@ -38,8 +38,14 @@ impl TaskDispatcher for ActivityTaskDispatcher {
         }
     }
 
-    fn requested(&self, request: &Request, _queue: &Enqueuer) -> bool {
+    fn requested(&self, request: &Request, queue: &Enqueuer) -> bool {
         match request {
+            Request::WakeActivity { activity } => {
+                queue.enqueue(Box::new(ActivityReconciler {
+                    key: activity.clone(),
+                }));
+                true
+            }
             Request::CreateFlow { .. }
             | Request::PublishFlowVersion { .. }
             | Request::CreateExecution { .. }
@@ -257,12 +263,17 @@ pub(super) fn terminate_activity(
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::time::Duration;
 
     use serde_json::{Map, Value, json};
+    use tokio::sync::{mpsc, watch};
 
     use super::*;
 
-    use crate::runtime::deps::Deps;
+    use crate::request::Request;
+    use crate::runtime::SideEffects;
+    use crate::runtime::deps::{Clock, Deps};
     use crate::runtime::job::Job;
     use crate::runtime::scheduler::Scheduler;
     use spica_logstream_memory::InMemoryLogStream;
@@ -274,6 +285,7 @@ mod tests {
     };
     use spica_storage::Storage;
     use spica_storage_memory::InMemoryStorage;
+    use spica_timer::Timer;
 
     /// A Pass with a literal output, the only definition shape this stage can run.
     const PASS_OUTPUT: &str =
@@ -283,11 +295,24 @@ mod tests {
     const PASS_THROUGH: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","End":true}}}"#;
 
     async fn stage(task: &dyn Task, deps: &Deps) -> Batch {
+        stage_with_effects(task, deps).await.0
+    }
+
+    async fn stage_with_effects(task: &dyn Task, deps: &Deps) -> (Batch, SideEffects) {
         let mut ctx = ReconcileCtx::new(deps);
         task.reconcile(&mut ctx)
             .await
             .expect("the reconcile succeeds");
-        ctx.into_batch()
+        let side_effects = ctx.take_side_effects();
+        (ctx.into_batch(), side_effects)
+    }
+
+    struct FixedClock(AtomicI64);
+
+    impl Clock for FixedClock {
+        fn now(&self) -> i64 {
+            self.0.load(Ordering::SeqCst)
+        }
     }
 
     fn name(value: &str) -> ObjectName {
@@ -378,6 +403,7 @@ mod tests {
             },
             status: ActivityStatus {
                 state: ActivityState::Running,
+                wait_until: None,
             },
         }
     }
@@ -407,6 +433,21 @@ mod tests {
         txn.set_cursor(0);
         txn.commit().await.expect("the write succeeds");
         Deps::new(storage)
+    }
+
+    async fn seeded_at(
+        version: &FlowVersion,
+        execution: &Execution,
+        frame: &Fiber,
+        activity: &Activity,
+        now: i64,
+    ) -> (Deps, Arc<FixedClock>) {
+        let mut deps = seeded(version, execution, frame, activity).await;
+        let fixed = Arc::new(FixedClock(AtomicI64::new(now)));
+        let clock: Arc<dyn Clock> = fixed.clone();
+        deps.clock = Arc::clone(&clock);
+        deps.timer = Arc::new(Timer::new(clock));
+        (deps, fixed)
     }
 
     fn reconcile(key: ObjectKey) -> ActivityReconciler {
@@ -514,6 +555,353 @@ mod tests {
         assert!(
             reason.contains("Task"),
             "the reason names the type: {reason}"
+        );
+    }
+
+    /// A Wait whose deadline is still ahead records when it can continue, and writes nothing else until
+    /// that instant arrives.
+    #[tokio::test]
+    async fn a_wait_with_seconds_records_when_it_can_continue() {
+        let definition =
+            r#"{"StartAt":"Init","States":{"Init":{"Type":"Wait","Seconds":10,"End":true}}}"#;
+        let version = version("orders", definition);
+        let (run, frame, activity) = started(&version, json!({"order": "a"}), "Init");
+        let (deps, _clock) = seeded_at(&version, &run, &frame, &activity, 100).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "entering the wait is one entry");
+        assert_eq!(events[0].kind, ChangeKind::Modified);
+        let Object::Activity(activity) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(activity.status.state, ActivityState::Running);
+        assert_eq!(activity.status.wait_until, Some(110));
+        assert_eq!(activity.meta.generation, 2, "the wait moved it once");
+        assert_eq!(activity.meta.updated_at, 100);
+    }
+
+    /// A Wait whose deadline is now or already passed completes on its first look, with the input it
+    /// entered with because it declared no Output.
+    #[tokio::test]
+    async fn a_wait_whose_deadline_has_arrived_completes_without_waiting() {
+        let definitions = [
+            r#"{"StartAt":"Init","States":{"Init":{"Type":"Wait","Seconds":0,"End":true}}}"#,
+            r#"{"StartAt":"Init","States":{"Init":{"Type":"Wait","Timestamp":"1970-01-01T00:01:40Z","End":true}}}"#,
+        ];
+        for definition in definitions {
+            let version = version("orders", definition);
+            let (run, frame, activity) = started(&version, json!({"order": "a"}), "Init");
+            let (deps, _clock) = seeded_at(&version, &run, &frame, &activity, 100).await;
+
+            let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+            let Object::Activity(activity) = &batch.events()[0].object else {
+                panic!("the entry carries the Activity");
+            };
+            assert_eq!(
+                completed(activity).0,
+                &json!({"order": "a"}),
+                "{definition}"
+            );
+            assert_eq!(
+                completed(activity).1,
+                &Continuation::End(Ending::Succeed),
+                "{definition}"
+            );
+            assert_eq!(activity.meta.updated_at, 100);
+        }
+    }
+
+    /// A waiting Activity writes nothing while its deadline is ahead: it hands the deadline to the timer as
+    /// a side effect, and the timer's due request is what brings it back for the completing look.
+    #[tokio::test]
+    async fn a_waiting_activity_registers_its_wakeup_without_writing() {
+        let definition = r#"{"StartAt":"Init","States":{
+            "Init":{"Type":"Wait","Seconds":10,"Next":"After"},
+            "After":{"Type":"Pass","End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, mut activity) = started(&version, json!({}), "Init");
+        activity.status.wait_until = Some(110);
+        let (mut deps, clock) = seeded_at(&version, &run, &frame, &activity, 100).await;
+        let (sender, mut requests) = mpsc::unbounded_channel();
+        deps.request_sender = Some(sender);
+        let (stop, stopping) = watch::channel(false);
+        let timer = Arc::clone(&deps.timer);
+        let running = tokio::spawn(timer.run(stopping));
+
+        let (batch, side_effects) =
+            stage_with_effects(&reconcile(activity.meta.key()), &deps).await;
+        assert!(batch.events().is_empty(), "the waiting step writes nothing");
+        side_effects.flush();
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            requests.try_recv().is_err(),
+            "a wake before its deadline asks for nothing"
+        );
+
+        let key = activity.meta.key();
+        clock.0.store(110, Ordering::SeqCst);
+        let request = tokio::time::timeout(Duration::from_secs(1), requests.recv())
+            .await
+            .expect("the timer wakes in time")
+            .expect("the request channel stays open");
+        assert!(
+            matches!(request, Request::WakeActivity { activity } if activity == key),
+            "the due wake names the waiting activity"
+        );
+
+        let _ = stop.send(true);
+        running.await.expect("the timer loop stops cleanly");
+    }
+
+    /// A Wait that reached its deadline runs the state's data boundary and records where the run goes.
+    #[tokio::test]
+    async fn a_wait_that_reached_its_deadline_completes_with_output_and_assigned() {
+        let definition = r#"{"StartAt":"Init","States":{
+            "Init":{"Type":"Wait","Seconds":10,"Next":"After",
+                "Output":{"order":"{% $states.input.order %}"},
+                "Assign":{"memo":"{% $states.input.order & \"-memo\" %}"}},
+            "After":{"Type":"Pass","End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, mut activity) = started(&version, json!({"order": "a"}), "Init");
+        activity.status.wait_until = Some(110);
+        let (deps, _clock) = seeded_at(&version, &run, &frame, &activity, 110).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let Object::Activity(activity) = &batch.events()[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(completed(activity).0, &json!({"order": "a"}));
+        assert_eq!(
+            completed(activity).1,
+            &Continuation::Next("After".to_string())
+        );
+        let assigned = completed(activity).2.as_ref().expect("the state assigned");
+        assert_eq!(assigned.get("memo"), Some(&json!("a-memo")));
+        assert_eq!(activity.status.wait_until, None);
+        assert_eq!(activity.meta.updated_at, 110);
+    }
+
+    /// An expression Seconds is evaluated at entry, and an integral result is accepted as the integer the
+    /// state asks for.
+    #[tokio::test]
+    async fn a_wait_seconds_expression_uses_its_integral_result() {
+        let definition = r#"{"StartAt":"Init","States":{"Init":{
+            "Type":"Wait",
+            "Seconds":"{% $states.input.delay %}",
+            "End":true
+        }}}"#;
+        let version = version("orders", definition);
+        let (run, frame, activity) = started(&version, json!({"delay": 5}), "Init");
+        let (deps, _clock) = seeded_at(&version, &run, &frame, &activity, 100).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let Object::Activity(activity) = &batch.events()[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(activity.status.state, ActivityState::Running);
+        assert_eq!(activity.status.wait_until, Some(105));
+    }
+
+    /// A Seconds expression that yields something other than an integer in range ends the step as ASL's
+    /// query evaluation error.
+    #[tokio::test]
+    async fn a_wait_seconds_expression_that_is_not_an_integer_fails_the_step() {
+        let definition = r#"{"StartAt":"Init","States":{"Init":{
+            "Type":"Wait",
+            "Seconds":"{% $states.input.delay %}",
+            "End":true
+        }}}"#;
+        for delay in [json!(1.5), json!(-1), json!("5"), json!(100_000_000)] {
+            let version = version("orders", definition);
+            let (run, frame, activity) = started(&version, json!({"delay": delay}), "Init");
+            let (deps, _clock) = seeded_at(&version, &run, &frame, &activity, 100).await;
+
+            let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+            let Object::Activity(activity) = &batch.events()[0].object else {
+                panic!("the entry carries the Activity");
+            };
+            let (error, cause) = failing_end(activity);
+            assert_eq!(
+                error.as_deref(),
+                Some("States.QueryEvaluationError"),
+                "{delay}"
+            );
+            let cause = cause.as_deref().expect("the failure explains itself");
+            assert!(
+                cause.contains("Seconds"),
+                "the cause names the field: {cause}"
+            );
+        }
+    }
+
+    /// A literal Timestamp is the absolute instant the state waits for.
+    #[tokio::test]
+    async fn a_wait_with_a_timestamp_waits_until_that_instant() {
+        let definition = r#"{"StartAt":"Init","States":{"Init":{
+            "Type":"Wait",
+            "Timestamp":"1970-01-01T00:03:20Z",
+            "End":true
+        }}}"#;
+        let version = version("orders", definition);
+        let (run, frame, activity) = started(&version, json!({}), "Init");
+        let (deps, _clock) = seeded_at(&version, &run, &frame, &activity, 100).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let Object::Activity(activity) = &batch.events()[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(activity.status.state, ActivityState::Running);
+        assert_eq!(activity.status.wait_until, Some(200));
+    }
+
+    /// A Timestamp expression is evaluated against the input, and its string result is parsed as the
+    /// deadline.
+    #[tokio::test]
+    async fn a_wait_timestamp_expression_reads_the_instant_from_input() {
+        let definition = r#"{"StartAt":"Init","States":{"Init":{
+            "Type":"Wait",
+            "Timestamp":"{% $states.input.until %}",
+            "End":true
+        }}}"#;
+        let version = version("orders", definition);
+        let (run, frame, activity) =
+            started(&version, json!({"until": "1970-01-01T00:03:20Z"}), "Init");
+        let (deps, _clock) = seeded_at(&version, &run, &frame, &activity, 100).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let Object::Activity(activity) = &batch.events()[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(activity.status.state, ActivityState::Running);
+        assert_eq!(activity.status.wait_until, Some(200));
+    }
+
+    /// A Timestamp expression whose result is not an RFC3339 string ends the step as ASL's query
+    /// evaluation error.
+    #[tokio::test]
+    async fn a_wait_timestamp_expression_with_an_invalid_result_fails_the_step() {
+        let definition = r#"{"StartAt":"Init","States":{"Init":{
+            "Type":"Wait",
+            "Timestamp":"{% $states.input.until %}",
+            "End":true
+        }}}"#;
+        for until in [json!(5), json!("tomorrow")] {
+            let version = version("orders", definition);
+            let (run, frame, activity) = started(&version, json!({"until": until}), "Init");
+            let (deps, _clock) = seeded_at(&version, &run, &frame, &activity, 100).await;
+
+            let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+            let Object::Activity(activity) = &batch.events()[0].object else {
+                panic!("the entry carries the Activity");
+            };
+            let (error, cause) = failing_end(activity);
+            assert_eq!(
+                error.as_deref(),
+                Some("States.QueryEvaluationError"),
+                "{until}"
+            );
+            let cause = cause.as_deref().expect("the failure explains itself");
+            assert!(
+                cause.contains("Timestamp"),
+                "the cause names the field: {cause}"
+            );
+        }
+    }
+
+    /// A Wait definition that states its deadline or transition wrongly cannot run, so the Activity
+    /// terminates with a reason naming what is wrong.
+    #[tokio::test]
+    async fn a_wait_definition_the_engine_cannot_run_terminates_the_activity() {
+        let definitions = [
+            (
+                r#"{"StartAt":"Init","States":{"Init":{"Type":"Wait","Next":"After"},"After":{"Type":"Pass","End":true}}}"#,
+                "exactly one of Seconds or Timestamp",
+            ),
+            (
+                r#"{"StartAt":"Init","States":{"Init":{"Type":"Wait","Seconds":1,"Timestamp":"1970-01-01T00:03:20Z","End":true}}}"#,
+                "exactly one of Seconds or Timestamp",
+            ),
+            (
+                r#"{"StartAt":"Init","States":{"Init":{"Type":"Wait","Seconds":-1,"End":true}}}"#,
+                "not an integer from 0 to 99999999",
+            ),
+            (
+                r#"{"StartAt":"Init","States":{"Init":{"Type":"Wait","Seconds":100000000,"End":true}}}"#,
+                "not an integer from 0 to 99999999",
+            ),
+            (
+                r#"{"StartAt":"Init","States":{"Init":{"Type":"Wait","Timestamp":"tomorrow","End":true}}}"#,
+                "not an RFC3339 timestamp",
+            ),
+            (
+                r#"{"StartAt":"Init","States":{"Init":{"Type":"Wait","Seconds":0}}}"#,
+                "exactly one of Next or End",
+            ),
+            (
+                r#"{"StartAt":"Init","States":{"Init":{"Type":"Wait","Seconds":0,"End":false}}}"#,
+                "exactly one of Next or End",
+            ),
+            (
+                r#"{"StartAt":"Init","States":{"Init":{"Type":"Wait","Seconds":0,"Next":"Ghost"}}}"#,
+                "Ghost",
+            ),
+        ];
+        for (definition, expected) in definitions {
+            let version = version("orders", definition);
+            let (run, frame, activity) = started(&version, json!({}), "Init");
+            let deps = seeded(&version, &run, &frame, &activity).await;
+
+            let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+            let Object::Activity(activity) = &batch.events()[0].object else {
+                panic!("the entry carries the Activity");
+            };
+            let reason = &terminated(activity).reason;
+            assert!(
+                reason.contains(expected),
+                "the reason names what is wrong with {definition}: {reason}"
+            );
+        }
+    }
+
+    /// A Wait's data fields are evaluated only when the wait completes, and a failure there ends the step
+    /// under ASL's query evaluation error.
+    #[tokio::test]
+    async fn a_wait_output_that_does_not_evaluate_fails_the_step_on_completion() {
+        let definition = r#"{"StartAt":"Init","States":{"Init":{
+            "Type":"Wait",
+            "Seconds":10,
+            "Output":"{% $missingFunction() %}",
+            "End":true
+        }}}"#;
+        let version = version("orders", definition);
+        let (run, frame, mut activity) = started(&version, json!({}), "Init");
+        activity.status.wait_until = Some(110);
+        let (deps, _clock) = seeded_at(&version, &run, &frame, &activity, 110).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let Object::Activity(activity) = &batch.events()[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        let (error, cause) = failing_end(activity);
+        assert_eq!(error.as_deref(), Some("States.QueryEvaluationError"));
+        let cause = cause.as_deref().expect("the failure explains itself");
+        assert!(
+            cause.contains("Output") && cause.contains("Init"),
+            "the cause names the state and the field: {cause}"
         );
     }
 
@@ -868,6 +1256,7 @@ mod tests {
                 continuation: Continuation::End(Ending::Succeed),
                 assigned: None,
             },
+            wait_until: None,
         };
         let deps = seeded(&version, &run, &frame, &activity).await;
 
@@ -1132,6 +1521,7 @@ mod tests {
                 continuation: Continuation::End(Ending::Succeed),
                 assigned: None,
             },
+            wait_until: None,
         };
         activity.spec.stop = Some(StopCause::Cancel);
         let deps = seeded(&version, &run, &frame, &activity).await;

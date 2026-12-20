@@ -47,7 +47,8 @@ impl TaskDispatcher for FlowTaskDispatcher {
             // Another kind's request is not this dispatcher's to answer.
             Request::CreateExecution { .. }
             | Request::DeleteExecution { .. }
-            | Request::CancelExecution { .. } => false,
+            | Request::CancelExecution { .. }
+            | Request::WakeActivity { .. } => false,
         }
     }
 }

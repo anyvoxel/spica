@@ -37,6 +37,10 @@ pub struct ActivitySpec {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivityStatus {
     pub state: ActivityState,
+    /// When a running Activity is waiting for the clock before it can continue, the Unix second at which
+    /// it can continue; `None` when it is not waiting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_until: Option<i64>,
 }
 
 /// Where an Activity stands: the engine's handling of one unit of work, not the business result of the
@@ -119,6 +123,14 @@ impl Activity {
         )
     }
 
+    /// Record that the running Activity is waiting for `until` before it can complete.
+    pub fn enter_waiting(&mut self, until: i64, now: i64) {
+        self.status.state = ActivityState::Running;
+        self.status.wait_until = Some(until);
+        self.meta.generation += 1;
+        self.meta.updated_at = now;
+    }
+
     /// Accept a caller's stop, with work still in flight to end.
     pub fn enter_cancelling(&mut self, now: i64) {
         self.enter(ActivityState::Cancelling, now);
@@ -161,6 +173,7 @@ impl Activity {
     /// seeing a changed state on a revision that did not move.
     fn enter(&mut self, state: ActivityState, now: i64) {
         self.status.state = state;
+        self.status.wait_until = None;
         self.meta.generation += 1;
         self.meta.updated_at = now;
     }
@@ -191,6 +204,7 @@ mod tests {
             },
             status: ActivityStatus {
                 state: ActivityState::Running,
+                wait_until: None,
             },
         }
     }
@@ -205,6 +219,7 @@ mod tests {
                 continuation: Continuation::Next("After".to_string()),
                 assigned: None,
             },
+            wait_until: None,
         };
 
         let encoded = serde_json::to_value(&status).expect("the status encodes");
@@ -230,6 +245,7 @@ mod tests {
                 continuation: Continuation::End(Ending::Succeed),
                 assigned: None,
             },
+            wait_until: None,
         };
         let encoded = serde_json::to_value(&ended).expect("the status encodes");
         assert_eq!(encoded["state"]["continuation"], json!({"end": "succeed"}));
@@ -252,6 +268,7 @@ mod tests {
                 }),
                 assigned: None,
             },
+            wait_until: None,
         };
 
         let encoded = serde_json::to_value(&status).expect("the status encodes");
@@ -313,6 +330,61 @@ mod tests {
         );
         assert_eq!(activity.meta.generation, 2);
         assert_eq!(activity.meta.updated_at, 200);
+    }
+
+    /// A waiting Activity stays running with the instant it can continue, and the write that put it
+    /// there moves the revision so an observer can tell its view is behind.
+    #[test]
+    fn entering_waiting_records_the_deadline_and_moves_the_generation() {
+        let mut activity = running_activity();
+
+        activity.enter_waiting(250, 200);
+
+        assert_eq!(activity.status.state, ActivityState::Running);
+        assert_eq!(activity.status.wait_until, Some(250));
+        assert_eq!(activity.meta.generation, 2);
+        assert_eq!(activity.meta.updated_at, 200);
+    }
+
+    /// The deadline travels on the status, so a restart can rebuild the timer's schedule from the row it
+    /// replays.
+    #[test]
+    fn a_waiting_state_round_trips_with_its_deadline() {
+        let status = ActivityStatus {
+            state: ActivityState::Running,
+            wait_until: Some(1_700_000_000),
+        };
+
+        let encoded = serde_json::to_value(&status).expect("the status encodes");
+        assert_eq!(
+            encoded,
+            json!({
+                "state": {"state": "running"},
+                "wait_until": 1_700_000_000i64
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<ActivityStatus>(encoded).expect("the status decodes"),
+            status
+        );
+    }
+
+    /// Any transition out of waiting clears the deadline, so a completed step never carries a stale wake-up.
+    #[test]
+    fn leaving_waiting_clears_the_deadline() {
+        let mut activity = running_activity();
+        activity.enter_waiting(250, 200);
+
+        activity.enter_completed(
+            json!({"order": "a"}),
+            Continuation::End(Ending::Succeed),
+            None,
+            300,
+        );
+
+        assert_eq!(activity.status.wait_until, None);
+        assert_eq!(activity.meta.generation, 3);
+        assert_eq!(activity.meta.updated_at, 300);
     }
 
     /// A failing ending carries only the error: whatever the state had recorded cannot survive into another

@@ -10,6 +10,7 @@ members = [
     "crates/storage",
     "crates/storage-memory",
     "crates/storage-rocksdb",
+    "crates/timer",
 ]
 resolver = "2"
 
@@ -21,6 +22,7 @@ publish = ["mirror"]
 [workspace.dependencies]
 async-channel = "2"
 async-trait = "0.1"
+chrono = "0.4"
 jsonata-core = "2"
 jsonptr = { version = "0.8", features = ["serde"] }
 rocksdb = "0.25"
@@ -37,6 +39,7 @@ spica-protocol = { path = "crates/protocol" }
 spica-storage = { path = "crates/storage" }
 spica-storage-memory = { path = "crates/storage-memory" }
 spica-storage-rocksdb = { path = "crates/storage-rocksdb" }
+spica-timer = { path = "crates/timer" }
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "sync", "macros"] }

@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use serde_json::json;
 use spica_engine::{
-    ActivityState, ChangeKind, Completion, Continuation, Ending, Engine, EngineBuilder, Execution,
-    ExecutionError, ExecutionState, InMemoryLogStream, InMemoryStorage, LogStream, Object,
-    ObjectKind, Storage,
+    Activity, ActivityState, ChangeKind, Completion, Continuation, Ending, Engine, EngineBuilder,
+    Execution, ExecutionError, ExecutionState, InMemoryLogStream, InMemoryStorage, LogStream,
+    Object, ObjectKind, Storage,
 };
 
 /// A Pass that ends the run and passes its input through: an Execution of it hands its input to the
@@ -22,10 +22,41 @@ const LITERAL: &str =
 /// A definition whose `Output` projects a field from the run's input with JSONata.
 const JSONATA: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","Output":{"total":"{% $states.input.order %}"},"End":true}}}"#;
 
-/// A definition this stage cannot run: a `Wait` needs a scheduler, and only the Pass, Choice, Succeed and
-/// Fail states have a runner.
-const WAIT_STATE: &str =
-    r#"{"StartAt":"Init","States":{"Init":{"Type":"Wait","Seconds":1,"End":true}}}"#;
+/// A definition this stage cannot run: the `Task` state has no runner yet, and only the Pass, Wait, Choice,
+/// Succeed and Fail states have one.
+const TASK_STATE: &str =
+    r#"{"StartAt":"Init","States":{"Init":{"Type":"Task","Resource":"arn","End":true}}}"#;
+
+/// A Wait that suspends for one second before continuing to an After state that reads both its output and
+/// the variable it assigned.
+const WAIT_WITH_NEXT: &str = r#"{"StartAt":"Init","States":{
+    "Init":{"Type":"Wait","Seconds":1,
+        "Output":{"order":"{% $states.input.order %}"},
+        "Assign":{"memo":"waited"},
+        "Next":"After"},
+    "After":{"Type":"Pass","Output":{
+        "order":"{% $states.input.order %}",
+        "memo":"{% $memo %}"
+    },"End":true}
+}}"#;
+
+/// A Wait whose zero-second delay completes without suspending and replaces its input with a literal output.
+const WAIT_ZERO: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Wait","Seconds":0,"Output":{"waited":true},"End":true}}}"#;
+
+/// A Wait whose delay is a JSONata expression reading the input.
+const WAIT_EXPRESSION: &str = r#"{"StartAt":"Init","States":{"Init":{
+    "Type":"Wait",
+    "Seconds":"{% $states.input.delay %}",
+    "End":true
+}}}"#;
+
+/// A Wait long enough to observe and cancel while it is suspended.
+const WAIT_LONG: &str =
+    r#"{"StartAt":"Init","States":{"Init":{"Type":"Wait","Seconds":60,"End":true}}}"#;
+
+/// A Wait long enough for a restart to happen while its deadline is still ahead.
+const WAIT_ACROSS_RESTART: &str =
+    r#"{"StartAt":"Init","States":{"Init":{"Type":"Wait","Seconds":2,"End":true}}}"#;
 
 /// A `Succeed` that ends the run without its own `Output`: the input it entered with is the run's
 /// output.
@@ -112,7 +143,7 @@ async fn execution_until(
     name: &str,
     done: impl Fn(&Execution) -> bool,
 ) -> Execution {
-    for _ in 0..200 {
+    for _ in 0..500 {
         if let Some(execution) = engine.get_execution(name).await.expect("the read succeeds")
             && done(&execution)
         {
@@ -121,6 +152,29 @@ async fn execution_until(
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("the engine did not move the execution {name:?} to the expected state in time");
+}
+
+/// Wait until the named Activity reads back in the state the test is looking for.
+async fn activity_until(
+    engine: &Engine,
+    execution: &str,
+    state: &str,
+    done: impl Fn(&Activity) -> bool,
+) -> Activity {
+    for _ in 0..500 {
+        if let Some(activity) = engine
+            .get_activity(execution, state)
+            .await
+            .expect("the read succeeds")
+            && done(&activity)
+        {
+            return activity;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!(
+        "the engine did not move the activity {execution}.{state} to the expected state in time"
+    );
 }
 
 /// Wait until the named Flow reads back at `latest_version`. A create answers once durable, but the
@@ -714,7 +768,7 @@ async fn an_assignment_is_in_scope_for_the_states_that_follow() {
 async fn a_definition_the_engine_cannot_run_terminates_the_run() {
     let (engine, _) = engine().await;
     engine
-        .create_flow("orders", WAIT_STATE)
+        .create_flow("orders", TASK_STATE)
         .await
         .expect("the request is accepted");
     flow_once_at(&engine, "orders", 1).await;
@@ -739,7 +793,7 @@ async fn a_definition_the_engine_cannot_run_terminates_the_run() {
     assert!(
         termination
             .reason
-            .contains("only Pass, Choice, Succeed and Fail"),
+            .contains("only Pass, Wait, Choice, Succeed and Fail"),
         "the reason names what the engine can run: {}",
         termination.reason
     );
@@ -758,6 +812,226 @@ async fn a_definition_the_engine_cannot_run_terminates_the_run() {
     assert_eq!(
         activity_termination, termination,
         "the run carries the activity's termination"
+    );
+}
+
+/// A Wait suspends its Activity until the deadline, then continues to the next state with its evaluated
+/// output and assigned variable.
+#[tokio::test]
+async fn a_wait_state_suspends_until_its_deadline_then_continues() {
+    let (engine, _) = engine().await;
+    engine
+        .create_flow("orders", WAIT_WITH_NEXT)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+
+    engine
+        .create_execution("run-1", "orders", None, Some(json!({"order": "a"})))
+        .await
+        .expect("the request is accepted");
+    let waiting = activity_until(&engine, "run-1", "Init", |activity| {
+        activity.status.wait_until.is_some()
+    })
+    .await;
+    assert_eq!(waiting.status.state, ActivityState::Running);
+    let until = waiting
+        .status
+        .wait_until
+        .expect("the wait recorded when it can continue");
+    assert_eq!(
+        until,
+        waiting.meta.updated_at + 1,
+        "the deadline is one second after the wait began"
+    );
+
+    let completed = execution_until(&engine, "run-1", |execution| {
+        matches!(execution.status.state, ExecutionState::Completed(_))
+    })
+    .await;
+    assert_eq!(
+        completed.status.state,
+        ExecutionState::Completed(Completion::Succeeded {
+            output: json!({"order": "a", "memo": "waited"})
+        })
+    );
+    let init = engine
+        .get_activity("run-1", "Init")
+        .await
+        .expect("the read succeeds")
+        .expect("the wait ran");
+    let ActivityState::Completed {
+        output,
+        continuation,
+        assigned,
+    } = &init.status.state
+    else {
+        panic!("the wait completed: {:?}", init.status.state);
+    };
+    assert_eq!(output, &json!({"order": "a"}));
+    assert_eq!(continuation, &Continuation::Next("After".to_string()));
+    assert_eq!(
+        assigned.as_ref().expect("the wait assigned").get("memo"),
+        Some(&json!("waited"))
+    );
+    assert!(
+        init.meta.updated_at >= until,
+        "the wait completed no earlier than its deadline"
+    );
+    let after = engine
+        .get_activity("run-1", "After")
+        .await
+        .expect("the read succeeds")
+        .expect("the next state ran after the wait");
+    let ActivityState::Completed { output, .. } = &after.status.state else {
+        panic!("the next state completed");
+    };
+    assert_eq!(output, &json!({"order": "a", "memo": "waited"}));
+}
+
+/// A Wait whose deadline is already due completes on its first look, including when the delay is a
+/// JSONata expression.
+#[tokio::test]
+async fn a_wait_that_is_already_due_completes_without_suspending() {
+    for (definition, input, expected) in [
+        (WAIT_ZERO, json!({}), json!({"waited": true})),
+        (WAIT_EXPRESSION, json!({"delay": 0}), json!({"delay": 0})),
+    ] {
+        let (engine, _) = engine().await;
+        engine
+            .create_flow("orders", definition)
+            .await
+            .expect("the request is accepted");
+        flow_once_at(&engine, "orders", 1).await;
+
+        engine
+            .create_execution("run-1", "orders", None, Some(input))
+            .await
+            .expect("the request is accepted");
+        let completed = execution_until(&engine, "run-1", |execution| {
+            matches!(execution.status.state, ExecutionState::Completed(_))
+        })
+        .await;
+        assert_eq!(
+            completed.status.state,
+            ExecutionState::Completed(Completion::Succeeded { output: expected }),
+            "{definition}"
+        );
+        let activity = engine
+            .get_activity("run-1", "Init")
+            .await
+            .expect("the read succeeds")
+            .expect("the wait ran");
+        let ActivityState::Completed { continuation, .. } = &activity.status.state else {
+            panic!("the wait completed");
+        };
+        assert_eq!(continuation, &Continuation::End(Ending::Succeed));
+    }
+}
+
+/// Cancelling an execution while its Activity waits ends the wait without writing an outcome.
+#[tokio::test]
+async fn cancelling_an_execution_while_it_waits_cancels_its_activity() {
+    let (engine, _) = engine().await;
+    engine
+        .create_flow("orders", WAIT_LONG)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+    engine
+        .create_execution("run-1", "orders", None, None)
+        .await
+        .expect("the request is accepted");
+    activity_until(&engine, "run-1", "Init", |activity| {
+        activity.status.wait_until.is_some()
+    })
+    .await;
+
+    engine
+        .cancel_execution("run-1")
+        .await
+        .expect("the request is accepted");
+    let cancelled = execution_until(&engine, "run-1", |execution| {
+        matches!(execution.status.state, ExecutionState::Cancelled)
+    })
+    .await;
+    assert_eq!(cancelled.status.state, ExecutionState::Cancelled);
+
+    let activity = engine
+        .get_activity("run-1", "Init")
+        .await
+        .expect("the read succeeds")
+        .expect("the waiting activity stays readable until deletion");
+    assert_eq!(
+        activity.status.state,
+        ActivityState::Cancelled,
+        "a stop while waiting cancels the wait instead of completing it"
+    );
+}
+
+/// A restart rebuilds a waiting Activity from its row and re-arms the timer, so its wait still completes
+/// at the recorded deadline.
+#[tokio::test]
+async fn a_restart_rearms_a_waiting_activity_from_its_deadline() {
+    let logstream: Arc<dyn LogStream> = Arc::new(InMemoryLogStream::default());
+    let engine = EngineBuilder::new(
+        Arc::clone(&logstream),
+        Arc::new(InMemoryStorage::default()) as Arc<dyn Storage>,
+    )
+    .build()
+    .await
+    .expect("the engine builds");
+    engine
+        .create_flow("orders", WAIT_ACROSS_RESTART)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+    engine
+        .create_execution("run-1", "orders", None, Some(json!({"order": "a"})))
+        .await
+        .expect("the request is accepted");
+    let waiting = activity_until(&engine, "run-1", "Init", |activity| {
+        activity.status.wait_until.is_some()
+    })
+    .await;
+    assert_eq!(waiting.status.state, ActivityState::Running);
+    let until = waiting
+        .status
+        .wait_until
+        .expect("the wait recorded when it can continue");
+    assert_eq!(until, waiting.meta.updated_at + 2);
+    drop(engine);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let recovered = EngineBuilder::new(
+        Arc::clone(&logstream),
+        Arc::new(InMemoryStorage::default()) as Arc<dyn Storage>,
+    )
+    .build()
+    .await
+    .expect("the engine rebuilds from the log");
+    let completed = execution_until(&recovered, "run-1", |execution| {
+        matches!(execution.status.state, ExecutionState::Completed(_))
+    })
+    .await;
+    assert_eq!(
+        completed.status.state,
+        ExecutionState::Completed(Completion::Succeeded {
+            output: json!({"order": "a"})
+        })
+    );
+    let activity = recovered
+        .get_activity("run-1", "Init")
+        .await
+        .expect("the read succeeds")
+        .expect("the replay rebuilt the activity");
+    let ActivityState::Completed { continuation, .. } = &activity.status.state else {
+        panic!("the wait completed after the restart");
+    };
+    assert_eq!(continuation, &Continuation::End(Ending::Succeed));
+    assert!(
+        activity.meta.updated_at >= until,
+        "the restarted wait completed no earlier than its recorded deadline"
     );
 }
 

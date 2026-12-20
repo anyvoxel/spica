@@ -19,8 +19,9 @@
 //! Activity of each state from `StartAt`, merges the variables that Activity assigned into its scope, and
 //! follows the transition to the next state's Activity, completing once a state ends the run. The Activity
 //! runs one state and records its output, the variables it assigned, and the state that follows. The run
-//! itself never reads the definition: it copies the outcome its frame reached. Only the Pass, Choice,
-//! Succeed and Fail states run so far. A restart replays the log from the projection's cursor before synthesizing a Created
+//! itself never reads the definition: it copies the outcome its frame reached. Only the Pass, Wait,
+//! Choice, Succeed and Fail states run so far. A Wait state is suspended until the runtime timer returns a
+//! wake-up request at its deadline. A restart replays the log from the projection's cursor before synthesizing a Created
 //! event per object. Both seams are injected rather than built in: a caller supplies a [`LogStream`] and a
 //! [`Storage`], and the in-memory and RocksDB implementations live in their own crates.
 

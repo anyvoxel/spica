@@ -1,10 +1,16 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use spica_protocol::ObjectUid;
 use spica_storage::Storage;
+use spica_timer::Timer;
+
+pub use spica_timer::Clock;
+
+use crate::request::Request;
 
 /// The ambient inputs a reconcile needs, so a dispatcher's signature does not grow one parameter per
 /// dependency as the engine gains them. Cheap to copy: it is a bag of handles.
@@ -13,23 +19,30 @@ pub struct Deps {
     pub(crate) storage: Arc<dyn Storage>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) ids: Arc<dyn IdGenerator>,
+    pub(crate) timer: Arc<Timer>,
+    pub(crate) request_sender: Option<mpsc::UnboundedSender<Request>>,
 }
 
 impl Deps {
     pub(crate) fn new(storage: Arc<dyn Storage>) -> Self {
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         Self {
             storage,
-            clock: Arc::new(SystemClock),
+            clock: Arc::clone(&clock),
             ids: Arc::new(UuidIdGenerator),
+            timer: Arc::new(Timer::new(clock)),
+            request_sender: None,
         }
     }
-}
 
-/// What "now" is, behind a seam so a reconcile's timestamps are decided the same way in a test as in
-/// production — and are not a second source of nondeterminism beside the id generator.
-pub trait Clock: Send + Sync {
-    /// Unix seconds.
-    fn now(&self) -> i64;
+    /// Wire the request intake a timer callback uses to re-enter the engine.
+    pub(crate) fn with_request_sender(
+        mut self,
+        request_sender: mpsc::UnboundedSender<Request>,
+    ) -> Self {
+        self.request_sender = Some(request_sender);
+        self
+    }
 }
 
 /// Wall time since the Unix epoch.

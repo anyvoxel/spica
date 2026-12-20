@@ -1,11 +1,11 @@
 use serde_json::Value;
 
-use spica_protocol::{Execution, Flow, FlowVersion, ObjectName};
+use spica_protocol::{Execution, Flow, FlowVersion, ObjectKey, ObjectName};
 
 use crate::error::ExecutionError;
 use crate::runtime::Reply;
 
-/// What an external caller asks the engine for.
+/// What drives the chain: an external caller's ask, or the runtime timer's wake-up for a due Activity.
 ///
 /// §5.3 item 2 keeps requests off the log — a request is an intent, and what becomes durable is the change
 /// it produces — but not out of the chain: it enters at the informer, exactly where a change does, so the
@@ -60,6 +60,10 @@ pub enum Request {
         name: ObjectName,
         reply: Reply<Execution>,
     },
+
+    /// A waiting Activity's deadline has passed; the timer asks for it to be reconciled again. The timer is
+    /// the only sender, so there is no caller to answer.
+    WakeActivity { activity: ObjectKey },
 }
 
 impl Request {
@@ -72,6 +76,7 @@ impl Request {
             Self::CreateExecution { reply, .. } => reply.reject(error),
             Self::DeleteExecution { reply, .. } => reply.reject(error),
             Self::CancelExecution { reply, .. } => reply.reject(error),
+            Self::WakeActivity { .. } => {}
         }
     }
 }
