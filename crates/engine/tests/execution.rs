@@ -18,8 +18,12 @@ const INITIAL: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","End"
 const LITERAL: &str =
     r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","Output":{"total":3},"End":true}}}"#;
 
-/// A definition whose Output the engine cannot evaluate yet.
+/// A definition whose `Output` projects a field from the run's input with JSONata.
 const JSONATA: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","Output":{"total":"{% $states.input.order %}"},"End":true}}}"#;
+
+/// A definition this stage cannot run: a `Wait` needs a scheduler, and only the Pass state has a runner.
+const WAIT_STATE: &str =
+    r#"{"StartAt":"Init","States":{"Init":{"Type":"Wait","Seconds":1,"End":true}}}"#;
 
 /// An engine over fresh in-memory seams, with the log it was built on.
 async fn engine() -> (Engine, Arc<dyn LogStream>) {
@@ -325,13 +329,126 @@ async fn a_literal_output_replaces_the_input() {
     assert_eq!(completed.status.output, Some(json!({"total": 3})));
 }
 
+/// A JSONata `Output` is evaluated against the run's input, and what it produces is the run's output.
+#[tokio::test]
+async fn a_jsonata_output_is_evaluated_by_the_run() {
+    let (engine, _) = engine().await;
+    engine
+        .create_flow("orders", JSONATA)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+
+    engine
+        .create_execution("run-1", "orders", None, Some(json!({"order": "a"})))
+        .await
+        .expect("the request is accepted");
+    let completed = execution_until(&engine, "run-1", |execution| {
+        execution.status.phase == ExecutionPhase::Completed
+    })
+    .await;
+
+    assert_eq!(completed.status.output, Some(json!({"total": "a"})));
+}
+
+/// A run follows `Next` from one state to the next, and each state's output becomes the next state's input.
+#[tokio::test]
+async fn a_run_follows_next_to_the_end() {
+    const CHAIN: &str = r#"{"StartAt":"Init","States":{
+        "Init":{"Type":"Pass","Output":{"order":"{% $states.input.order %}"},"Next":"After"},
+        "After":{"Type":"Pass","Output":{"memo":"{% $states.input.order & \"-done\" %}"},"End":true}
+    }}"#;
+    let (engine, _) = engine().await;
+    engine
+        .create_flow("orders", CHAIN)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+
+    engine
+        .create_execution("run-1", "orders", None, Some(json!({"order": "a"})))
+        .await
+        .expect("the request is accepted");
+    let completed = execution_until(&engine, "run-1", |execution| {
+        execution.status.phase == ExecutionPhase::Completed
+    })
+    .await;
+
+    assert_eq!(completed.status.output, Some(json!({"memo": "a-done"})));
+    let init = engine
+        .get_activity("run-1", "Init")
+        .await
+        .expect("the read succeeds")
+        .expect("the start state ran");
+    assert_eq!(init.status.phase, ActivityPhase::Completed);
+    assert_eq!(init.status.next.as_deref(), Some("After"));
+    let after = engine
+        .get_activity("run-1", "After")
+        .await
+        .expect("the read succeeds")
+        .expect("the run activated the next state");
+    assert_eq!(after.spec.input, json!({"order": "a"}));
+    assert_eq!(after.status.output, Some(json!({"memo": "a-done"})));
+}
+
+/// An assignment is in scope for the states that follow it: the run merges what the Activity recorded and
+/// snapshots the scope again when it activates the next one.
+#[tokio::test]
+async fn an_assignment_is_in_scope_for_the_states_that_follow() {
+    const CHAIN: &str = r#"{"StartAt":"Init","States":{
+        "Init":{"Type":"Pass","Assign":{"memo":"{% $states.input.order & \"-memo\" %}"},"Next":"After"},
+        "After":{"Type":"Pass","Output":{"memo":"{% $memo %}"},"End":true}
+    }}"#;
+    let (engine, _) = engine().await;
+    engine
+        .create_flow("orders", CHAIN)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+
+    engine
+        .create_execution("run-1", "orders", None, Some(json!({"order": "a"})))
+        .await
+        .expect("the request is accepted");
+    let completed = execution_until(&engine, "run-1", |execution| {
+        execution.status.phase == ExecutionPhase::Completed
+    })
+    .await;
+
+    assert_eq!(completed.status.output, Some(json!({"memo": "a-memo"})));
+    assert_eq!(
+        completed.status.variables.get("memo"),
+        Some(&json!("a-memo")),
+        "the run keeps the variables its states assigned"
+    );
+    let init = engine
+        .get_activity("run-1", "Init")
+        .await
+        .expect("the read succeeds")
+        .expect("the start state ran");
+    assert_eq!(
+        init.status.assigned.expect("Init assigned").get("memo"),
+        Some(&json!("a-memo"))
+    );
+    let after = engine
+        .get_activity("run-1", "After")
+        .await
+        .expect("the read succeeds")
+        .expect("the run activated the next state");
+    assert_eq!(
+        after.spec.variables.get("memo"),
+        Some(&json!("a-memo")),
+        "the next state entered with what the previous one assigned"
+    );
+}
+
 /// A definition the engine cannot run fails the run, not the create: the create only pins a definition,
 /// and what it turns out to do is the run's business.
 #[tokio::test]
 async fn a_definition_the_engine_cannot_run_fails_the_run() {
     let (engine, _) = engine().await;
     engine
-        .create_flow("orders", JSONATA)
+        .create_flow("orders", WAIT_STATE)
         .await
         .expect("the request is accepted");
     flow_once_at(&engine, "orders", 1).await;
@@ -352,8 +469,8 @@ async fn a_definition_the_engine_cannot_run_fails_the_run() {
     .await;
     let reason = failed.status.reason.as_deref().expect("a failure says why");
     assert!(
-        reason.contains("JSONata"),
-        "the reason names the unsupported expression: {reason}"
+        reason.contains("only Pass"),
+        "the reason names what the engine can run: {reason}"
     );
 
     let activity = engine

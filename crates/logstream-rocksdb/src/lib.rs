@@ -179,6 +179,7 @@ mod tests {
                 },
                 status: ExecutionStatus {
                     phase: ExecutionPhase::Running,
+                    variables: serde_json::Map::new(),
                     output: None,
                     reason: None,
                 },

@@ -1012,6 +1012,7 @@ dependencies = [
  "rocksdb",
  "serde_json",
  "spica-asl",
+ "spica-jsonata",
  "spica-logstream",
  "spica-logstream-memory",
  "spica-logstream-rocksdb",
@@ -1024,6 +1025,14 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "spica-jsonata"
+version = "0.1.0"
+dependencies = [
+ "jsonata-core",
+ "serde_json",
 ]
 
 [[package]]
