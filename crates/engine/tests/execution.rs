@@ -22,10 +22,17 @@ const LITERAL: &str =
 /// A definition whose `Output` projects a field from the run's input with JSONata.
 const JSONATA: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","Output":{"total":"{% $states.input.order %}"},"End":true}}}"#;
 
-/// A definition this stage cannot run: a `Wait` needs a scheduler, and only the Pass and Fail states have a
-/// runner.
+/// A definition this stage cannot run: a `Wait` needs a scheduler, and only the Pass, Succeed and Fail
+/// states have a runner.
 const WAIT_STATE: &str =
     r#"{"StartAt":"Init","States":{"Init":{"Type":"Wait","Seconds":1,"End":true}}}"#;
+
+/// A `Succeed` that ends the run without its own `Output`: the input it entered with is the run's
+/// output.
+const SUCCEED_STATE: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Succeed"}}}"#;
+
+/// A definition whose `Succeed` projects a field from the run's input with JSONata before ending it.
+const SUCCEED_JSONATA: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Succeed","Output":{"total":"{% $states.input.order %}"}}}}"#;
 
 /// A `Fail` that ends the run without touching the data: the error and cause are what the caller reads.
 const FAIL_STATE: &str = r#"{"StartAt":"Init","States":{"Init":{
@@ -385,6 +392,154 @@ async fn a_jsonata_output_is_evaluated_by_the_run() {
     );
 }
 
+/// A `Succeed` ends the run successfully, and without an `Output` of its own it hands the input it
+/// entered with back as the run's result.
+#[tokio::test]
+async fn a_succeed_state_ends_the_run_with_the_input_passed_through() {
+    let (engine, _) = engine().await;
+    engine
+        .create_flow("orders", SUCCEED_STATE)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+
+    engine
+        .create_execution("run-1", "orders", None, Some(json!({"order": "a"})))
+        .await
+        .expect("the request is accepted");
+    let completed = execution_until(&engine, "run-1", |execution| {
+        matches!(execution.status.state, ExecutionState::Completed(_))
+    })
+    .await;
+
+    assert_eq!(
+        completed.status.state,
+        ExecutionState::Completed(Completion::Succeeded {
+            output: json!({"order": "a"})
+        })
+    );
+    let activity = engine
+        .get_activity("run-1", "Init")
+        .await
+        .expect("the read succeeds")
+        .expect("the run activated its start state");
+    let ActivityState::Completed {
+        output,
+        continuation,
+        ..
+    } = &activity.status.state
+    else {
+        panic!("the succeed state completed");
+    };
+    assert_eq!(output, &json!({"order": "a"}));
+    assert_eq!(continuation, &Continuation::End(Ending::Succeed));
+}
+
+/// A JSONata `Output` on a `Succeed` is evaluated against the run's input, and what it produces is the
+/// run's result.
+#[tokio::test]
+async fn a_succeed_output_is_evaluated_by_the_run() {
+    let (engine, _) = engine().await;
+    engine
+        .create_flow("orders", SUCCEED_JSONATA)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+
+    engine
+        .create_execution("run-1", "orders", None, Some(json!({"order": "a"})))
+        .await
+        .expect("the request is accepted");
+    let completed = execution_until(&engine, "run-1", |execution| {
+        matches!(execution.status.state, ExecutionState::Completed(_))
+    })
+    .await;
+
+    assert_eq!(
+        completed.status.state,
+        ExecutionState::Completed(Completion::Succeeded {
+            output: json!({"total": "a"})
+        })
+    );
+}
+
+/// A `Succeed` is reachable like any other state: a `Pass` naming it as `Next` hands the run over, and it
+/// ends the run there.
+#[tokio::test]
+async fn a_run_reaches_a_succeed_state_through_next() {
+    const CHAIN: &str = r#"{"StartAt":"Init","States":{
+        "Init":{"Type":"Pass","Next":"Done"},
+        "Done":{"Type":"Succeed"}
+    }}"#;
+    let (engine, _) = engine().await;
+    engine
+        .create_flow("orders", CHAIN)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+
+    engine
+        .create_execution("run-1", "orders", None, Some(json!({"order": "a"})))
+        .await
+        .expect("the request is accepted");
+    let completed = execution_until(&engine, "run-1", |execution| {
+        matches!(execution.status.state, ExecutionState::Completed(_))
+    })
+    .await;
+
+    assert_eq!(
+        completed.status.state,
+        ExecutionState::Completed(Completion::Succeeded {
+            output: json!({"order": "a"})
+        })
+    );
+    let done = engine
+        .get_activity("run-1", "Done")
+        .await
+        .expect("the read succeeds")
+        .expect("the run activated the next state");
+    let ActivityState::Completed { continuation, .. } = &done.status.state else {
+        panic!("the succeed state completed");
+    };
+    assert_eq!(continuation, &Continuation::End(Ending::Succeed));
+}
+
+/// An `Output` that cannot be evaluated is the state's failure: ASL reports it as a query evaluation
+/// error rather than ending the run successfully.
+#[tokio::test]
+async fn a_succeed_output_that_cannot_be_evaluated_fails_the_run() {
+    const BROKEN: &str = r#"{"StartAt":"Init","States":{"Init":{
+        "Type":"Succeed","Output":"{% $notAFunction() %}"
+    }}}"#;
+    let (engine, _) = engine().await;
+    engine
+        .create_flow("orders", BROKEN)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+
+    engine
+        .create_execution("run-1", "orders", None, Some(json!({"order": "a"})))
+        .await
+        .expect("the request is accepted");
+    let completed = execution_until(&engine, "run-1", |execution| {
+        matches!(execution.status.state, ExecutionState::Completed(_))
+    })
+    .await;
+
+    let ExecutionState::Completed(Completion::Failed { error, cause }) = &completed.status.state
+    else {
+        panic!("the run completed");
+    };
+    assert_eq!(error.as_deref(), Some("States.QueryEvaluationError"));
+    assert!(
+        cause
+            .as_deref()
+            .is_some_and(|cause| cause.contains("could not be evaluated")),
+        "the cause says which field failed: {cause:?}"
+    );
+}
+
 /// A run follows `Next` from one state to the next, and each state's output becomes the next state's input.
 #[tokio::test]
 async fn a_run_follows_next_to_the_end() {
@@ -528,7 +683,7 @@ async fn a_definition_the_engine_cannot_run_terminates_the_run() {
         panic!("the run was terminated");
     };
     assert!(
-        termination.reason.contains("only Pass and Fail"),
+        termination.reason.contains("only Pass, Succeed and Fail"),
         "the reason names what the engine can run: {}",
         termination.reason
     );
