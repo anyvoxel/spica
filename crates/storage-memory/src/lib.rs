@@ -485,6 +485,25 @@ impl Txn for InMemoryTxn {
         Ok(activities.into_values().collect())
     }
 
+    async fn list_fibers(&self) -> Result<Vec<Fiber>, ExecutionError> {
+        let mut fibers = self
+            .fibers
+            .lock()
+            .expect("the projection lock is never poisoned")
+            .clone();
+        for (key, staged) in &self.staged_fibers {
+            match staged {
+                Some(fiber) => {
+                    fibers.insert(key.clone(), fiber.clone());
+                }
+                None => {
+                    fibers.remove(key);
+                }
+            }
+        }
+        Ok(fibers.into_values().collect())
+    }
+
     fn set_cursor(&mut self, position: u64) {
         self.position = position;
     }

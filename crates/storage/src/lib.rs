@@ -156,6 +156,11 @@ pub trait Txn: Send {
     /// names rather than by their parents'.
     async fn list_activities(&self) -> Result<Vec<Activity>, ExecutionError>;
 
+    /// Every Fiber this transaction can see, with its staged writes applied the same way. A step lists them
+    /// to find the item frames it owns, since a child frame is addressed by its own name rather than by its
+    /// owner's.
+    async fn list_fibers(&self) -> Result<Vec<Fiber>, ExecutionError>;
+
     /// Leave the projection at `position` when this batch commits: the counterpart of [`Storage::cursor`],
     /// since the cursor has to move with the rows it describes. Committing the rows without it would leave
     /// a projection that could not say how far it had got.

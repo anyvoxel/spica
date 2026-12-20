@@ -14,7 +14,7 @@ use super::{
 pub(crate) struct PassStateReconciler;
 
 impl PassStateReconciler {
-    pub(crate) fn reconcile(
+    pub(crate) async fn reconcile(
         ctx: &mut ReconcileCtx,
         mut activity: Activity,
         pass: &PassState,
@@ -24,7 +24,7 @@ impl PassStateReconciler {
         if let Continuation::Next(next) = &continuation
             && let Err(reason) = require_defined(machine, &activity.spec.state, next)
         {
-            return terminate_inconsistent(ctx, activity, reason);
+            return terminate_inconsistent(ctx, activity, reason).await;
         }
         // ASL evaluates Output and Assign in parallel against what the state entered with, so neither
         // reads something the other produced, and an Assign cannot see a variable a sibling assigns.

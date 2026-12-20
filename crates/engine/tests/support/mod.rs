@@ -455,6 +455,10 @@ impl Txn for PausingTxn {
         self.inner.lock().await.list_activities().await
     }
 
+    async fn list_fibers(&self) -> Result<Vec<Fiber>, ExecutionError> {
+        self.inner.lock().await.list_fibers().await
+    }
+
     fn set_cursor(&mut self, position: u64) {
         self.position = Some(position);
         self.inner.get_mut().set_cursor(position);
