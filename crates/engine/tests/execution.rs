@@ -22,8 +22,8 @@ const LITERAL: &str =
 /// A definition whose `Output` projects a field from the run's input with JSONata.
 const JSONATA: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","Output":{"total":"{% $states.input.order %}"},"End":true}}}"#;
 
-/// A definition this stage cannot run: a `Wait` needs a scheduler, and only the Pass, Succeed and Fail
-/// states have a runner.
+/// A definition this stage cannot run: a `Wait` needs a scheduler, and only the Pass, Choice, Succeed and
+/// Fail states have a runner.
 const WAIT_STATE: &str =
     r#"{"StartAt":"Init","States":{"Init":{"Type":"Wait","Seconds":1,"End":true}}}"#;
 
@@ -33,6 +33,60 @@ const SUCCEED_STATE: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Succe
 
 /// A definition whose `Succeed` projects a field from the run's input with JSONata before ending it.
 const SUCCEED_JSONATA: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Succeed","Output":{"total":"{% $states.input.order %}"}}}}"#;
+
+/// A `Choice` whose rules are both satisfied: the first rule's target must run, and the second's must not.
+const CHOICE_FIRST_MATCH: &str = r#"{"StartAt":"Init","States":{
+    "Init":{"Type":"Choice","Choices":[
+        {"Condition":"{% $states.input.order = 'a' %}","Next":"First"},
+        {"Condition":true,"Next":"Second"}
+    ]},
+    "First":{"Type":"Succeed","Output":{"path":"first"}},
+    "Second":{"Type":"Succeed","Output":{"path":"second"}}
+}}"#;
+
+/// A `Choice` whose matched rule assigns a variable, while the state-level `Assign` must stay unread.
+const CHOICE_RULE_ASSIGN: &str = r#"{"StartAt":"Init","States":{
+    "Init":{"Type":"Choice",
+        "Choices":[{"Condition":true,"Assign":{"discount":20},"Next":"Done"}],
+        "Assign":{"discount":0}},
+    "Done":{"Type":"Succeed","Output":{"discount":"{% $discount %}"}}
+}}"#;
+
+/// A `Choice` whose matched rule declares no `Output`: the input passes through, and the state-level
+/// `Output` must stay unread.
+const CHOICE_RULE_NO_OUTPUT: &str = r#"{"StartAt":"Init","States":{
+    "Init":{"Type":"Choice",
+        "Choices":[{"Condition":true,"Next":"Done"}],
+        "Output":{"chosen":"state"}},
+    "Done":{"Type":"Succeed"}
+}}"#;
+
+/// A `Choice` no rule matches: the state-level `Assign`/`Output` apply on the way to the `Default`.
+const CHOICE_DEFAULT: &str = r#"{"StartAt":"Init","States":{
+    "Init":{"Type":"Choice",
+        "Choices":[{"Condition":false,"Next":"Never"}],
+        "Default":"Fallback",
+        "Output":{"chosen":"default"},
+        "Assign":{"memo":"d"}},
+    "Never":{"Type":"Succeed"},
+    "Fallback":{"Type":"Succeed","Output":{
+        "memo":"{% $memo %}","chosen":"{% $states.input.chosen %}"
+    }}
+}}"#;
+
+/// A `Choice` no rule matches and with no `Default`: the run fails as `States.NoChoiceMatched`.
+const CHOICE_NO_MATCH: &str = r#"{"StartAt":"Init","States":{
+    "Init":{"Type":"Choice","Choices":[{"Condition":false,"Next":"Never"}]},
+    "Never":{"Type":"Succeed"}
+}}"#;
+
+/// A `Choice` rule whose condition evaluates to a string rather than a boolean.
+const CHOICE_NON_BOOLEAN: &str = r#"{"StartAt":"Init","States":{
+    "Init":{"Type":"Choice","Choices":[
+        {"Condition":"{% $states.input.order %}","Next":"Never"}
+    ]},
+    "Never":{"Type":"Succeed"}
+}}"#;
 
 /// A `Fail` that ends the run without touching the data: the error and cause are what the caller reads.
 const FAIL_STATE: &str = r#"{"StartAt":"Init","States":{"Init":{
@@ -683,7 +737,9 @@ async fn a_definition_the_engine_cannot_run_terminates_the_run() {
         panic!("the run was terminated");
     };
     assert!(
-        termination.reason.contains("only Pass, Succeed and Fail"),
+        termination
+            .reason
+            .contains("only Pass, Choice, Succeed and Fail"),
         "the reason names what the engine can run: {}",
         termination.reason
     );
@@ -751,6 +807,276 @@ async fn a_fail_state_completes_the_run_as_a_failure_with_its_error_and_cause() 
             cause: Some("Invalid response.".to_string()),
         })
     );
+}
+
+/// A Choice picks the first rule whose condition holds: the rules after it are not consulted, so their
+/// targets never run.
+#[tokio::test]
+async fn a_choice_picks_the_first_matching_rule() {
+    let (engine, _) = engine().await;
+    engine
+        .create_flow("orders", CHOICE_FIRST_MATCH)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+
+    engine
+        .create_execution("run-1", "orders", None, Some(json!({"order": "a"})))
+        .await
+        .expect("the request is accepted");
+    let completed = execution_until(&engine, "run-1", |execution| {
+        matches!(execution.status.state, ExecutionState::Completed(_))
+    })
+    .await;
+
+    assert_eq!(
+        completed.status.state,
+        ExecutionState::Completed(Completion::Succeeded {
+            output: json!({"path": "first"})
+        })
+    );
+    let init = engine
+        .get_activity("run-1", "Init")
+        .await
+        .expect("the read succeeds")
+        .expect("the run activated its start state");
+    let ActivityState::Completed { continuation, .. } = &init.status.state else {
+        panic!("the choice state completed");
+    };
+    assert_eq!(continuation, &Continuation::Next("First".to_string()));
+    assert!(
+        engine
+            .get_activity("run-1", "Second")
+            .await
+            .expect("the read succeeds")
+            .is_none(),
+        "the rule after the first match was never consulted"
+    );
+}
+
+/// The matched rule's `Assign` is the one that applies, and the state-level `Assign` stays unread: the
+/// next state sees the rule's value.
+#[tokio::test]
+async fn a_matched_rule_assigns_instead_of_the_state() {
+    let (engine, _) = engine().await;
+    engine
+        .create_flow("orders", CHOICE_RULE_ASSIGN)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+
+    engine
+        .create_execution("run-1", "orders", None, Some(json!({})))
+        .await
+        .expect("the request is accepted");
+    let completed = execution_until(&engine, "run-1", |execution| {
+        matches!(execution.status.state, ExecutionState::Completed(_))
+    })
+    .await;
+
+    assert_eq!(
+        completed.status.state,
+        ExecutionState::Completed(Completion::Succeeded {
+            output: json!({"discount": 20.0})
+        })
+    );
+    let init = engine
+        .get_activity("run-1", "Init")
+        .await
+        .expect("the read succeeds")
+        .expect("the run activated its start state");
+    let ActivityState::Completed { assigned, .. } = &init.status.state else {
+        panic!("the choice state completed");
+    };
+    assert_eq!(
+        assigned
+            .as_ref()
+            .expect("the rule assigned")
+            .get("discount"),
+        Some(&json!(20)),
+        "the matched rule's Assign is recorded, not the state's"
+    );
+}
+
+/// A matched rule that declares no `Output` passes the input through: the state-level `Output` is only for
+/// the `Default` path.
+#[tokio::test]
+async fn a_matched_rule_without_output_passes_the_input_through() {
+    let (engine, _) = engine().await;
+    engine
+        .create_flow("orders", CHOICE_RULE_NO_OUTPUT)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+
+    engine
+        .create_execution("run-1", "orders", None, Some(json!({"order": "a"})))
+        .await
+        .expect("the request is accepted");
+    let completed = execution_until(&engine, "run-1", |execution| {
+        matches!(execution.status.state, ExecutionState::Completed(_))
+    })
+    .await;
+
+    assert_eq!(
+        completed.status.state,
+        ExecutionState::Completed(Completion::Succeeded {
+            output: json!({"order": "a"})
+        }),
+        "the input passed through, not the state-level Output"
+    );
+}
+
+/// When no rule matches, the Default is taken and the state-level `Assign`/`Output` apply on the way.
+#[tokio::test]
+async fn a_choice_with_no_matching_rule_takes_the_default() {
+    let (engine, _) = engine().await;
+    engine
+        .create_flow("orders", CHOICE_DEFAULT)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+
+    engine
+        .create_execution("run-1", "orders", None, Some(json!({"order": "a"})))
+        .await
+        .expect("the request is accepted");
+    let completed = execution_until(&engine, "run-1", |execution| {
+        matches!(execution.status.state, ExecutionState::Completed(_))
+    })
+    .await;
+
+    assert_eq!(
+        completed.status.state,
+        ExecutionState::Completed(Completion::Succeeded {
+            output: json!({"memo": "d", "chosen": "default"})
+        }),
+        "the Default path applies the state-level Assign and Output"
+    );
+    assert!(
+        engine
+            .get_activity("run-1", "Never")
+            .await
+            .expect("the read succeeds")
+            .is_none(),
+        "the rule that did not match did not run"
+    );
+}
+
+/// With no rule matching and no `Default`, the run fails with the error ASL defines for it.
+#[tokio::test]
+async fn a_choice_with_no_match_and_no_default_fails_the_run() {
+    let (engine, _) = engine().await;
+    engine
+        .create_flow("orders", CHOICE_NO_MATCH)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+
+    engine
+        .create_execution("run-1", "orders", None, Some(json!({})))
+        .await
+        .expect("the request is accepted");
+    let failed = execution_until(&engine, "run-1", |execution| {
+        matches!(
+            execution.status.state,
+            ExecutionState::Completed(Completion::Failed { .. })
+        )
+    })
+    .await;
+
+    let ExecutionState::Completed(Completion::Failed { error, cause }) = &failed.status.state
+    else {
+        panic!("the run completed: {:?}", failed.status.state);
+    };
+    assert_eq!(error.as_deref(), Some("States.NoChoiceMatched"));
+    assert!(
+        cause
+            .as_deref()
+            .is_some_and(|cause| cause.contains("no Default")),
+        "the cause says why nothing was chosen: {cause:?}"
+    );
+}
+
+/// A condition that yields something other than a boolean is an evaluation error, not a match.
+#[tokio::test]
+async fn a_choice_condition_that_is_not_a_boolean_fails_the_run() {
+    let (engine, _) = engine().await;
+    engine
+        .create_flow("orders", CHOICE_NON_BOOLEAN)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+
+    engine
+        .create_execution("run-1", "orders", None, Some(json!({"order": "a"})))
+        .await
+        .expect("the request is accepted");
+    let failed = execution_until(&engine, "run-1", |execution| {
+        matches!(
+            execution.status.state,
+            ExecutionState::Completed(Completion::Failed { .. })
+        )
+    })
+    .await;
+
+    let ExecutionState::Completed(Completion::Failed { error, cause }) = &failed.status.state
+    else {
+        panic!("the run completed: {:?}", failed.status.state);
+    };
+    assert_eq!(error.as_deref(), Some("States.QueryEvaluationError"));
+    assert!(
+        cause
+            .as_deref()
+            .is_some_and(|cause| cause.contains("did not evaluate to a boolean")),
+        "the cause says what was wrong with the condition: {cause:?}"
+    );
+}
+
+/// A Choice the engine cannot run terminates the run: every consulted rule must declare a `Condition` and
+/// name a defined target.
+#[tokio::test]
+async fn a_choice_definition_the_engine_cannot_run_terminates_the_run() {
+    const NO_CONDITION: &str = r#"{"StartAt":"Init","States":{
+        "Init":{"Type":"Choice","Choices":[{"Next":"Never"}]},
+        "Never":{"Type":"Succeed"}
+    }}"#;
+    const GHOST_TARGET: &str = r#"{"StartAt":"Init","States":{
+        "Init":{"Type":"Choice","Choices":[{"Condition":true,"Next":"Ghost"}]}
+    }}"#;
+
+    for (index, (definition, expected)) in [
+        (NO_CONDITION, "declares no Condition"),
+        (GHOST_TARGET, "which is not defined"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (engine, _) = engine().await;
+        let flow = format!("orders-{index}");
+        engine
+            .create_flow(&flow, definition)
+            .await
+            .expect("the request is accepted");
+        flow_once_at(&engine, &flow, 1).await;
+
+        engine
+            .create_execution("run-1", &flow, None, None)
+            .await
+            .expect("the request is accepted");
+        let terminated = execution_until(&engine, "run-1", |execution| {
+            matches!(execution.status.state, ExecutionState::Terminated { .. })
+        })
+        .await;
+        let ExecutionState::Terminated { termination } = &terminated.status.state else {
+            panic!("the run was terminated");
+        };
+        assert!(
+            termination.reason.contains(expected),
+            "the reason names what is wrong with the definition: {}",
+            termination.reason
+        );
+    }
 }
 
 #[tokio::test]
