@@ -12,6 +12,8 @@ async-trait.workspace = true
 # Definitions are written in ASL; the asl crate owns the language model, so the engine reads them through it.
 serde_json.workspace = true
 spica-asl.workspace = true
+# A state's data fields are JSONata; evaluation is its own crate rather than part of the language model.
+spica-jsonata.workspace = true
 spica-logstream.workspace = true
 spica-storage.workspace = true
 # The in-memory backends are re-exported so a caller can start an engine without choosing one.

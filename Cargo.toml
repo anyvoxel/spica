@@ -2,6 +2,7 @@
 members = [
     "crates/asl",
     "crates/engine",
+    "crates/jsonata",
     "crates/logstream",
     "crates/logstream-memory",
     "crates/logstream-rocksdb",
@@ -28,6 +29,7 @@ serde_json = "1.0.151"
 serde_with = "3.21.0"
 spica-asl = { path = "crates/asl" }
 spica-engine = { path = "crates/engine" }
+spica-jsonata = { path = "crates/jsonata" }
 spica-logstream = { path = "crates/logstream" }
 spica-logstream-memory = { path = "crates/logstream-memory" }
 spica-logstream-rocksdb = { path = "crates/logstream-rocksdb" }

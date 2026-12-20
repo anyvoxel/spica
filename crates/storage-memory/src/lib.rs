@@ -458,7 +458,7 @@ fn fold<T>(committed: &mut BTreeMap<ObjectKey, T>, staged: BTreeMap<ObjectKey, O
 mod tests {
     use super::*;
 
-    use serde_json::json;
+    use serde_json::{Map, json};
 
     use spica_protocol::{
         ActivityPhase, ActivitySpec, ActivityStatus, ExecutionPhase, ExecutionSpec,
@@ -486,6 +486,7 @@ mod tests {
             },
             status: ExecutionStatus {
                 phase: ExecutionPhase::Running,
+                variables: Map::new(),
                 output: None,
                 reason: None,
             },
@@ -519,11 +520,14 @@ mod tests {
             spec: ActivitySpec {
                 state: state.to_string(),
                 input: json!({}),
+                variables: Map::new(),
                 cancel: false,
             },
             status: ActivityStatus {
                 phase: ActivityPhase::Running,
                 output: None,
+                next: None,
+                assigned: None,
                 reason: None,
             },
         }

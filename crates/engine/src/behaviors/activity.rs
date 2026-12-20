@@ -1,12 +1,10 @@
 use async_trait::async_trait;
-use serde_json::Value;
-use spica_asl::{State, StateMachine};
+use spica_asl::StateMachine;
 use tracing::{debug, info};
 
-use spica_protocol::{
-    Activity, ActivityPhase, ActivityStatus, ChangeKind, Event, Object, ObjectKey,
-};
+use spica_protocol::{ActivityPhase, ChangeKind, Event, Object, ObjectKey};
 
+use super::states;
 use crate::error::ExecutionError;
 use crate::request::Request;
 use crate::runtime::dispatch::TaskDispatcher;
@@ -48,10 +46,12 @@ impl TaskDispatcher for ActivityTaskDispatcher {
     }
 }
 
-/// Reconciles an Activity: it runs the Activity's state to its end.
+/// Reconciles an Activity: it resolves the definition the Activity runs, then hands the state to the
+/// reconciler for its type.
 ///
-/// The validation lives here rather than in the Execution that activated the state: whether a state can be
-/// executed is a property of the state, and the Execution only needs its name to address the Activity.
+/// The resolution failures — a missing owner, a recreated version, an unparsable machine — belong here
+/// because no state can run without them. What a state means, its transitions and data, belongs to the
+/// state's own reconciler, so nothing outside it has to know a state's type.
 struct ActivityReconciler {
     key: ObjectKey,
 }
@@ -78,13 +78,7 @@ impl Task for ActivityReconciler {
             // Activity that is stopping has nothing left to wait for: the next look records its end. A step
             // with work of its own will instead record the end when that work reports back.
             info!(activity = %self.key, "an activity was cancelled");
-            activity.status = ActivityStatus {
-                phase: ActivityPhase::Cancelled,
-                output: None,
-                reason: None,
-            };
-            activity.meta.generation += 1;
-            activity.meta.updated_at = ctx.now();
+            activity.enter_cancelled(ctx.now());
             ctx.txn().update_activity(activity);
             return Ok(());
         }
@@ -96,29 +90,27 @@ impl Task for ActivityReconciler {
             // never writes a child's phase, and this entry is what keeps the stop moving — the next look
             // records the end.
             info!(activity = %self.key, "an activity is cancelling");
-            activity.status = ActivityStatus {
-                phase: ActivityPhase::Cancelling,
-                output: None,
-                reason: None,
-            };
-            activity.meta.generation += 1;
-            activity.meta.updated_at = ctx.now();
+            activity.enter_cancelling(ctx.now());
             ctx.txn().update_activity(activity);
             return Ok(());
         }
         let Some(owner) = activity.meta.owner.clone() else {
-            return self.mark_failed(ctx, activity, "the activity names no execution".to_string());
+            return states::fail_activity(
+                ctx,
+                activity,
+                "the activity names no execution".to_string(),
+            );
         };
         let execution_key = ObjectKey::new(owner.kind, owner.name);
         let Some(execution) = ctx.txn().get_execution(&execution_key).await? else {
-            return self.mark_failed(
+            return states::fail_activity(
                 ctx,
                 activity,
                 format!("the execution {execution_key} no longer exists"),
             );
         };
         if execution.meta.uid != owner.uid {
-            return self.mark_failed(
+            return states::fail_activity(
                 ctx,
                 activity,
                 format!(
@@ -137,14 +129,14 @@ impl Task for ActivityReconciler {
             execution.spec.flow_version.name.clone(),
         );
         let Some(version) = ctx.txn().get_flow_version(&version_key).await? else {
-            return self.mark_failed(
+            return states::fail_activity(
                 ctx,
                 activity,
                 format!("the pinned version {version_key} no longer exists"),
             );
         };
         if version.meta.uid != execution.spec.flow_version.uid {
-            return self.mark_failed(
+            return states::fail_activity(
                 ctx,
                 activity,
                 format!(
@@ -155,7 +147,7 @@ impl Task for ActivityReconciler {
         let machine: StateMachine = match serde_json::from_str(&version.spec.definition) {
             Ok(machine) => machine,
             Err(error) => {
-                return self.mark_failed(
+                return states::fail_activity(
                     ctx,
                     activity,
                     format!("the definition of {version_key} is not a state machine: {error}"),
@@ -164,103 +156,9 @@ impl Task for ActivityReconciler {
         };
         let Some(state) = machine.states.get(&activity.spec.state) else {
             let reason = format!("the state {:?} is not defined", activity.spec.state);
-            return self.mark_failed(ctx, activity, reason);
+            return states::fail_activity(ctx, activity, reason);
         };
-        let State::Pass(pass) = state else {
-            let reason = format!(
-                "the state {:?} is a {}, but only Pass is supported",
-                activity.spec.state,
-                state_type(state)
-            );
-            return self.mark_failed(ctx, activity, reason);
-        };
-        if pass.next.is_some() || pass.end != Some(true) {
-            let reason = format!(
-                "the state {:?} must be a terminal Pass: Next is not supported and End must be true",
-                activity.spec.state
-            );
-            return self.mark_failed(ctx, activity, reason);
-        }
-        if pass.assign.is_some() {
-            let reason = format!(
-                "the state {:?} assigns variables, which is not supported yet",
-                activity.spec.state
-            );
-            return self.mark_failed(ctx, activity, reason);
-        }
-        if pass.output.as_ref().is_some_and(contains_expression) {
-            let reason = format!(
-                "the Output of {:?} is a JSONata expression, which is not supported yet",
-                activity.spec.state
-            );
-            return self.mark_failed(ctx, activity, reason);
-        }
-        debug!(activity = %self.key, "an activity completed");
-        activity.status = ActivityStatus {
-            phase: ActivityPhase::Completed,
-            output: Some(
-                pass.output
-                    .clone()
-                    .unwrap_or_else(|| activity.spec.input.clone()),
-            ),
-            reason: None,
-        };
-        activity.meta.generation += 1;
-        activity.meta.updated_at = ctx.now();
-        ctx.txn().update_activity(activity);
-        Ok(())
-    }
-}
-
-impl ActivityReconciler {
-    /// Record that the state cannot run: the Activity ends `Failed` and carries the reason.
-    ///
-    /// Every unsupported shape lands here rather than in an error: a definition the engine cannot run is a
-    /// fact about the run, not a fault of the engine.
-    fn mark_failed(
-        &self,
-        ctx: &mut ReconcileCtx,
-        mut activity: Activity,
-        reason: String,
-    ) -> Result<(), ExecutionError> {
-        info!(activity = %self.key, %reason, "an activity failed");
-        activity.status = ActivityStatus {
-            phase: ActivityPhase::Failed,
-            output: None,
-            reason: Some(reason),
-        };
-        activity.meta.generation += 1;
-        activity.meta.updated_at = ctx.now();
-        ctx.txn().update_activity(activity);
-        Ok(())
-    }
-}
-
-/// The ASL name of a state's type, for a failure message about a state the engine cannot run.
-fn state_type(state: &State) -> &'static str {
-    match state {
-        State::Pass(_) => "Pass",
-        State::Wait(_) => "Wait",
-        State::Succeed(_) => "Succeed",
-        State::Fail(_) => "Fail",
-        State::Task(_) => "Task",
-        State::Choice(_) => "Choice",
-        State::Parallel(_) => "Parallel",
-        State::Map(_) => "Map",
-    }
-}
-
-/// Whether a value contains a JSONata expression. In ASL any string wrapped in `{% %}` is one, and a
-/// `Pass` may carry one anywhere inside its `Output`, so the whole value has to be walked.
-fn contains_expression(value: &Value) -> bool {
-    match value {
-        Value::String(text) => {
-            let text = text.trim();
-            text.len() >= 4 && text.starts_with("{%") && text.ends_with("%}")
-        }
-        Value::Array(values) => values.iter().any(contains_expression),
-        Value::Object(fields) => fields.values().any(contains_expression),
-        _ => false,
+        states::reconcile_state(ctx, activity, state, &machine)
     }
 }
 
@@ -268,7 +166,7 @@ fn contains_expression(value: &Value) -> bool {
 mod tests {
     use std::sync::Arc;
 
-    use serde_json::json;
+    use serde_json::{Map, Value, json};
 
     use super::*;
 
@@ -277,8 +175,9 @@ mod tests {
     use crate::runtime::scheduler::Scheduler;
     use spica_logstream_memory::InMemoryLogStream;
     use spica_protocol::{
-        ActivitySpec, Batch, ChangeKind, Execution, ExecutionPhase, ExecutionSpec, ExecutionStatus,
-        FlowVersion, ObjectKind, ObjectMeta, ObjectName, ObjectRef, ObjectUid,
+        Activity, ActivitySpec, ActivityStatus, Batch, ChangeKind, Execution, ExecutionPhase,
+        ExecutionSpec, ExecutionStatus, FlowVersion, ObjectKind, ObjectMeta, ObjectName, ObjectRef,
+        ObjectUid,
     };
     use spica_storage::Storage;
     use spica_storage_memory::InMemoryStorage;
@@ -339,6 +238,7 @@ mod tests {
             },
             status: ExecutionStatus {
                 phase: ExecutionPhase::Running,
+                variables: Map::new(),
                 output: None,
                 reason: None,
             },
@@ -360,11 +260,14 @@ mod tests {
             spec: ActivitySpec {
                 state: state.to_string(),
                 input: execution.spec.input.clone(),
+                variables: execution.status.variables.clone(),
                 cancel: false,
             },
             status: ActivityStatus {
                 phase: ActivityPhase::Running,
                 output: None,
+                next: None,
+                assigned: None,
                 reason: None,
             },
         }
@@ -467,12 +370,74 @@ mod tests {
         );
     }
 
-    /// A Pass with `Next` is not a terminal state, and this stage only runs a single state.
+    /// A Pass that names `Next` records it: the run reads that field to know which state follows, and the
+    /// evaluated output is what the next state receives.
     #[tokio::test]
-    async fn a_pass_with_a_next_state_is_unsupported() {
+    async fn a_pass_with_a_next_state_completes_with_the_next_state_named() {
         let definition = r#"{"StartAt":"Init","States":{
-            "Init":{"Type":"Pass","Next":"After"},
+            "Init":{"Type":"Pass","Output":{"order":"{% $states.input.order %}"},"Next":"After"},
             "After":{"Type":"Pass","End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let run = execution(&version, json!({"order": "a"}));
+        let activity = activity(&run, "Init");
+        let deps = seeded(&version, &run, &activity).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let Object::Activity(activity) = &batch.events()[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(activity.status.phase, ActivityPhase::Completed);
+        assert_eq!(activity.status.output, Some(json!({"order": "a"})));
+        assert_eq!(
+            activity.status.next.as_deref(),
+            Some("After"),
+            "the run is told where to go next"
+        );
+    }
+
+    /// A state moves on through exactly one of `Next` or `End: true`; any other combination cannot be run.
+    #[tokio::test]
+    async fn a_pass_must_name_exactly_one_of_next_and_end() {
+        let definitions = [
+            r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass"}}}"#,
+            r#"{"StartAt":"Init","States":{
+                "Init":{"Type":"Pass","Next":"After","End":true},
+                "After":{"Type":"Pass","End":true}
+            }}"#,
+            r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","End":false}}}"#,
+        ];
+        for definition in definitions {
+            let version = version("orders", definition);
+            let run = execution(&version, json!({}));
+            let activity = activity(&run, "Init");
+            let deps = seeded(&version, &run, &activity).await;
+
+            let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+            let Object::Activity(activity) = &batch.events()[0].object else {
+                panic!("the entry carries the Activity");
+            };
+            assert_eq!(activity.status.phase, ActivityPhase::Failed, "{definition}");
+            let reason = activity
+                .status
+                .reason
+                .as_deref()
+                .expect("a failure says why");
+            assert!(
+                reason.contains("exactly one of Next or End"),
+                "the reason states the rule: {reason}"
+            );
+        }
+    }
+
+    /// `Next` has to name a state the definition contains; a dangling transition is a definition the engine
+    /// cannot run, so the Activity fails instead of activating a state that does not exist.
+    #[tokio::test]
+    async fn a_next_that_names_an_undefined_state_fails_the_activity() {
+        let definition = r#"{"StartAt":"Init","States":{
+            "Init":{"Type":"Pass","Next":"Ghost"}
         }}"#;
         let version = version("orders", definition);
         let run = execution(&version, json!({}));
@@ -491,18 +456,22 @@ mod tests {
             .as_deref()
             .expect("a failure says why");
         assert!(
-            reason.contains("terminal Pass"),
-            "the reason names the supported shape: {reason}"
+            reason.contains("Ghost"),
+            "the reason names the missing state: {reason}"
         );
     }
 
-    /// `Assign` writes variables the engine does not model yet.
+    /// An `Assign` records what the state produces for the run to merge, and leaves the state's own output
+    /// alone.
     #[tokio::test]
-    async fn an_assign_is_not_supported_yet() {
-        let definition =
-            r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","Assign":{"x":1},"End":true}}}"#;
+    async fn an_assign_is_recorded_for_the_run_to_merge() {
+        let definition = r#"{"StartAt":"Init","States":{"Init":{
+            "Type":"Pass",
+            "Assign":{"memo":"{% $states.input.order & \"-memo\" %}","count":2},
+            "End":true
+        }}}"#;
         let version = version("orders", definition);
-        let run = execution(&version, json!({}));
+        let run = execution(&version, json!({"order": "a"}));
         let activity = activity(&run, "Init");
         let deps = seeded(&version, &run, &activity).await;
 
@@ -511,24 +480,64 @@ mod tests {
         let Object::Activity(activity) = &batch.events()[0].object else {
             panic!("the entry carries the Activity");
         };
-        assert_eq!(activity.status.phase, ActivityPhase::Failed);
-        let reason = activity
-            .status
-            .reason
-            .as_deref()
-            .expect("a failure says why");
-        assert!(
-            reason.contains("assigns"),
-            "the reason names Assign: {reason}"
+        assert_eq!(activity.status.phase, ActivityPhase::Completed);
+        assert_eq!(
+            activity.status.output,
+            Some(json!({"order": "a"})),
+            "an Assign does not change the output"
         );
+        let assigned = activity
+            .status
+            .assigned
+            .as_ref()
+            .expect("the state assigned");
+        assert_eq!(assigned.get("memo"), Some(&json!("a-memo")));
+        assert_eq!(assigned.get("count"), Some(&json!(2)));
     }
 
-    /// A JSONata `Output` is recognised anywhere in the value, not only at its top level.
+    /// `Output` and `Assign` both read the variables the state entered with, and neither sees what the other
+    /// produces: ASL evaluates them in parallel.
     #[tokio::test]
-    async fn a_jsonata_output_is_not_supported_yet() {
+    async fn output_and_assign_read_the_variables_from_entry() {
         let definition = r#"{"StartAt":"Init","States":{"Init":{
             "Type":"Pass",
-            "Output":{"nested":["{% $states.input %}" ]},
+            "Output":{"memo":"{% $memo %}","order":"{% $states.input.order %}"},
+            "Assign":{"doubled":"{% $memo & $memo %}"},
+            "End":true
+        }}}"#;
+        let version = version("orders", definition);
+        let mut run = execution(&version, json!({"order": "a"}));
+        run.status
+            .variables
+            .insert("memo".to_string(), json!("memo-a"));
+        let activity = activity(&run, "Init");
+        let deps = seeded(&version, &run, &activity).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let Object::Activity(activity) = &batch.events()[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(activity.status.phase, ActivityPhase::Completed);
+        assert_eq!(
+            activity.status.output,
+            Some(json!({"memo": "memo-a", "order": "a"}))
+        );
+        let assigned = activity
+            .status
+            .assigned
+            .as_ref()
+            .expect("the state assigned");
+        assert_eq!(assigned.get("doubled"), Some(&json!("memo-amemo-a")));
+    }
+
+    /// An `Assign` that cannot be evaluated fails the state, and the reason names the state and the variable
+    /// so the offending field can be found.
+    #[tokio::test]
+    async fn an_assign_that_does_not_evaluate_fails_the_activity() {
+        let definition = r#"{"StartAt":"Init","States":{"Init":{
+            "Type":"Pass",
+            "Assign":{"memo":"{% $missingFunction() %}"},
             "End":true
         }}}"#;
         let version = version("orders", definition);
@@ -548,7 +557,89 @@ mod tests {
             .as_deref()
             .expect("a failure says why");
         assert!(
-            reason.contains("JSONata"),
+            reason.contains("Init") && reason.contains("memo"),
+            "the reason names the state and the variable: {reason}"
+        );
+    }
+
+    /// A JSONata `Output` is evaluated against the state's input, at any depth inside the value.
+    #[tokio::test]
+    async fn a_jsonata_output_is_evaluated_against_the_input() {
+        let definition = r#"{"StartAt":"Init","States":{"Init":{
+            "Type":"Pass",
+            "Output":{"nested":["{% $states.input.order %}"], "count": "{% $states.input.count %}"},
+            "End":true
+        }}}"#;
+        let version = version("orders", definition);
+        let run = execution(&version, json!({"order": "a", "count": 2}));
+        let activity = activity(&run, "Init");
+        let deps = seeded(&version, &run, &activity).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let Object::Activity(activity) = &batch.events()[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(activity.status.phase, ActivityPhase::Completed);
+        assert_eq!(
+            activity.status.output,
+            Some(json!({"nested": ["a"], "count": 2.0}))
+        );
+    }
+
+    /// An `Output` that is exactly an expression hands on that expression's result, not a string holding it.
+    #[tokio::test]
+    async fn a_top_level_output_expression_yields_its_result() {
+        let definition = r#"{"StartAt":"Init","States":{"Init":{
+            "Type":"Pass",
+            "Output":"{% $states.input.order %}",
+            "End":true
+        }}}"#;
+        let version = version("orders", definition);
+        let run = execution(&version, json!({"order": "a"}));
+        let activity = activity(&run, "Init");
+        let deps = seeded(&version, &run, &activity).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let Object::Activity(activity) = &batch.events()[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(activity.status.phase, ActivityPhase::Completed);
+        assert_eq!(activity.status.output, Some(json!("a")));
+    }
+
+    /// An expression that cannot be parsed ends the Activity `Failed` under ASL's evaluation error, so a
+    /// bad definition reaches the run rather than being retried as if it were a transient fault.
+    #[tokio::test]
+    async fn an_output_that_does_not_evaluate_fails_the_activity() {
+        let definition = r#"{"StartAt":"Init","States":{"Init":{
+            "Type":"Pass",
+            "Output":"{% 1 + %}",
+            "End":true
+        }}}"#;
+        let version = version("orders", definition);
+        let run = execution(&version, json!({}));
+        let activity = activity(&run, "Init");
+        let deps = seeded(&version, &run, &activity).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let Object::Activity(activity) = &batch.events()[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(activity.status.phase, ActivityPhase::Failed);
+        let reason = activity
+            .status
+            .reason
+            .as_deref()
+            .expect("a failure says why");
+        assert!(
+            reason.contains("States.QueryEvaluationError"),
+            "the reason names the ASL error: {reason}"
+        );
+        assert!(
+            reason.contains("1 +"),
             "the reason names the expression: {reason}"
         );
     }
@@ -613,6 +704,8 @@ mod tests {
         activity.status = ActivityStatus {
             phase: ActivityPhase::Completed,
             output: Some(json!({"done": true})),
+            next: None,
+            assigned: None,
             reason: None,
         };
         let deps = seeded(&version, &run, &activity).await;
@@ -770,6 +863,8 @@ mod tests {
         activity.status = ActivityStatus {
             phase: ActivityPhase::Completed,
             output: Some(json!({"total": 3})),
+            next: None,
+            assigned: None,
             reason: None,
         };
         activity.spec.cancel = true;

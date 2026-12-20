@@ -15,9 +15,10 @@
 //! step from it, so a stale or duplicated task finds nothing left to do.
 //!
 //! v5 maintains Flows, their versions, and the Executions and Activities of a run: an Execution pins the
-//! version it runs and hands its input to the Activity of the `StartAt` state; the Activity validates and
-//! runs that state and records its output; the Execution reads that outcome back and completes. One state —
-//! a terminal Pass — is all that is supported so far. A restart replays the log from the projection's
+//! version it runs and walks from `StartAt`, activating the Activity of each state it reaches; the Activity
+//! runs its state and records the output, the variables it assigned, and the state that follows; the
+//! Execution merges those variables into the run's scope and follows the transition, completing when a
+//! state ends the run. Only the Pass state runs so far. A restart replays the log from the projection's
 //! cursor before synthesizing a Created event per object. Both seams are injected rather than built in: a
 //! caller supplies a [`LogStream`] and a [`Storage`], and the in-memory and RocksDB implementations live in
 //! their own crates.

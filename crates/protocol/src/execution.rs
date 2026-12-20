@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::object::{ObjectMeta, ObjectRef};
 
@@ -13,8 +13,8 @@ use crate::object::{ObjectMeta, ObjectRef};
 /// Input is the run's data boundary on the way in, and the output on the way out: the input is what the first
 /// Activity is started with, and the output is read back from the Activity that ended the run — a completed
 /// run does not re-derive a result its last state already produced.
-// TODO(execution): a run ends when its first Activity does. Transitions through Next and timeouts are
-// still absent.
+// TODO(execution): only Pass states run, and a run cannot revisit a state: loops, choices, retries and
+// timeouts are still absent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Execution {
     pub meta: ObjectMeta,
@@ -33,10 +33,17 @@ pub struct ExecutionSpec {
     pub cancel: bool,
 }
 
-/// Where the engine has taken the run: its phase, and the result it reached.
+/// Where the engine has taken the run: its phase, the variables in scope, and the result it reached.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionStatus {
     pub phase: ExecutionPhase,
+    /// The variables the run has assigned so far.
+    ///
+    /// They belong to the run rather than to the definition, and live here so a restart resumes with them:
+    /// an Activity is given a copy at activation, and hands back what it assigned on completion, which the
+    /// Execution merges here.
+    #[serde(default)]
+    pub variables: Map<String, Value>,
     pub output: Option<Value>,
     /// Why it failed; only a `Failed` run carries one.
     pub reason: Option<String>,
@@ -52,4 +59,22 @@ pub enum ExecutionPhase {
     Cancelled,
     Completed,
     Failed,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A run written before variables existed reads with an empty scope rather than failing to load.
+    #[test]
+    fn an_execution_status_without_variables_has_an_empty_scope() {
+        let status: ExecutionStatus = serde_json::from_value(serde_json::json!({
+            "phase": "Running",
+            "output": null,
+            "reason": null
+        }))
+        .expect("an older row reads");
+
+        assert!(status.variables.is_empty());
+    }
 }

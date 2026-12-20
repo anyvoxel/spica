@@ -1,5 +1,7 @@
+use std::collections::HashSet;
+
 use async_trait::async_trait;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use spica_asl::StateMachine;
 use tracing::{debug, info};
 
@@ -149,6 +151,7 @@ impl Task for CreateExecution {
             },
             status: ExecutionStatus {
                 phase: ExecutionPhase::Running,
+                variables: Map::new(),
                 output: None,
                 reason: None,
             },
@@ -265,8 +268,8 @@ impl Task for CancelExecution {
     }
 }
 
-/// Reconciles an Execution: it starts the `StartAt` state if nothing has run yet, otherwise writes the
-/// outcome of the Activity that state became back into the run.
+/// Reconciles an Execution: it walks from `StartAt` over the Activities the run owns, activating the first
+/// state that has not run and following each completed state's transition to the next.
 ///
 /// Activation is kept out of the request so a create stays one cheap write; the definition is read only
 /// once the run exists, and anything unreadable fails the run rather than the request.
@@ -329,60 +332,107 @@ impl Task for ExecutionReconciler {
         // TODO: `Activity::key` addresses an Activity by its state name, but a State may run more than once
         // (loops, retries, revisits), so `{execution}.{state}` will collide. The address needs a
         // per-activation identity — the predecessor's address or a sequence number — before non-linear
-        // state machines reach here.
-        let activity_key = Activity::key(&execution.meta.name, &machine.start_at);
-        let Some(activity) = ctx.txn().get_activity(&activity_key).await? else {
-            // Nothing has run yet: the `StartAt` state becomes the run's first Activity, carrying the input
-            // the run was started with.
-            debug!(execution = %self.key, "activated the start state");
-            let now = ctx.now();
-            let uid = ctx.next_uid();
-            ctx.txn().create_activity(Activity {
-                meta: ObjectMeta::new(activity_key, uid, now).with_owner(ObjectRef {
+        // state machines reach here. Until then a revisit is a cycle: `Next` alone could never end it.
+        // TODO: the walk re-derives where the run stands by starting at `StartAt` and reading every Activity
+        // it owns, so the cost grows with the chain and the log records no position. The real model keeps
+        // the run's current step on the Execution — the state it is entering, advanced as each Activity
+        // completes — so a wake-up reads only the step it waits on, and a repeated state is the definition's
+        // business rather than something the walk has to reject.
+        let mut state = machine.start_at.clone();
+        let mut input = execution.spec.input.clone();
+        let mut variables = execution.status.variables.clone();
+        let mut variables_changed = false;
+        let mut visited = HashSet::new();
+        loop {
+            if !visited.insert(state.clone()) {
+                return self.mark_failed(
+                    ctx,
+                    execution,
+                    format!("the run returns to the state {state:?}, so it would never end"),
+                );
+            }
+            let activity_key = Activity::key(&execution.meta.name, &state);
+            let Some(activity) = ctx.txn().get_activity(&activity_key).await? else {
+                // The walk reached a state no Activity has run yet: it becomes the next step, carrying the
+                // output of the state that led here (or the run's own input, for `StartAt`), and a snapshot
+                // of the variables the states it passed assigned.
+                let now = ctx.now();
+                let owner = ObjectRef {
                     kind: ObjectKind::Execution,
                     name: execution.meta.name.clone(),
                     uid: execution.meta.uid.clone(),
-                }),
-                spec: ActivitySpec {
-                    state: machine.start_at,
-                    input: execution.spec.input.clone(),
-                    cancel: false,
-                },
-                status: ActivityStatus {
-                    phase: ActivityPhase::Running,
-                    output: None,
-                    reason: None,
-                },
-            });
-            return Ok(());
-        };
-        match activity.status.phase {
-            // The Activity has not finished; its own change brings this task back. A cancelling one is
-            // still stopping, so the run has nothing to read from it yet.
-            ActivityPhase::Running | ActivityPhase::Cancelling => Ok(()),
-            ActivityPhase::Completed => {
-                info!(execution = %self.key, "an execution completed");
-                execution.status = ExecutionStatus {
-                    phase: ExecutionPhase::Completed,
-                    output: activity.status.output.clone(),
-                    reason: None,
                 };
-                execution.meta.generation += 1;
-                execution.meta.updated_at = ctx.now();
-                ctx.txn().update_execution(execution);
-                Ok(())
+                if variables_changed {
+                    execution.status.variables = variables.clone();
+                    execution.meta.generation += 1;
+                    execution.meta.updated_at = now;
+                    ctx.txn().update_execution(execution);
+                }
+                debug!(execution = %self.key, state = %state, "activated a state");
+                let uid = ctx.next_uid();
+                ctx.txn().create_activity(Activity {
+                    meta: ObjectMeta::new(activity_key, uid, now).with_owner(owner),
+                    spec: ActivitySpec {
+                        state: state.clone(),
+                        input,
+                        variables,
+                        cancel: false,
+                    },
+                    status: ActivityStatus {
+                        phase: ActivityPhase::Running,
+                        output: None,
+                        next: None,
+                        assigned: None,
+                        reason: None,
+                    },
+                });
+                return Ok(());
+            };
+            match activity.status.phase {
+                // The Activity has not finished; its own change brings this task back. A cancelling one is
+                // still stopping, so the run has nothing to read from it yet.
+                ActivityPhase::Running | ActivityPhase::Cancelling => return Ok(()),
+                ActivityPhase::Completed => {
+                    // The state's assignments become part of the run's scope, so the state it goes to reads
+                    // them. Merging is an overwrite, which makes re-walking a finished chain a no-op.
+                    if let Some(assigned) = &activity.status.assigned
+                        && !assigned.is_empty()
+                    {
+                        for (name, value) in assigned {
+                            debug!(execution = %self.key, state = %state, variable = %name, "merged an assigned variable");
+                            variables.insert(name.clone(), value.clone());
+                        }
+                        variables_changed = true;
+                    }
+                    let Some(next) = &activity.status.next else {
+                        info!(execution = %self.key, "an execution completed");
+                        execution.status = ExecutionStatus {
+                            phase: ExecutionPhase::Completed,
+                            variables,
+                            output: activity.status.output.clone(),
+                            reason: None,
+                        };
+                        execution.meta.generation += 1;
+                        execution.meta.updated_at = ctx.now();
+                        ctx.txn().update_execution(execution);
+                        return Ok(());
+                    };
+                    input = activity.status.output.clone().unwrap_or_default();
+                    debug!(execution = %self.key, from = %state, to = %next, "followed a state transition");
+                    state = next.clone();
+                }
+                ActivityPhase::Failed => {
+                    let reason = activity
+                        .status
+                        .reason
+                        .clone()
+                        .unwrap_or_else(|| "the activity failed".to_string());
+                    return self.mark_failed(ctx, execution, reason);
+                }
+                // Unreachable while the run itself is not cancelling: a child only reaches this phase by its
+                // own reconcile after the run marked it, and the run's flag routes above.
+                ActivityPhase::Cancelled => return Ok(()),
             }
-            ActivityPhase::Failed => {
-                let reason = activity
-                    .status
-                    .reason
-                    .clone()
-                    .unwrap_or_else(|| "the activity failed".to_string());
-                self.mark_failed(ctx, execution, reason)
-            }
-            // Unreachable while the run itself is not cancelling: a child only reaches this phase by its
-            // own reconcile after the run marked it, and the run's flag routes above.
-            ActivityPhase::Cancelled => Ok(()),
         }
     }
 }
@@ -427,6 +477,7 @@ impl ExecutionReconciler {
                 info!(execution = %self.key, "an execution was cancelled");
                 execution.status = ExecutionStatus {
                     phase: ExecutionPhase::Cancelled,
+                    variables: std::mem::take(&mut execution.status.variables),
                     output: None,
                     reason: None,
                 };
@@ -518,6 +569,7 @@ impl ExecutionReconciler {
         info!(execution = %self.key, %reason, "an execution failed");
         execution.status = ExecutionStatus {
             phase: ExecutionPhase::Failed,
+            variables: std::mem::take(&mut execution.status.variables),
             output: None,
             reason: Some(reason),
         };
@@ -546,7 +598,7 @@ mod tests {
     use spica_storage::Storage;
     use spica_storage_memory::InMemoryStorage;
 
-    /// A Pass that ends the run, the only definition shape this stage can run.
+    /// A Pass that ends the run.
     const PASS_END: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","End":true}}}"#;
 
     async fn stage(task: &dyn Task, deps: &Deps) -> (Batch, SideEffects) {
@@ -633,6 +685,7 @@ mod tests {
             },
             status: ExecutionStatus {
                 phase: ExecutionPhase::Running,
+                variables: Map::new(),
                 output: None,
                 reason: None,
             },
@@ -660,11 +713,14 @@ mod tests {
             spec: ActivitySpec {
                 state: state.to_string(),
                 input: execution.spec.input.clone(),
+                variables: execution.status.variables.clone(),
                 cancel: false,
             },
             status: ActivityStatus {
                 phase,
                 output,
+                next: None,
+                assigned: None,
                 reason: reason.map(ToString::to_string),
             },
         }
@@ -969,6 +1025,205 @@ mod tests {
         assert_eq!(execution.meta.generation, 2, "the completion moved it once");
     }
 
+    /// A completed Activity that names `Next` does not end the run: the walk activates that state, started
+    /// with what the completed state produced.
+    #[tokio::test]
+    async fn a_completed_activity_with_next_activates_the_next_state_with_its_output() {
+        let definition = r#"{"StartAt":"Init","States":{
+            "Init":{"Type":"Pass","Next":"After"},
+            "After":{"Type":"Pass","End":true}
+        }}"#;
+        let version = version_with("orders", 1, definition, 100);
+        let run = execution("run-1", &version, json!({"order": "a"}), 100);
+        let mut done = activity(
+            &run,
+            "Init",
+            ActivityPhase::Completed,
+            Some(json!({"order": "a"})),
+            None,
+        );
+        done.status.next = Some("After".to_string());
+        let deps = seeded(
+            vec![flow("orders", 100)],
+            vec![version],
+            vec![run.clone()],
+            vec![done],
+        )
+        .await;
+
+        let (batch, _side_effects) = stage(&reconcile("run-1"), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "activating the next state is one entry");
+        assert_eq!(events[0].kind, ChangeKind::Created);
+        let Object::Activity(activity) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(
+            activity.meta.key(),
+            Activity::key(&run.meta.name, "After"),
+            "the next state is the one activated"
+        );
+        assert_eq!(activity.spec.state, "After");
+        assert_eq!(
+            activity.spec.input,
+            json!({"order": "a"}),
+            "the next state receives the previous output"
+        );
+        assert_eq!(activity.status.phase, ActivityPhase::Running);
+    }
+
+    /// What a completed state assigned joins the run's scope before the next state is activated, and both
+    /// writes ride the same batch: the child's snapshot cannot outlive a crash that lost the run's scope.
+    #[tokio::test]
+    async fn an_assignment_is_merged_into_the_run_before_the_next_state_activates() {
+        let definition = r#"{"StartAt":"Init","States":{
+            "Init":{"Type":"Pass","Next":"After"},
+            "After":{"Type":"Pass","End":true}
+        }}"#;
+        let version = version_with("orders", 1, definition, 100);
+        let run = execution("run-1", &version, json!({"order": "a"}), 100);
+        let mut done = activity(
+            &run,
+            "Init",
+            ActivityPhase::Completed,
+            Some(json!({"order": "a"})),
+            None,
+        );
+        done.status.next = Some("After".to_string());
+        let mut assigned = Map::new();
+        assigned.insert("memo".to_string(), json!("a-memo"));
+        done.status.assigned = Some(assigned);
+        let deps = seeded(
+            vec![flow("orders", 100)],
+            vec![version],
+            vec![run.clone()],
+            vec![done],
+        )
+        .await;
+
+        let (batch, _side_effects) = stage(&reconcile("run-1"), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            2,
+            "the run's scope and the next state are written together"
+        );
+        let Object::Execution(execution) = &events[0].object else {
+            panic!("the first entry carries the Execution");
+        };
+        assert_eq!(
+            execution.status.variables.get("memo"),
+            Some(&json!("a-memo")),
+            "the run keeps what the state assigned"
+        );
+        let Object::Activity(activity) = &events[1].object else {
+            panic!("the second entry carries the Activity");
+        };
+        assert_eq!(activity.spec.state, "After");
+        assert_eq!(
+            activity.spec.variables.get("memo"),
+            Some(&json!("a-memo")),
+            "the next state enters with the merged scope"
+        );
+    }
+
+    /// The walk reads the whole completed chain in one look: two finished Activities lead straight to the
+    /// run's outcome, without staging an intermediate activation.
+    #[tokio::test]
+    async fn a_completed_chain_completes_the_run_with_the_last_output() {
+        let definition = r#"{"StartAt":"Init","States":{
+            "Init":{"Type":"Pass","Next":"After"},
+            "After":{"Type":"Pass","End":true}
+        }}"#;
+        let version = version_with("orders", 1, definition, 100);
+        let run = execution("run-1", &version, json!({"order": "a"}), 100);
+        let mut init = activity(
+            &run,
+            "Init",
+            ActivityPhase::Completed,
+            Some(json!({"order": "a"})),
+            None,
+        );
+        init.status.next = Some("After".to_string());
+        let after = activity(
+            &run,
+            "After",
+            ActivityPhase::Completed,
+            Some(json!({"memo": "a-done"})),
+            None,
+        );
+        let deps = seeded(
+            vec![flow("orders", 100)],
+            vec![version],
+            vec![run],
+            vec![init, after],
+        )
+        .await;
+
+        let (batch, _side_effects) = stage(&reconcile("run-1"), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "the run's outcome is one entry");
+        let Object::Execution(execution) = &events[0].object else {
+            panic!("the entry carries the Execution");
+        };
+        assert_eq!(execution.status.phase, ExecutionPhase::Completed);
+        assert_eq!(execution.status.output, Some(json!({"memo": "a-done"})));
+    }
+
+    /// A definition whose `Next` leads back to a state the walk already visited could never end, so the run
+    /// fails instead of activating states forever.
+    #[tokio::test]
+    async fn a_run_that_returns_to_a_state_fails() {
+        let definition = r#"{"StartAt":"Init","States":{
+            "Init":{"Type":"Pass","Next":"After"},
+            "After":{"Type":"Pass","Next":"Init"}
+        }}"#;
+        let version = version_with("orders", 1, definition, 100);
+        let run = execution("run-1", &version, json!({}), 100);
+        let mut init = activity(
+            &run,
+            "Init",
+            ActivityPhase::Completed,
+            Some(json!({})),
+            None,
+        );
+        init.status.next = Some("After".to_string());
+        let mut after = activity(
+            &run,
+            "After",
+            ActivityPhase::Completed,
+            Some(json!({})),
+            None,
+        );
+        after.status.next = Some("Init".to_string());
+        let deps = seeded(
+            vec![flow("orders", 100)],
+            vec![version],
+            vec![run],
+            vec![init, after],
+        )
+        .await;
+
+        let (batch, _side_effects) = stage(&reconcile("run-1"), &deps).await;
+
+        let Object::Execution(execution) = &batch.events()[0].object else {
+            panic!("the entry carries the Execution");
+        };
+        assert_eq!(execution.status.phase, ExecutionPhase::Failed);
+        let reason = execution
+            .status
+            .reason
+            .as_deref()
+            .expect("a failure says why");
+        assert!(
+            reason.contains("returns to the state"),
+            "the reason says the run would never end: {reason}"
+        );
+    }
+
     /// A failed Activity fails the run with the same reason, so the caller learns why through the row it
     /// polls.
     #[tokio::test]
@@ -1032,6 +1287,7 @@ mod tests {
         let mut run = execution("run-1", &version, json!({}), 100);
         run.status = ExecutionStatus {
             phase: ExecutionPhase::Completed,
+            variables: Map::new(),
             output: Some(json!({"total": 3})),
             reason: None,
         };
@@ -1234,6 +1490,7 @@ mod tests {
         let mut run = execution("run-1", &version, json!({}), 100);
         run.status = ExecutionStatus {
             phase: ExecutionPhase::Completed,
+            variables: Map::new(),
             output: Some(json!({})),
             reason: None,
         };
@@ -1503,6 +1760,7 @@ mod tests {
         let mut run = execution("run-1", &version, json!({}), 100);
         run.status = ExecutionStatus {
             phase: ExecutionPhase::Completed,
+            variables: Map::new(),
             output: Some(json!({})),
             reason: None,
         };
