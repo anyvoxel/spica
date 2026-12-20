@@ -107,6 +107,9 @@ impl Controller {
     ) {
         let (stop, mut stopping) = watch::channel(false);
         let intake = tokio::spawn(self.receive_requests(requests, stop.clone(), stopping.clone()));
+        let timer = Arc::clone(&self.deps.timer);
+        let timer_stopping = stopping.clone();
+        let timer = tokio::spawn(async move { timer.run(timer_stopping).await });
         let workers: Vec<_> = (0..self.workers)
             .map(|_| tokio::spawn(Worker::new(jobs.clone()).run(stopping.clone())))
             .collect();
@@ -132,6 +135,7 @@ impl Controller {
         for worker in workers {
             let _ = worker.await;
         }
+        let _ = timer.await;
         info!("the engine runtime is stopping");
     }
 

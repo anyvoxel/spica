@@ -66,7 +66,8 @@ impl EngineBuilder {
 
     /// Recover the object view from the log and start the runtime.
     pub async fn build(self) -> Result<Engine, ExecutionError> {
-        let deps = Deps::new(Arc::clone(&self.storage));
+        let (request_sender, request_receiver) = mpsc::unbounded_channel();
+        let deps = Deps::new(Arc::clone(&self.storage)).with_request_sender(request_sender.clone());
         // The queue the pool takes jobs from comes out of the scheduler: handing work out is its decision,
         // and the pool is handed the other end of it.
         let (scheduler, jobs) = Scheduler::new(deps.clone(), Arc::clone(&self.logstream));
@@ -84,7 +85,6 @@ impl EngineBuilder {
         // fails, rather than a runtime that serves from half a projection.
         controller.resync().await?;
 
-        let (request_sender, request_receiver) = mpsc::unbounded_channel();
         let (shutdown_sender, shutdown_receiver) = mpsc::unbounded_channel();
         tokio::spawn(controller.run(request_receiver, shutdown_receiver, jobs));
         info!("the engine runtime started");

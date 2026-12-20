@@ -9,6 +9,8 @@ publish.workspace = true
 # gives every receiver everything — so the pool shares this one instead, and a job goes to exactly one slot.
 async-channel.workspace = true
 async-trait.workspace = true
+# A Wait state's Timestamp is an RFC3339 instant; the clock itself stays behind the Clock seam.
+chrono.workspace = true
 # Definitions are written in ASL; the asl crate owns the language model, so the engine reads them through it.
 serde_json.workspace = true
 spica-asl.workspace = true
@@ -20,6 +22,7 @@ spica-storage.workspace = true
 spica-logstream-memory.workspace = true
 spica-protocol.workspace = true
 spica-storage-memory.workspace = true
+spica-timer.workspace = true
 # The applier polls the log; a log backend that can say when it has an entry replaces the timer, not tokio.
 tokio = { workspace = true, features = ["time"] }
 tracing.workspace = true

@@ -1,8 +1,11 @@
 use std::sync::Arc;
 
-use spica_protocol::{Batch, ObjectUid};
+use spica_protocol::{Batch, ObjectKey, ObjectUid};
 use spica_storage::Txn;
+use spica_timer::Timer;
+use tokio::sync::mpsc;
 
+use crate::request::Request;
 use crate::runtime::SideEffects;
 use crate::runtime::deps::{Clock, Deps, IdGenerator};
 
@@ -21,6 +24,8 @@ pub struct ReconcileCtx {
     txn: Box<dyn Txn>,
     clock: Arc<dyn Clock>,
     ids: Arc<dyn IdGenerator>,
+    timer: Arc<Timer>,
+    request_sender: Option<mpsc::UnboundedSender<Request>>,
     side_effects: SideEffects,
 }
 
@@ -30,6 +35,8 @@ impl ReconcileCtx {
             txn: deps.storage.begin(),
             clock: Arc::clone(&deps.clock),
             ids: Arc::clone(&deps.ids),
+            timer: Arc::clone(&deps.timer),
+            request_sender: deps.request_sender.clone(),
             side_effects: SideEffects::default(),
         }
     }
@@ -57,6 +64,20 @@ impl ReconcileCtx {
     /// away when the reconcile staged nothing, and drops them when the reconcile failed.
     pub fn append_side_effect(&mut self, effect: impl FnOnce() + Send + 'static) {
         self.side_effects.append(Box::new(effect));
+    }
+
+    /// Ask the runtime timer to wake this Activity again once `until` has passed. Registration waits for
+    /// the reconcile's outcome, so a failed or uncommitted step never schedules a wake-up.
+    pub(crate) fn schedule_activity_wakeup(&mut self, activity: ObjectKey, until: i64) {
+        let timer = Arc::clone(&self.timer);
+        let Some(request_sender) = self.request_sender.clone() else {
+            return;
+        };
+        self.append_side_effect(move || {
+            timer.schedule_at(until, move || {
+                let _ = request_sender.send(Request::WakeActivity { activity });
+            });
+        });
     }
 
     /// The actions waiting on this reconcile, for the job to settle along with the batch.

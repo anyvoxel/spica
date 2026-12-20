@@ -82,7 +82,9 @@ impl TaskDispatcher for ExecutionTaskDispatcher {
                 true
             }
             // Another kind's request is not this dispatcher's to answer.
-            Request::CreateFlow { .. } | Request::PublishFlowVersion { .. } => false,
+            Request::CreateFlow { .. }
+            | Request::PublishFlowVersion { .. }
+            | Request::WakeActivity { .. } => false,
         }
     }
 }
@@ -1253,6 +1255,7 @@ mod tests {
                     continuation: Continuation::End(Ending::Succeed),
                     assigned: None,
                 },
+                wait_until: None,
             },
         };
 

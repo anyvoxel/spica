@@ -54,7 +54,8 @@ impl TaskDispatcher for FiberTaskDispatcher {
             | Request::PublishFlowVersion { .. }
             | Request::CreateExecution { .. }
             | Request::DeleteExecution { .. }
-            | Request::CancelExecution { .. } => false,
+            | Request::CancelExecution { .. }
+            | Request::WakeActivity { .. } => false,
         }
     }
 }
@@ -256,6 +257,7 @@ impl FiberReconciler {
             },
             status: ActivityStatus {
                 state: ActivityState::Running,
+                wait_until: None,
             },
         });
         Ok(())
@@ -350,6 +352,7 @@ impl FiberReconciler {
             },
             status: ActivityStatus {
                 state: ActivityState::Running,
+                wait_until: None,
             },
         });
         Ok(())
@@ -628,7 +631,10 @@ mod tests {
                 variables: frame.status.variables.clone(),
                 stop: None,
             },
-            status: ActivityStatus { state: status },
+            status: ActivityStatus {
+                state: status,
+                wait_until: None,
+            },
         }
     }
 

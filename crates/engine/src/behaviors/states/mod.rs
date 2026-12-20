@@ -6,6 +6,7 @@ pub(crate) mod choice;
 pub(crate) mod fail;
 pub(crate) mod pass;
 pub(crate) mod succeed;
+pub(crate) mod wait;
 
 use std::fmt::Display;
 
@@ -23,6 +24,7 @@ use self::choice::ChoiceStateReconciler;
 use self::fail::FailStateReconciler;
 use self::pass::PassStateReconciler;
 use self::succeed::SucceedStateReconciler;
+use self::wait::WaitStateReconciler;
 
 /// The error ASL reports when a state's expression cannot be evaluated.
 pub(crate) const QUERY_EVALUATION_ERROR: &str = "States.QueryEvaluationError";
@@ -36,12 +38,13 @@ pub(crate) fn reconcile_state(
 ) -> Result<(), ExecutionError> {
     match state {
         State::Pass(pass) => PassStateReconciler::reconcile(ctx, activity, pass, machine),
+        State::Wait(wait) => WaitStateReconciler::reconcile(ctx, activity, wait, machine),
         State::Choice(choice) => ChoiceStateReconciler::reconcile(ctx, activity, choice, machine),
         State::Succeed(succeed) => SucceedStateReconciler::reconcile(ctx, activity, succeed),
         State::Fail(fail) => FailStateReconciler::reconcile(ctx, activity, fail),
         other => {
             let reason = format!(
-                "the state {:?} is a {}, but only Pass, Choice, Succeed and Fail are supported",
+                "the state {:?} is a {}, but only Pass, Wait, Choice, Succeed and Fail are supported",
                 activity.spec.state,
                 state_type(other)
             );
