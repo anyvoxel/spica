@@ -99,7 +99,7 @@ async fn a_created_flow_is_readable_with_its_first_version() {
         orders.status.latest_version, 1,
         "a flow always names a version"
     );
-    assert!(!orders.meta.uid.as_str().is_empty(), "a uid was minted");
+    assert!(orders.meta.uid.as_u64() > 0, "a uid was minted");
     assert_eq!(
         created, orders,
         "the answer is the row the projection applied"

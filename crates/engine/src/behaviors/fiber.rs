@@ -1,6 +1,5 @@
 use async_trait::async_trait;
 use serde_json::{Map, Value};
-use spica_asl::StateMachine;
 use tracing::{debug, info};
 
 use spica_protocol::{
@@ -9,6 +8,7 @@ use spica_protocol::{
     StopCause, Termination,
 };
 
+use super::machine::{self, MachineError};
 use crate::error::ExecutionError;
 use crate::request::Request;
 use crate::runtime::dispatch::TaskDispatcher;
@@ -191,54 +191,24 @@ impl FiberReconciler {
             debug!(fiber = %self.key, execution = %execution_key, "the owning execution is being deleted");
             return Ok(());
         }
-        let version_key = ObjectKey::new(
-            execution.spec.flow_version.kind,
-            execution.spec.flow_version.name.clone(),
-        );
-        let Some(version) = ctx.txn().get_flow_version(&version_key).await? else {
-            return self
-                .terminate_fiber(
-                    ctx,
-                    fiber,
-                    Termination::inconsistent(format!(
-                        "the pinned version {version_key} no longer exists"
-                    )),
-                )
-                .await;
-        };
-        if version.meta.uid != execution.spec.flow_version.uid {
-            return self
-                .terminate_fiber(
-                    ctx,
-                    fiber,
-                    Termination::inconsistent(format!(
-                        "the pinned version {version_key} was recreated after this run was pinned to it"
-                    )),
-                )
-                .await;
-        }
-        let machine: StateMachine = match serde_json::from_str(&version.spec.definition) {
-            Ok(machine) => machine,
-            Err(error) => {
+        let machine = match machine::resolve_machine(ctx, &fiber).await {
+            Ok(Some(machine)) => machine,
+            Ok(None) => return Ok(()),
+            Err(MachineError::Storage(error)) => return Err(error),
+            Err(MachineError::Inconsistent(reason)) => {
                 return self
-                    .terminate_fiber(
-                        ctx,
-                        fiber,
-                        Termination::inconsistent(format!(
-                            "the definition of {version_key} is not a state machine: {error}"
-                        )),
-                    )
+                    .terminate_fiber(ctx, fiber, Termination::inconsistent(reason))
                     .await;
             }
         };
         let state = machine.start_at.clone();
         let now = ctx.now();
         let uid = ctx.next_uid();
-        let activity_key = Activity::key(&fiber.spec.execution.name, &state);
+        let activity_key = Activity::key(&fiber.spec.execution.name, &uid);
         let activity_ref = ObjectRef {
             kind: ObjectKind::Activity,
             name: activity_key.name.clone(),
-            uid: uid.clone(),
+            uid,
         };
         // The frame's pointer and the step it points at land together: a crash cannot leave a frame
         // waiting on a step that was never created, or a step nobody is waiting on.
@@ -301,39 +271,15 @@ impl FiberReconciler {
             }
             Continuation::Next(next) => next,
         };
-        // TODO(fiber): `Activity::key` addresses a step by its state name, so a state that legitimately runs
-        // twice (loops, retries) collides with its previous activation. The address needs a per-activation
-        // identity before non-linear machines reach here; today a revisited state is refused below.
-        let successor_key = Activity::key(&fiber.spec.execution.name, &next);
-        if let Some(existing) = ctx.txn().get_activity(&successor_key).await? {
-            if !existing.status.state.is_terminal() {
-                // The next step is already under way, so the frame only has to wait on it.
-                fiber.status.current_activity = Some(ObjectRef {
-                    kind: ObjectKind::Activity,
-                    name: successor_key.name.clone(),
-                    uid: existing.meta.uid.clone(),
-                });
-                fiber.meta.generation += 1;
-                fiber.meta.updated_at = ctx.now();
-                ctx.txn().update_fiber(fiber);
-                return Ok(());
-            }
-            return self
-                .terminate_fiber(
-                    ctx,
-                    fiber,
-                    Termination::inconsistent(format!(
-                        "the run returns to the state {next:?}, so it would never end"
-                    )),
-                )
-                .await;
-        }
+        // A revisited state is a fresh activation with its own identity: loops are part of a definition, so
+        // the frame never looks for a step that already exists at the successor's address.
         let now = ctx.now();
         let uid = ctx.next_uid();
+        let successor_key = Activity::key(&fiber.spec.execution.name, &uid);
         let activity_ref = ObjectRef {
             kind: ObjectKind::Activity,
             name: successor_key.name.clone(),
-            uid: uid.clone(),
+            uid,
         };
         // The scope the frame now holds and the pointer to the next step travel with the step's creation:
         // the child's snapshot cannot outlive a crash that lost the frame's scope.
@@ -490,7 +436,7 @@ fn fiber_ref(fiber: &Fiber) -> ObjectRef {
     ObjectRef {
         kind: ObjectKind::Fiber,
         name: fiber.meta.name.clone(),
-        uid: fiber.meta.uid.clone(),
+        uid: fiber.meta.uid,
     }
 }
 
@@ -549,19 +495,27 @@ mod tests {
         ObjectName::new(value).expect("the fixture name is valid")
     }
 
+    /// A stable uid for a fixture name: distinct fixtures need distinct incarnations, and the tests never
+    /// care what the number is.
+    fn uid(value: &str) -> ObjectUid {
+        ObjectUid::new(value.bytes().fold(0, |hash: u64, byte| {
+            hash.wrapping_mul(31).wrapping_add(u64::from(byte))
+        }))
+    }
+
     /// A version of `flow` owned by it, the shape a publish leaves behind.
     fn version(flow: &str, definition: &str) -> FlowVersion {
         let flow = name(flow);
         FlowVersion::new(
             ObjectMeta::new(
                 FlowVersion::key(&flow, 1),
-                ObjectUid::new(format!("uid-{flow}.v1")),
+                uid(&format!("uid-{flow}.v1")),
                 100,
             )
             .with_owner(ObjectRef {
                 kind: ObjectKind::Flow,
                 name: flow.clone(),
-                uid: ObjectUid::new(format!("uid-{flow}")),
+                uid: uid(&format!("uid-{flow}")),
             }),
             1,
             definition,
@@ -572,14 +526,14 @@ mod tests {
         Execution {
             meta: ObjectMeta::new(
                 ObjectKey::new(ObjectKind::Execution, name("run-1")),
-                ObjectUid::new("uid-run-1"),
+                uid("uid-run-1"),
                 100,
             ),
             spec: ExecutionSpec {
                 flow_version: ObjectRef {
                     kind: ObjectKind::FlowVersion,
                     name: version.meta.name.clone(),
-                    uid: version.meta.uid.clone(),
+                    uid: version.meta.uid,
                 },
                 input,
                 stop: None,
@@ -593,20 +547,17 @@ mod tests {
     /// The root frame of `run`, the shape the run's own reconcile opens.
     fn fiber(run: &Execution) -> Fiber {
         Fiber {
-            meta: ObjectMeta::new(
-                Fiber::key(&run.meta.name),
-                ObjectUid::new("uid-fiber-run-1"),
-                100,
-            )
-            .with_owner(ObjectRef {
-                kind: ObjectKind::Execution,
-                name: run.meta.name.clone(),
-                uid: run.meta.uid.clone(),
-            }),
+            meta: ObjectMeta::new(Fiber::key(&run.meta.name), ObjectUid::new(4), 100).with_owner(
+                ObjectRef {
+                    kind: ObjectKind::Execution,
+                    name: run.meta.name.clone(),
+                    uid: run.meta.uid,
+                },
+            ),
             spec: FiberSpec::root(ObjectRef {
                 kind: ObjectKind::Execution,
                 name: run.meta.name.clone(),
-                uid: run.meta.uid.clone(),
+                uid: run.meta.uid,
             }),
             status: FiberStatus {
                 state: ExecutionState::Running,
@@ -618,13 +569,10 @@ mod tests {
 
     /// A step of `frame` in `state`, with the input the run started with.
     fn step(frame: &Fiber, state: &str, status: ActivityState) -> Activity {
+        let uid = uid(&format!("uid-{}-{state}", frame.meta.uid));
         Activity {
-            meta: ObjectMeta::new(
-                Activity::key(&frame.spec.execution.name, state),
-                ObjectUid::new(format!("uid-{}-{state}", frame.meta.uid)),
-                100,
-            )
-            .with_owner(fiber_ref(frame)),
+            meta: ObjectMeta::new(Activity::key(&frame.spec.execution.name, &uid), uid, 100)
+                .with_owner(fiber_ref(frame)),
             spec: ActivitySpec {
                 state: state.to_string(),
                 input: json!({}),
@@ -679,7 +627,7 @@ mod tests {
         frame.status.current_activity = Some(ObjectRef {
             kind: ObjectKind::Activity,
             name: step.meta.name.clone(),
-            uid: step.meta.uid.clone(),
+            uid: step.meta.uid,
         });
         frame
     }
@@ -740,22 +688,22 @@ mod tests {
         let Object::Fiber(updated) = &events[0].object else {
             panic!("the frame's pointer comes first");
         };
-        assert_eq!(
-            updated
-                .status
-                .current_activity
-                .as_ref()
-                .map(|activity| activity.name.as_str()),
-            Some("run-1.Init"),
-            "the frame waits on the start state"
-        );
-        assert_eq!(updated.meta.generation, 2, "the activation moved it once");
         let Object::Activity(activity) = &events[1].object else {
             panic!("the step follows its pointer");
         };
         assert_eq!(
+            updated.status.current_activity.as_ref(),
+            Some(&ObjectRef {
+                kind: ObjectKind::Activity,
+                name: activity.meta.name.clone(),
+                uid: activity.meta.uid,
+            }),
+            "the frame waits on the step it created"
+        );
+        assert_eq!(updated.meta.generation, 2, "the activation moved it once");
+        assert_eq!(
             activity.meta.key(),
-            Activity::key(&run.meta.name, "Init"),
+            Activity::key(&run.meta.name, &activity.meta.uid),
             "the start state is the one activated"
         );
         assert_eq!(activity.spec.state, "Init");
@@ -834,19 +782,22 @@ mod tests {
         let Object::Fiber(updated) = &events[0].object else {
             panic!("the frame's pointer comes first");
         };
-        assert_eq!(
-            updated
-                .status
-                .current_activity
-                .as_ref()
-                .map(|activity| activity.name.as_str()),
-            Some("run-1.After"),
-            "the frame waits on the next state"
-        );
         let Object::Activity(activity) = &events[1].object else {
             panic!("the step follows its pointer");
         };
-        assert_eq!(activity.meta.key(), Activity::key(&run.meta.name, "After"));
+        assert_eq!(
+            updated.status.current_activity.as_ref(),
+            Some(&ObjectRef {
+                kind: ObjectKind::Activity,
+                name: activity.meta.name.clone(),
+                uid: activity.meta.uid,
+            }),
+            "the frame waits on the next step"
+        );
+        assert_eq!(
+            activity.meta.key(),
+            Activity::key(&run.meta.name, &activity.meta.uid)
+        );
         assert_eq!(activity.spec.state, "After");
         assert_eq!(
             activity.spec.input,
@@ -940,10 +891,10 @@ mod tests {
         );
     }
 
-    /// A `Next` leading to a state that already ended could never end, so the frame terminates instead of
-    /// activating states forever.
+    /// A `Next` back to an earlier state is a revisit, not a dead end: the frame activates a fresh step
+    /// whose address is new, so the earlier activation keeps its own identity.
     #[tokio::test]
-    async fn a_run_that_returns_to_a_state_terminates_the_fiber() {
+    async fn a_run_that_returns_to_a_state_activates_it_again() {
         let definition = r#"{"StartAt":"Init","States":{
             "Init":{"Type":"Pass","Next":"After"},
             "After":{"Type":"Pass","Next":"Init"}
@@ -965,20 +916,38 @@ mod tests {
             None,
         );
         let frame = pointed_at(fiber(&run), &after);
-        let deps = seeded(&version, &run, &frame, vec![init, after]).await;
+        let deps = seeded(&version, &run, &frame, vec![init.clone(), after]).await;
 
         let batch = stage(&reconcile(&frame), &deps).await;
 
-        let Object::Fiber(updated) = &batch.events()[0].object else {
-            panic!("the entry carries the Fiber");
+        let events = batch.events();
+        assert_eq!(events.len(), 2, "the pointer and the step it names");
+        let Object::Fiber(updated) = &events[0].object else {
+            panic!("the first entry carries the Fiber");
         };
-        let ExecutionState::Terminated { termination } = &updated.status.state else {
-            panic!("the frame was terminated: {:?}", updated.status.state);
+        let Object::Activity(revisit) = &events[1].object else {
+            panic!("the second entry carries the new Activity");
         };
-        assert!(
-            termination.reason.contains("returns to the state"),
-            "the reason says the run would never end: {}",
-            termination.reason
+        assert_eq!(revisit.spec.state, "Init");
+        assert_eq!(updated.status.state, ExecutionState::Running);
+        assert_ne!(
+            revisit.meta.key(),
+            init.meta.key(),
+            "a revisit is a new activation, not the one that already ran"
+        );
+        assert_eq!(
+            revisit.meta.key(),
+            Activity::key(&run.meta.name, &revisit.meta.uid),
+            "the address is derived from the activation's own uid"
+        );
+        assert_eq!(
+            updated.status.current_activity,
+            Some(ObjectRef {
+                kind: ObjectKind::Activity,
+                name: revisit.meta.name.clone(),
+                uid: revisit.meta.uid,
+            }),
+            "the frame points at the revisit"
         );
     }
 
@@ -1064,7 +1033,7 @@ mod tests {
     async fn a_pinned_version_that_was_recreated_terminates_the_fiber() {
         let version = version("orders", PASS_END);
         let mut run = execution(&version, json!({}));
-        run.spec.flow_version.uid = ObjectUid::new("uid-stale");
+        run.spec.flow_version.uid = uid("uid-stale");
         let frame = fiber(&run);
         let deps = seeded(&version, &run, &frame, Vec::new()).await;
 
@@ -1419,7 +1388,7 @@ mod tests {
             .owner
             .as_mut()
             .expect("the fixture names an owner")
-            .uid = ObjectUid::new("uid-other");
+            .uid = uid("uid-other");
         let mut frame = fiber(&run);
         frame.meta.deletion_timestamp = Some(200);
         let deps = seeded(&version, &run, &frame, vec![foreign]).await;

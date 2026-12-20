@@ -167,14 +167,14 @@ mod tests {
                         ObjectKind::Execution,
                         ObjectName::new(name).expect("the fixture name is valid"),
                     ),
-                    ObjectUid::new(format!("uid-{name}")),
+                    ObjectUid::new(name.bytes().map(u64::from).sum()),
                     100,
                 ),
                 spec: ExecutionSpec {
                     flow_version: ObjectRef {
                         kind: ObjectKind::FlowVersion,
                         name: ObjectName::new("f").expect("the fixture name is valid"),
-                        uid: ObjectUid::new("uid-f"),
+                        uid: ObjectUid::new(1),
                     },
                     input: serde_json::json!({}),
                     stop: None,

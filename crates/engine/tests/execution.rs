@@ -1,6 +1,8 @@
 //! An Execution goes from a request to a row through the whole chain, so these tests drive the engine the
 //! way a caller does — ask, then read — instead of reaching into the runtime.
 
+mod support;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,6 +12,8 @@ use spica_engine::{
     Execution, ExecutionError, ExecutionState, InMemoryLogStream, InMemoryStorage, LogStream,
     Object, ObjectKind, Storage,
 };
+
+use support::ActivityLookup;
 
 /// A Pass that ends the run and passes its input through: an Execution of it hands its input to the
 /// Activity and reads that same input back as the run's output.
@@ -163,7 +167,7 @@ async fn activity_until(
 ) -> Activity {
     for _ in 0..500 {
         if let Some(activity) = engine
-            .get_activity(execution, state)
+            .activity(execution, state)
             .await
             .expect("the read succeeds")
             && done(&activity)
@@ -306,7 +310,7 @@ async fn a_created_execution_names_the_version_it_runs() {
         "orders.v1",
         "without a version, the create pins the one the flow names"
     );
-    assert!(!created.meta.uid.as_str().is_empty(), "a uid was minted");
+    assert!(created.meta.uid.as_u64() > 0, "a uid was minted");
 
     let flow = engine
         .get_flow("orders")
@@ -419,7 +423,7 @@ async fn a_run_hands_its_input_to_the_start_state_and_reads_its_output_back() {
     );
 
     let activity = engine
-        .get_activity("run-1", "Init")
+        .activity("run-1", "Init")
         .await
         .expect("the read succeeds")
         .expect("the run activated its start state");
@@ -527,7 +531,7 @@ async fn a_succeed_state_ends_the_run_with_the_input_passed_through() {
         })
     );
     let activity = engine
-        .get_activity("run-1", "Init")
+        .activity("run-1", "Init")
         .await
         .expect("the read succeeds")
         .expect("the run activated its start state");
@@ -602,7 +606,7 @@ async fn a_run_reaches_a_succeed_state_through_next() {
         })
     );
     let done = engine
-        .get_activity("run-1", "Done")
+        .activity("run-1", "Done")
         .await
         .expect("the read succeeds")
         .expect("the run activated the next state");
@@ -678,7 +682,7 @@ async fn a_run_follows_next_to_the_end() {
         })
     );
     let init = engine
-        .get_activity("run-1", "Init")
+        .activity("run-1", "Init")
         .await
         .expect("the read succeeds")
         .expect("the start state ran");
@@ -687,7 +691,7 @@ async fn a_run_follows_next_to_the_end() {
     };
     assert_eq!(continuation, &Continuation::Next("After".to_string()));
     let after = engine
-        .get_activity("run-1", "After")
+        .activity("run-1", "After")
         .await
         .expect("the read succeeds")
         .expect("the run activated the next state");
@@ -739,7 +743,7 @@ async fn an_assignment_is_in_scope_for_the_states_that_follow() {
         "the frame keeps the variables its states assigned"
     );
     let init = engine
-        .get_activity("run-1", "Init")
+        .activity("run-1", "Init")
         .await
         .expect("the read succeeds")
         .expect("the start state ran");
@@ -751,7 +755,7 @@ async fn an_assignment_is_in_scope_for_the_states_that_follow() {
         Some(&json!("a-memo"))
     );
     let after = engine
-        .get_activity("run-1", "After")
+        .activity("run-1", "After")
         .await
         .expect("the read succeeds")
         .expect("the run activated the next state");
@@ -799,7 +803,7 @@ async fn a_definition_the_engine_cannot_run_terminates_the_run() {
     );
 
     let activity = engine
-        .get_activity("run-1", "Init")
+        .activity("run-1", "Init")
         .await
         .expect("the read succeeds")
         .expect("the run activated its start state");
@@ -856,7 +860,7 @@ async fn a_wait_state_suspends_until_its_deadline_then_continues() {
         })
     );
     let init = engine
-        .get_activity("run-1", "Init")
+        .activity("run-1", "Init")
         .await
         .expect("the read succeeds")
         .expect("the wait ran");
@@ -879,7 +883,7 @@ async fn a_wait_state_suspends_until_its_deadline_then_continues() {
         "the wait completed no earlier than its deadline"
     );
     let after = engine
-        .get_activity("run-1", "After")
+        .activity("run-1", "After")
         .await
         .expect("the read succeeds")
         .expect("the next state ran after the wait");
@@ -918,7 +922,7 @@ async fn a_wait_that_is_already_due_completes_without_suspending() {
             "{definition}"
         );
         let activity = engine
-            .get_activity("run-1", "Init")
+            .activity("run-1", "Init")
             .await
             .expect("the read succeeds")
             .expect("the wait ran");
@@ -958,7 +962,7 @@ async fn cancelling_an_execution_while_it_waits_cancels_its_activity() {
     assert_eq!(cancelled.status.state, ExecutionState::Cancelled);
 
     let activity = engine
-        .get_activity("run-1", "Init")
+        .activity("run-1", "Init")
         .await
         .expect("the read succeeds")
         .expect("the waiting activity stays readable until deletion");
@@ -1021,7 +1025,7 @@ async fn a_restart_rearms_a_waiting_activity_from_its_deadline() {
         })
     );
     let activity = recovered
-        .get_activity("run-1", "Init")
+        .activity("run-1", "Init")
         .await
         .expect("the read succeeds")
         .expect("the replay rebuilt the activity");
@@ -1067,7 +1071,7 @@ async fn a_fail_state_completes_the_run_as_a_failure_with_its_error_and_cause() 
     );
 
     let activity = engine
-        .get_activity("run-1", "Init")
+        .activity("run-1", "Init")
         .await
         .expect("the read succeeds")
         .expect("the run activated its start state");
@@ -1110,7 +1114,7 @@ async fn a_choice_picks_the_first_matching_rule() {
         })
     );
     let init = engine
-        .get_activity("run-1", "Init")
+        .activity("run-1", "Init")
         .await
         .expect("the read succeeds")
         .expect("the run activated its start state");
@@ -1120,7 +1124,7 @@ async fn a_choice_picks_the_first_matching_rule() {
     assert_eq!(continuation, &Continuation::Next("First".to_string()));
     assert!(
         engine
-            .get_activity("run-1", "Second")
+            .activity("run-1", "Second")
             .await
             .expect("the read succeeds")
             .is_none(),
@@ -1155,7 +1159,7 @@ async fn a_matched_rule_assigns_instead_of_the_state() {
         })
     );
     let init = engine
-        .get_activity("run-1", "Init")
+        .activity("run-1", "Init")
         .await
         .expect("the read succeeds")
         .expect("the run activated its start state");
@@ -1229,7 +1233,7 @@ async fn a_choice_with_no_matching_rule_takes_the_default() {
     );
     assert!(
         engine
-            .get_activity("run-1", "Never")
+            .activity("run-1", "Never")
             .await
             .expect("the read succeeds")
             .is_none(),
@@ -1500,7 +1504,7 @@ async fn a_restart_rebuilds_executions_from_the_log() {
     })
     .await;
     let activity = engine
-        .get_activity("run-1", "Init")
+        .activity("run-1", "Init")
         .await
         .expect("the read succeeds")
         .expect("the run activated its start state");
@@ -1525,7 +1529,7 @@ async fn a_restart_rebuilds_executions_from_the_log() {
         .expect("the replay rebuilt the execution");
     assert_eq!(run, completed, "the row survived the restart unchanged");
     let rebuilt = recovered
-        .get_activity("run-1", "Init")
+        .activity("run-1", "Init")
         .await
         .expect("the read succeeds")
         .expect("the replay rebuilt the activity");
@@ -1575,7 +1579,7 @@ async fn deleting_an_execution_removes_it_and_its_activity() {
     execution_gone(&engine, "run-1").await;
     assert!(
         engine
-            .get_activity("run-1", "Init")
+            .activity("run-1", "Init")
             .await
             .expect("the read succeeds")
             .is_none(),

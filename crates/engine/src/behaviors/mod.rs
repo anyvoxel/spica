@@ -5,6 +5,7 @@ pub(crate) mod activity;
 pub(crate) mod execution;
 pub(crate) mod fiber;
 pub(crate) mod flow;
+pub(crate) mod machine;
 pub(crate) mod states;
 
 pub use self::activity::ActivityTaskDispatcher;

@@ -15,10 +15,35 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
 use spica_engine::{
     Activity, Batch, Engine, EngineBuilder, Execution, ExecutionError, Fiber, Flow, FlowVersion,
-    LogStream, ObjectKey, Storage, Txn,
+    LogStream, ObjectKey, ObjectKind, Storage, Txn,
 };
 use spica_logstream_rocksdb::RocksDbLogStream;
 use spica_storage_rocksdb::RocksDbStorage;
+
+/// Test-side lookup of an Activity by the state it ran: an address carries a uid, so a test scans the run's
+/// rows instead of deriving one. A loop can activate a state twice; the latest activation is the current one.
+pub trait ActivityLookup {
+    async fn activity(
+        &self,
+        execution: &str,
+        state: &str,
+    ) -> Result<Option<Activity>, ExecutionError>;
+}
+
+impl ActivityLookup for Engine {
+    async fn activity(
+        &self,
+        execution: &str,
+        state: &str,
+    ) -> Result<Option<Activity>, ExecutionError> {
+        Ok(self
+            .list_activities(execution)
+            .await?
+            .into_iter()
+            .filter(|activity| activity.spec.state == state)
+            .max_by_key(|activity| activity.meta.uid.as_u64()))
+    }
+}
 
 /// The three moments a batch passes through on its way to the projection. A crash between any two of them
 /// is a different question about the same invariant: what the engine may assume after it restarts.
@@ -36,7 +61,11 @@ pub enum Point {
 /// occurrence to stop on, counted from registration so a test can name "the completion, not the creation".
 struct Hold {
     point: Point,
+    /// A batch naming this exact address.
     key: Option<ObjectKey>,
+    /// A batch naming any object of this kind. A test that targets an Activity before its uid exists cannot
+    /// name its address, and the kind plus the occurrence count is what it knows instead.
+    kind: Option<ObjectKind>,
     nth: usize,
     seen: usize,
 }
@@ -115,6 +144,23 @@ impl Gate {
             .push(Hold {
                 point,
                 key,
+                kind: None,
+                nth,
+                seen: 0,
+            });
+    }
+
+    /// Stop a task the `nth` time `point` is reached by a batch naming any object of `kind`, counted from
+    /// now. This is what targets an object whose address is only known once it exists.
+    pub fn hold_kind(&self, point: Point, kind: ObjectKind, nth: usize) {
+        assert!(nth > 0, "occurrences count from one");
+        self.holds
+            .lock()
+            .expect("the gate is never poisoned")
+            .push(Hold {
+                point,
+                key: None,
+                kind: Some(kind),
                 nth,
                 seen: 0,
             });
@@ -150,7 +196,12 @@ impl Gate {
             let mut holds = self.holds.lock().expect("the gate is never poisoned");
             let mut matched = None;
             for hold in holds.iter_mut() {
-                if hold.point != point || !hold.key.as_ref().is_none_or(|key| keys.contains(key)) {
+                let names_it = match (&hold.key, hold.kind) {
+                    (Some(key), _) => keys.contains(key),
+                    (None, Some(kind)) => keys.iter().any(|key| key.kind == kind),
+                    (None, None) => true,
+                };
+                if hold.point != point || !names_it {
                     continue;
                 }
                 hold.seen += 1;
@@ -272,6 +323,10 @@ impl Storage for PausingStorage {
 
     async fn cursor(&self) -> Result<u64, ExecutionError> {
         self.inner.cursor().await
+    }
+
+    async fn last_uid(&self) -> Result<u64, ExecutionError> {
+        self.inner.last_uid().await
     }
 
     fn begin(&self) -> Box<dyn Txn> {
@@ -403,6 +458,10 @@ impl Txn for PausingTxn {
     fn set_cursor(&mut self, position: u64) {
         self.position = Some(position);
         self.inner.get_mut().set_cursor(position);
+    }
+
+    fn set_uid_if_higher(&mut self, uid: u64) {
+        self.inner.get_mut().set_uid_if_higher(uid);
     }
 
     fn into_batch(self: Box<Self>) -> Batch {

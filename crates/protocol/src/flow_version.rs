@@ -72,7 +72,7 @@ mod tests {
         let name = ObjectName::new(flow).expect("the name is valid");
         let meta = ObjectMeta::new(
             FlowVersion::key(&name, version),
-            ObjectUid::new(format!("uid-{flow}-{version}")),
+            ObjectUid::new(version),
             100,
         );
         FlowVersion::new(meta, version, "{}")

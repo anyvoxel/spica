@@ -26,6 +26,8 @@ const ACTIVITIES: &str = "activities";
 const META: &str = "meta";
 const FORMAT_VERSION_KEY: &[u8] = b"format_version";
 const CURSOR_KEY: &[u8] = b"cursor";
+/// The highest uid folded, so a restart resumes minting above everything already named.
+const LAST_UID_KEY: &[u8] = b"last_uid";
 /// Bumped whenever an existing directory would be misread by the code that opens it.
 ///
 /// Format 2 added the `fibers` column family and moved the run's variables onto its frame. Format 3
@@ -113,6 +115,19 @@ impl RocksDbStorage {
         };
         Ok(u64::from_be_bytes(bytes.as_slice().try_into().map_err(
             |_| ExecutionError::Storage("the cursor is not a position".to_string()),
+        )?))
+    }
+
+    fn read_last_uid(&self) -> Result<u64, ExecutionError> {
+        let uid = self
+            .db
+            .get_cf(self.cf(META), LAST_UID_KEY)
+            .map_err(|error| ExecutionError::Storage(format!("reading the last uid: {error}")))?;
+        let Some(bytes) = uid else {
+            return Ok(0);
+        };
+        Ok(u64::from_be_bytes(bytes.as_slice().try_into().map_err(
+            |_| ExecutionError::Storage("the last uid is not a number".to_string()),
         )?))
     }
 
@@ -210,6 +225,10 @@ impl Storage for RocksDbStorage {
         self.read_cursor()
     }
 
+    async fn last_uid(&self) -> Result<u64, ExecutionError> {
+        self.read_last_uid()
+    }
+
     fn begin(&self) -> Box<dyn Txn> {
         // The cursor is read up front because a transaction that never moves it still commits it; defaulting
         // to 0 after a failed read would rewind the projection. The fault turns into a failed commit instead.
@@ -221,9 +240,17 @@ impl Storage for RocksDbStorage {
                 0
             }
         };
+        let uid = match self.read_last_uid() {
+            Ok(uid) => uid,
+            Err(error) => {
+                fault.get_or_insert_with(|| error.to_string());
+                0
+            }
+        };
         Box::new(RocksDbTxn {
             db: Arc::clone(&self.db),
             position,
+            uid,
             staged_flows: BTreeMap::new(),
             staged_flow_versions: BTreeMap::new(),
             staged_executions: BTreeMap::new(),
@@ -243,6 +270,7 @@ impl Storage for RocksDbStorage {
 struct RocksDbTxn {
     db: Arc<DB>,
     position: u64,
+    uid: u64,
     /// `Some` is a create or an update, `None` a removal: the log needs to know which of the two a staged
     /// key holds before the session commits.
     staged_flows: BTreeMap<ObjectKey, Option<Flow>>,
@@ -592,6 +620,10 @@ impl Txn for RocksDbTxn {
         self.position = position;
     }
 
+    fn set_uid_if_higher(&mut self, uid: u64) {
+        self.uid = self.uid.max(uid);
+    }
+
     fn into_batch(self: Box<Self>) -> Batch {
         Batch::new(self.events)
     }
@@ -618,6 +650,7 @@ impl Txn for RocksDbTxn {
         let staged = std::mem::take(&mut txn.staged_activities);
         txn.fold_into_batch(&mut batch, ACTIVITIES, staged)?;
         batch.put_cf(txn.cf(META), CURSOR_KEY, txn.position.to_be_bytes());
+        batch.put_cf(txn.cf(META), LAST_UID_KEY, txn.uid.to_be_bytes());
         // Deliberately not synced: the log is the truth and an entry that reached disk will be replayed, so a
         // crash that loses this batch loses only the cursor with it — the two can never diverge because they
         // land in one atomic write.
@@ -645,14 +678,14 @@ mod tests {
         )
     }
 
-    fn execution(name: &str, uid: &str) -> Execution {
+    fn execution(name: &str, uid: u64) -> Execution {
         Execution {
             meta: ObjectMeta::new(key(name), ObjectUid::new(uid), 100),
             spec: ExecutionSpec {
                 flow_version: ObjectRef {
                     kind: ObjectKind::FlowVersion,
                     name: ObjectName::new("f").expect("the fixture name is valid"),
-                    uid: ObjectUid::new("uid-f"),
+                    uid: ObjectUid::new(2),
                 },
                 input: json!({}),
                 stop: None,
@@ -664,17 +697,15 @@ mod tests {
     }
 
     fn activity(execution: &Execution, state: &str) -> Activity {
+        let uid = ObjectUid::new(execution.meta.uid.as_u64() + 1);
         Activity {
-            meta: ObjectMeta::new(
-                Activity::key(&execution.meta.name, state),
-                ObjectUid::new(format!("uid-{}-{state}", execution.meta.uid)),
-                100,
-            )
-            .with_owner(ObjectRef {
-                kind: ObjectKind::Execution,
-                name: execution.meta.name.clone(),
-                uid: execution.meta.uid.clone(),
-            }),
+            meta: ObjectMeta::new(Activity::key(&execution.meta.name, &uid), uid, 100).with_owner(
+                ObjectRef {
+                    kind: ObjectKind::Execution,
+                    name: execution.meta.name.clone(),
+                    uid: execution.meta.uid,
+                },
+            ),
             spec: ActivitySpec {
                 state: state.to_string(),
                 input: json!({}),
@@ -712,8 +743,8 @@ mod tests {
     /// A deletion is one entry and one removal: the log records what left, and the row is gone.
     #[tokio::test]
     async fn a_delete_removes_the_row_and_records_a_deleted_entry() {
-        let (_dir, storage) = seeded(vec![execution("run-1", "uid-1")]).await;
-        let row = execution("run-1", "uid-1");
+        let (_dir, storage) = seeded(vec![execution("run-1", 1)]).await;
+        let row = execution("run-1", 1);
 
         let mut txn = storage.begin();
         txn.delete_execution(row.clone());
@@ -724,7 +755,7 @@ mod tests {
         );
 
         let mut txn = storage.begin();
-        txn.delete_execution(execution("run-1", "uid-1"));
+        txn.delete_execution(execution("run-1", 1));
         txn.commit().await.expect("the write succeeds");
         assert_eq!(read(&storage, "run-1").await, None, "the row is gone");
     }
@@ -732,13 +763,13 @@ mod tests {
     /// A write computed from a row that has since been removed must not bring it back: the delete wins.
     #[tokio::test]
     async fn an_update_after_the_delete_is_dropped() {
-        let (_dir, storage) = seeded(vec![execution("run-1", "uid-1")]).await;
+        let (_dir, storage) = seeded(vec![execution("run-1", 1)]).await;
         let mut txn = storage.begin();
-        txn.delete_execution(execution("run-1", "uid-1"));
+        txn.delete_execution(execution("run-1", 1));
         txn.commit().await.expect("the write succeeds");
 
         let mut txn = storage.begin();
-        txn.update_execution(execution("run-1", "uid-1"));
+        txn.update_execution(execution("run-1", 1));
         assert!(
             txn.into_batch().events().is_empty(),
             "an update on a removed row stages nothing"
@@ -748,18 +779,18 @@ mod tests {
     /// The uid is what tells one incarnation from the next: a write naming the old one lands nowhere.
     #[tokio::test]
     async fn a_write_for_another_incarnation_is_dropped() {
-        let (_dir, storage) = seeded(vec![execution("run-1", "uid-1")]).await;
+        let (_dir, storage) = seeded(vec![execution("run-1", 1)]).await;
 
         let mut txn = storage.begin();
-        txn.update_execution(execution("run-1", "uid-old"));
-        txn.delete_execution(execution("run-1", "uid-old"));
+        txn.update_execution(execution("run-1", 99));
+        txn.delete_execution(execution("run-1", 99));
         assert!(
             txn.into_batch().events().is_empty(),
             "neither the update nor the delete names the row that is there"
         );
         assert_eq!(
             read(&storage, "run-1").await.map(|row| row.meta.uid),
-            Some(ObjectUid::new("uid-1")),
+            Some(ObjectUid::new(1)),
             "the row that is there is untouched"
         );
     }
@@ -767,13 +798,13 @@ mod tests {
     /// A delete for a row that is already gone is a no-op, not a tombstone for nothing.
     #[tokio::test]
     async fn a_second_delete_is_dropped() {
-        let (_dir, storage) = seeded(vec![execution("run-1", "uid-1")]).await;
+        let (_dir, storage) = seeded(vec![execution("run-1", 1)]).await;
         let mut txn = storage.begin();
-        txn.delete_execution(execution("run-1", "uid-1"));
+        txn.delete_execution(execution("run-1", 1));
         txn.commit().await.expect("the write succeeds");
 
         let mut txn = storage.begin();
-        txn.delete_execution(execution("run-1", "uid-1"));
+        txn.delete_execution(execution("run-1", 1));
         assert!(txn.into_batch().events().is_empty());
     }
 
@@ -781,15 +812,15 @@ mod tests {
     /// not clear it — while the rest of that update still lands.
     #[tokio::test]
     async fn an_update_cannot_clear_the_deletion_timestamp() {
-        let (_dir, storage) = seeded(vec![execution("run-1", "uid-1")]).await;
+        let (_dir, storage) = seeded(vec![execution("run-1", 1)]).await;
 
-        let mut marked = execution("run-1", "uid-1");
+        let mut marked = execution("run-1", 1);
         marked.meta.deletion_timestamp = Some(200);
         let mut txn = storage.begin();
         txn.update_execution(marked);
         txn.commit().await.expect("the write succeeds");
 
-        let mut stale = execution("run-1", "uid-1");
+        let mut stale = execution("run-1", 1);
         stale.meta.generation = 2;
         let mut txn = storage.begin();
         txn.update_execution(stale);
@@ -804,8 +835,8 @@ mod tests {
     /// a staged create is visible before the commit.
     #[tokio::test]
     async fn listing_activities_sees_the_transactions_own_writes() {
-        let (_dir, storage) = seeded(vec![execution("run-1", "uid-1")]).await;
-        let run = execution("run-1", "uid-1");
+        let (_dir, storage) = seeded(vec![execution("run-1", 1)]).await;
+        let run = execution("run-1", 1);
         let init = activity(&run, "Init");
         let mut txn = storage.begin();
         txn.create_activity(init.clone());
@@ -831,7 +862,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("a temporary directory is available");
         let storage = RocksDbStorage::open(dir.path()).expect("the projection opens");
         let mut txn = storage.begin();
-        txn.create_execution(execution("run-1", "uid-1"));
+        txn.create_execution(execution("run-1", 1));
         txn.set_cursor(7);
         txn.commit().await.expect("the write succeeds");
         drop(storage);
@@ -839,7 +870,7 @@ mod tests {
         let storage = RocksDbStorage::open(dir.path()).expect("the projection reopens");
         assert_eq!(
             read(&storage, "run-1").await,
-            Some(execution("run-1", "uid-1")),
+            Some(execution("run-1", 1)),
             "the row is there"
         );
         assert_eq!(storage.cursor().await.expect("the read succeeds"), 7);

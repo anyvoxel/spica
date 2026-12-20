@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::execution::ExecutionState;
-use crate::object::{ObjectKey, ObjectKind, ObjectMeta, ObjectName, ObjectRef};
+use crate::object::{ObjectKey, ObjectKind, ObjectMeta, ObjectName, ObjectRef, ObjectUid};
 use crate::stop::StopCause;
 
 /// One control-flow frame of one Execution (§5.2).
@@ -71,6 +71,17 @@ impl Fiber {
     pub fn key(execution: &ObjectName) -> ObjectKey {
         ObjectKey::new(ObjectKind::Fiber, execution.clone())
     }
+
+    /// A frame opened inside `execution` by a Map or Parallel state: `{execution}.{uid}`.
+    ///
+    /// The frame's place in the tree lives in its owner reference, not in its name: nesting depth cannot
+    /// make the address longer, and a parent is free to be recreated without invalidating the name.
+    pub fn child_key(execution: &ObjectName, uid: &ObjectUid) -> ObjectKey {
+        ObjectKey::new(
+            ObjectKind::Fiber,
+            ObjectName::derived(format!("{execution}.{uid}")),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -99,7 +110,7 @@ mod tests {
         let spec = FiberSpec::root(ObjectRef {
             kind: ObjectKind::Execution,
             name: ObjectName::new("run-1").expect("the fixture name is valid"),
-            uid: ObjectUid::new("uid-run-1"),
+            uid: ObjectUid::new(1),
         });
 
         assert_eq!(spec.scope_path, "/root");

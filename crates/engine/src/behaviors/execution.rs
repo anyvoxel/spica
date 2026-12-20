@@ -145,7 +145,7 @@ impl Task for CreateExecution {
                 flow_version: ObjectRef {
                     kind: ObjectKind::FlowVersion,
                     name: flow_version.meta.name.clone(),
-                    uid: flow_version.meta.uid.clone(),
+                    uid: flow_version.meta.uid,
                 },
                 input: self.input.clone(),
                 stop: None,
@@ -339,7 +339,7 @@ impl ExecutionReconciler {
         let execution_ref = ObjectRef {
             kind: ObjectKind::Execution,
             name: execution.meta.name.clone(),
-            uid: execution.meta.uid.clone(),
+            uid: execution.meta.uid,
         };
         info!(execution = %self.key, "opened the root fiber");
         let (uid, now) = (ctx.next_uid(), ctx.now());
@@ -497,6 +497,14 @@ mod tests {
         ObjectName::new(name).expect("the fixture name is valid")
     }
 
+    /// A stable uid for a fixture name: distinct fixtures need distinct incarnations, and the tests never
+    /// care what the number is.
+    fn uid(value: &str) -> ObjectUid {
+        ObjectUid::new(value.bytes().fold(0, |hash: u64, byte| {
+            hash.wrapping_mul(31).wrapping_add(u64::from(byte))
+        }))
+    }
+
     fn execution_key(name: &str) -> ObjectKey {
         ObjectKey::new(ObjectKind::Execution, flow_name(name))
     }
@@ -507,13 +515,13 @@ mod tests {
         FlowVersion::new(
             ObjectMeta::new(
                 FlowVersion::key(&flow, number),
-                ObjectUid::new(format!("uid-{flow}.v{number}")),
+                uid(&format!("uid-{flow}.v{number}")),
                 now,
             )
             .with_owner(ObjectRef {
                 kind: ObjectKind::Flow,
                 name: flow.clone(),
-                uid: ObjectUid::new(format!("uid-{flow}")),
+                uid: uid(&format!("uid-{flow}")),
             }),
             number,
             definition,
@@ -526,16 +534,12 @@ mod tests {
 
     fn execution(name: &str, version: &FlowVersion, input: Value, now: i64) -> Execution {
         Execution {
-            meta: ObjectMeta::new(
-                execution_key(name),
-                ObjectUid::new(format!("uid-{name}")),
-                now,
-            ),
+            meta: ObjectMeta::new(execution_key(name), uid(&format!("uid-{name}")), now),
             spec: ExecutionSpec {
                 flow_version: ObjectRef {
                     kind: ObjectKind::FlowVersion,
                     name: version.meta.name.clone(),
-                    uid: version.meta.uid.clone(),
+                    uid: version.meta.uid,
                 },
                 input,
                 stop: None,
@@ -551,12 +555,12 @@ mod tests {
         let owner = ObjectRef {
             kind: ObjectKind::Execution,
             name: run.meta.name.clone(),
-            uid: run.meta.uid.clone(),
+            uid: run.meta.uid,
         };
         Fiber {
             meta: ObjectMeta::new(
                 Fiber::key(&run.meta.name),
-                ObjectUid::new(format!("uid-fiber-{}", run.meta.name)),
+                uid(&format!("uid-fiber-{}", run.meta.name)),
                 run.meta.created_at,
             )
             .with_owner(owner.clone()),
@@ -798,8 +802,8 @@ mod tests {
         assert_eq!(fiber.spec.execution.name, run.meta.name);
         assert_eq!(fiber.spec.execution.uid, run.meta.uid);
         assert_eq!(
-            fiber.meta.owner.as_ref().map(|owner| owner.uid.clone()),
-            Some(run.meta.uid.clone()),
+            fiber.meta.owner.as_ref().map(|owner| owner.uid),
+            Some(run.meta.uid),
             "the frame belongs to the run that opened it"
         );
         assert_eq!(fiber.status.state, ExecutionState::Running);
@@ -1232,16 +1236,17 @@ mod tests {
         let (queue, jobs) = queue();
         let version = version("orders", 1, 100);
         let run = execution("run-1", &version, json!({}), 100);
+        let activity_uid = uid("uid-run-1-Init");
         let activity = Activity {
             meta: ObjectMeta::new(
-                Activity::key(&run.meta.name, "Init"),
-                ObjectUid::new("uid-run-1-Init"),
+                Activity::key(&run.meta.name, &activity_uid),
+                activity_uid,
                 100,
             )
             .with_owner(ObjectRef {
                 kind: ObjectKind::Execution,
                 name: run.meta.name.clone(),
-                uid: run.meta.uid.clone(),
+                uid: run.meta.uid,
             }),
             spec: ActivitySpec {
                 state: "Init".to_string(),

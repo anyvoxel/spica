@@ -87,11 +87,7 @@ mod tests {
     fn published() -> FlowVersion {
         let name = ObjectName::new("orders").expect("the fixture name is valid");
         FlowVersion::new(
-            ObjectMeta::new(
-                FlowVersion::key(&name, 1),
-                ObjectUid::new("uid-orders-v1"),
-                100,
-            ),
+            ObjectMeta::new(FlowVersion::key(&name, 1), ObjectUid::new(1), 100),
             1,
             "{}".to_string(),
         )

@@ -20,7 +20,7 @@ pub(crate) mod task;
 pub(crate) mod worker;
 
 pub use self::ctx::ReconcileCtx;
-pub use self::deps::{Clock, Deps, IdGenerator, SystemClock, UuidIdGenerator};
+pub use self::deps::{Clock, Deps, IdGenerator, SequenceIdGenerator, SystemClock};
 pub use self::dispatch::TaskDispatcher;
 pub use self::enqueuer::Enqueuer;
 pub use self::reply::Reply;

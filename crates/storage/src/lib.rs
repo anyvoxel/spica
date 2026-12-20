@@ -49,6 +49,13 @@ pub trait Storage: Send + Sync {
     /// cursor that ran ahead of what was folded would skip those entries forever.
     async fn cursor(&self) -> Result<u64, ExecutionError>;
 
+    /// The highest uid folded into these rows; 0 while none has been.
+    ///
+    /// It is a projection of the log, like the cursor: a restart seeds its generator from here so a name
+    /// that was used before it stopped is never minted again. Persisting it is not the allocator's job —
+    /// every entry carries the uid it created, so folding an entry is what moves this value.
+    async fn last_uid(&self) -> Result<u64, ExecutionError>;
+
     /// Open a transaction. What it stages is readable to whoever holds it, and reaches everyone else only
     /// once it commits — which is what makes one batch's effect all-or-nothing.
     fn begin(&self) -> Box<dyn Txn>;
@@ -156,6 +163,12 @@ pub trait Txn: Send {
     /// Only the applier calls this: how far the projection has been caught up is the applier's own
     /// bookkeeping, and a reconcile stages rows without ever deciding where the projection has got to.
     fn set_cursor(&mut self, position: u64);
+
+    /// Raise the highest uid this batch folds to `uid`; never lowers it. Batches can commit out of the
+    /// order their uids were minted in, so the fold takes a maximum rather than the last value it saw.
+    ///
+    /// Only the applier calls this: a reconcile mints uids, but it is the entry that makes them durable.
+    fn set_uid_if_higher(&mut self, uid: u64);
 
     /// The events staged so far, in the order they were staged.
     fn into_batch(self: Box<Self>) -> Batch;

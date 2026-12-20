@@ -103,25 +103,26 @@ impl fmt::Display for ObjectName {
 
 /// An engine-minted identifier for one incarnation of an object.
 ///
-/// Opaque on purpose: a uid is never chosen or parsed by a caller. Its separate type is what keeps it
-/// from being swapped with an [`ObjectName`] — both are strings, but one is an incarnation, not an
-/// address.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct ObjectUid(String);
+/// A monotonically increasing counter, not a random value: it is also the suffix of the names the engine
+/// derives for Activities and child frames, and a restart must be able to tell that the counter has
+/// already been used. Only uniqueness is relied on — never the numeric order — and only within one
+/// engine's projection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ObjectUid(u64);
 
 impl ObjectUid {
-    pub fn new(uid: impl Into<String>) -> Self {
-        Self(uid.into())
+    pub fn new(uid: u64) -> Self {
+        Self(uid)
     }
 
-    pub fn as_str(&self) -> &str {
-        &self.0
+    pub fn as_u64(self) -> u64 {
+        self.0
     }
 }
 
 impl fmt::Display for ObjectUid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        write!(f, "{}", self.0)
     }
 }
 
@@ -316,7 +317,7 @@ mod tests {
                 ObjectKind::Flow,
                 ObjectName::new("flow-a").expect("the name is valid"),
             ),
-            ObjectUid::new("uid-1"),
+            ObjectUid::new(1),
             now,
         )
     }
@@ -416,7 +417,7 @@ mod tests {
         assert_eq!(meta.namespace, DEFAULT_NAMESPACE);
         assert_eq!(meta.kind, ObjectKind::Flow);
         assert_eq!(meta.name.as_str(), "flow-a");
-        assert_eq!(meta.uid.as_str(), "uid-1");
+        assert_eq!(meta.uid.as_u64(), 1);
         assert_eq!(meta.created_at, 100);
         assert_eq!(meta.updated_at, 100);
         assert_eq!(meta.generation, 1);
@@ -430,7 +431,7 @@ mod tests {
             ObjectKind::Flow,
             ObjectName::new("flow-a").expect("the name is valid"),
         );
-        let meta = ObjectMeta::new(key.clone(), ObjectUid::new("uid-1"), 100);
+        let meta = ObjectMeta::new(key.clone(), ObjectUid::new(1), 100);
 
         assert_eq!(meta.key(), key);
         assert_eq!(meta.key().to_string(), "default/default/Flow/flow-a");
@@ -441,12 +442,12 @@ mod tests {
         let owner = ObjectRef {
             kind: ObjectKind::Flow,
             name: ObjectName::new("order").expect("the name is valid"),
-            uid: ObjectUid::new("uid-9"),
+            uid: ObjectUid::new(9),
         };
 
         let meta = flow_meta(100).with_owner(owner.clone());
 
         assert_eq!(meta.owner, Some(owner.clone()));
-        assert_eq!(owner.to_string(), "Flow/order/uid-9");
+        assert_eq!(owner.to_string(), "Flow/order/9");
     }
 }

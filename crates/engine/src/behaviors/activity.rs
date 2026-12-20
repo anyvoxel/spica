@@ -1,5 +1,4 @@
 use async_trait::async_trait;
-use spica_asl::StateMachine;
 use tracing::{debug, info};
 
 use spica_protocol::{
@@ -7,6 +6,7 @@ use spica_protocol::{
     Termination,
 };
 
+use super::machine::{self, MachineError};
 use super::states;
 use crate::error::ExecutionError;
 use crate::request::Request;
@@ -128,58 +128,16 @@ impl Task for ActivityReconciler {
             debug!(activity = %self.key, fiber = %fiber_key, "the occupying fiber is being deleted");
             return Ok(());
         }
-        let execution_key =
-            ObjectKey::new(fiber.spec.execution.kind, fiber.spec.execution.name.clone());
-        let Some(execution) = ctx.txn().get_execution(&execution_key).await? else {
-            return states::terminate_inconsistent(
-                ctx,
-                activity,
-                format!("the execution {execution_key} no longer exists"),
-            );
-        };
-        if execution.meta.uid != fiber.spec.execution.uid {
-            return states::terminate_inconsistent(
-                ctx,
-                activity,
-                format!(
-                    "the execution {execution_key} was recreated after this activity was activated"
-                ),
-            );
-        }
-        if execution.meta.deletion_timestamp.is_some() {
-            // The run is being deleted, so running the step would write an outcome nobody will read — and
-            // the run's own mark is about to reach this Activity as well.
-            debug!(activity = %self.key, execution = %execution_key, "the owning execution is being deleted");
-            return Ok(());
-        }
-        let version_key = ObjectKey::new(
-            execution.spec.flow_version.kind,
-            execution.spec.flow_version.name.clone(),
-        );
-        let Some(version) = ctx.txn().get_flow_version(&version_key).await? else {
-            return states::terminate_inconsistent(
-                ctx,
-                activity,
-                format!("the pinned version {version_key} no longer exists"),
-            );
-        };
-        if version.meta.uid != execution.spec.flow_version.uid {
-            return states::terminate_inconsistent(
-                ctx,
-                activity,
-                format!(
-                    "the pinned version {version_key} was recreated after this run was pinned to it"
-                ),
-            );
-        }
-        let machine: StateMachine = match serde_json::from_str(&version.spec.definition) {
-            Ok(machine) => machine,
-            Err(error) => {
-                return states::terminate_inconsistent(
-                    ctx,
-                    activity,
-                    format!("the definition of {version_key} is not a state machine: {error}"),
-                );
+        let machine = match machine::resolve_machine(ctx, &fiber).await {
+            Ok(Some(machine)) => machine,
+            // An owner on the chain is leaving: its mark is about to reach this Activity as well.
+            Ok(None) => {
+                debug!(activity = %self.key, "an owner of the activity is being deleted");
+                return Ok(());
+            }
+            Err(MachineError::Storage(error)) => return Err(error),
+            Err(MachineError::Inconsistent(reason)) => {
+                return states::terminate_inconsistent(ctx, activity, reason);
             }
         };
         let Some(state) = machine.states.get(&activity.spec.state) else {
@@ -323,16 +281,13 @@ mod tests {
     fn version(flow: &str, definition: &str) -> FlowVersion {
         let flow = name(flow);
         FlowVersion::new(
-            ObjectMeta::new(
-                FlowVersion::key(&flow, 1),
-                ObjectUid::new(format!("uid-{flow}.v1")),
-                100,
-            )
-            .with_owner(ObjectRef {
-                kind: ObjectKind::Flow,
-                name: flow.clone(),
-                uid: ObjectUid::new(format!("uid-{flow}")),
-            }),
+            ObjectMeta::new(FlowVersion::key(&flow, 1), ObjectUid::new(1), 100).with_owner(
+                ObjectRef {
+                    kind: ObjectKind::Flow,
+                    name: flow.clone(),
+                    uid: ObjectUid::new(2),
+                },
+            ),
             1,
             definition,
         )
@@ -342,14 +297,14 @@ mod tests {
         Execution {
             meta: ObjectMeta::new(
                 ObjectKey::new(ObjectKind::Execution, name("run-1")),
-                ObjectUid::new("uid-run-1"),
+                ObjectUid::new(3),
                 100,
             ),
             spec: ExecutionSpec {
                 flow_version: ObjectRef {
                     kind: ObjectKind::FlowVersion,
                     name: version.meta.name.clone(),
-                    uid: version.meta.uid.clone(),
+                    uid: version.meta.uid,
                 },
                 input,
                 stop: None,
@@ -365,15 +320,11 @@ mod tests {
         let owner = ObjectRef {
             kind: ObjectKind::Execution,
             name: execution.meta.name.clone(),
-            uid: execution.meta.uid.clone(),
+            uid: execution.meta.uid,
         };
         Fiber {
-            meta: ObjectMeta::new(
-                Fiber::key(&execution.meta.name),
-                ObjectUid::new("uid-fiber-run-1"),
-                100,
-            )
-            .with_owner(owner.clone()),
+            meta: ObjectMeta::new(Fiber::key(&execution.meta.name), ObjectUid::new(4), 100)
+                .with_owner(owner.clone()),
             spec: FiberSpec::root(owner),
             status: FiberStatus {
                 state: ExecutionState::Running,
@@ -384,17 +335,15 @@ mod tests {
     }
 
     fn activity(execution: &Execution, frame: &Fiber, state: &str) -> Activity {
+        let uid = ObjectUid::new(5);
         Activity {
-            meta: ObjectMeta::new(
-                Activity::key(&execution.meta.name, state),
-                ObjectUid::new(format!("uid-run-1-{state}")),
-                100,
-            )
-            .with_owner(ObjectRef {
-                kind: ObjectKind::Fiber,
-                name: Fiber::key(&execution.meta.name).name,
-                uid: frame.meta.uid.clone(),
-            }),
+            meta: ObjectMeta::new(Activity::key(&execution.meta.name, &uid), uid, 100).with_owner(
+                ObjectRef {
+                    kind: ObjectKind::Fiber,
+                    name: Fiber::key(&execution.meta.name).name,
+                    uid: frame.meta.uid,
+                },
+            ),
             spec: ActivitySpec {
                 state: state.to_string(),
                 input: execution.spec.input.clone(),

@@ -118,6 +118,14 @@ impl EventApplier {
                 }
             }
         }
+        if let Some(uid) = batch
+            .events()
+            .iter()
+            .map(|event| event.object.meta().uid.as_u64())
+            .max()
+        {
+            txn.set_uid_if_higher(uid);
+        }
         txn.set_cursor(position);
         txn.commit().await?;
         self.cursor = position;

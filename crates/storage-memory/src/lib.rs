@@ -27,6 +27,7 @@ pub struct InMemoryStorage {
     fibers: Arc<Mutex<BTreeMap<ObjectKey, Fiber>>>,
     activities: Arc<Mutex<BTreeMap<ObjectKey, Activity>>>,
     cursor: Arc<Mutex<u64>>,
+    last_uid: Arc<Mutex<u64>>,
 }
 
 #[async_trait]
@@ -136,6 +137,13 @@ impl Storage for InMemoryStorage {
             .expect("the cursor lock is never poisoned"))
     }
 
+    async fn last_uid(&self) -> Result<u64, ExecutionError> {
+        Ok(*self
+            .last_uid
+            .lock()
+            .expect("the uid lock is never poisoned"))
+    }
+
     fn begin(&self) -> Box<dyn Txn> {
         Box::new(InMemoryTxn {
             flows: Arc::clone(&self.flows),
@@ -144,10 +152,15 @@ impl Storage for InMemoryStorage {
             fibers: Arc::clone(&self.fibers),
             activities: Arc::clone(&self.activities),
             cursor: Arc::clone(&self.cursor),
+            last_uid: Arc::clone(&self.last_uid),
             position: *self
                 .cursor
                 .lock()
                 .expect("the cursor lock is never poisoned"),
+            uid: *self
+                .last_uid
+                .lock()
+                .expect("the uid lock is never poisoned"),
             staged_flows: BTreeMap::new(),
             staged_flow_versions: BTreeMap::new(),
             staged_executions: BTreeMap::new(),
@@ -194,7 +207,9 @@ struct InMemoryTxn {
     fibers: Arc<Mutex<BTreeMap<ObjectKey, Fiber>>>,
     activities: Arc<Mutex<BTreeMap<ObjectKey, Activity>>>,
     cursor: Arc<Mutex<u64>>,
+    last_uid: Arc<Mutex<u64>>,
     position: u64,
+    uid: u64,
     /// `Some` is a create or an update, `None` a removal: the log needs to know which of the two a staged
     /// key holds before the session commits.
     staged_flows: BTreeMap<ObjectKey, Option<Flow>>,
@@ -474,6 +489,10 @@ impl Txn for InMemoryTxn {
         self.position = position;
     }
 
+    fn set_uid_if_higher(&mut self, uid: u64) {
+        self.uid = self.uid.max(uid);
+    }
+
     fn into_batch(self: Box<Self>) -> Batch {
         Batch::new(self.events)
     }
@@ -486,7 +505,9 @@ impl Txn for InMemoryTxn {
             fibers,
             activities,
             cursor,
+            last_uid,
             position,
+            uid,
             staged_flows,
             staged_flow_versions,
             staged_executions,
@@ -515,6 +536,8 @@ impl Txn for InMemoryTxn {
         fold(&mut fibers, staged_fibers);
         fold(&mut activities, staged_activities);
         *cursor.lock().expect("the cursor lock is never poisoned") = position;
+        let mut last_uid = last_uid.lock().expect("the uid lock is never poisoned");
+        *last_uid = (*last_uid).max(uid);
         Ok(())
     }
 }
@@ -551,14 +574,14 @@ mod tests {
         )
     }
 
-    fn execution(name: &str, uid: &str) -> Execution {
+    fn execution(name: &str, uid: u64) -> Execution {
         Execution {
             meta: ObjectMeta::new(key(name), ObjectUid::new(uid), 100),
             spec: ExecutionSpec {
                 flow_version: ObjectRef {
                     kind: ObjectKind::FlowVersion,
                     name: ObjectName::new("f").expect("the fixture name is valid"),
-                    uid: ObjectUid::new("uid-f"),
+                    uid: ObjectUid::new(2),
                 },
                 input: json!({}),
                 stop: None,
@@ -582,17 +605,15 @@ mod tests {
     }
 
     fn activity(execution: &Execution, state: &str) -> Activity {
+        let uid = ObjectUid::new(execution.meta.uid.as_u64() + 1);
         Activity {
-            meta: ObjectMeta::new(
-                Activity::key(&execution.meta.name, state),
-                ObjectUid::new(format!("uid-{}-{state}", execution.meta.uid)),
-                100,
-            )
-            .with_owner(ObjectRef {
-                kind: ObjectKind::Execution,
-                name: execution.meta.name.clone(),
-                uid: execution.meta.uid.clone(),
-            }),
+            meta: ObjectMeta::new(Activity::key(&execution.meta.name, &uid), uid, 100).with_owner(
+                ObjectRef {
+                    kind: ObjectKind::Execution,
+                    name: execution.meta.name.clone(),
+                    uid: execution.meta.uid,
+                },
+            ),
             spec: ActivitySpec {
                 state: state.to_string(),
                 input: json!({}),
@@ -616,8 +637,8 @@ mod tests {
     /// A deletion is one entry and one removal: the log records what left, and the row is gone.
     #[tokio::test]
     async fn a_delete_removes_the_row_and_records_a_deleted_entry() {
-        let storage = seeded(vec![execution("run-1", "uid-1")]).await;
-        let row = execution("run-1", "uid-1");
+        let storage = seeded(vec![execution("run-1", 1)]).await;
+        let row = execution("run-1", 1);
 
         let mut txn = storage.begin();
         txn.delete_execution(row.clone());
@@ -632,7 +653,7 @@ mod tests {
         );
 
         let mut txn = storage.begin();
-        txn.delete_execution(execution("run-1", "uid-1"));
+        txn.delete_execution(execution("run-1", 1));
         txn.commit().await.expect("the write succeeds");
         assert_eq!(read(&storage, "run-1").await, None, "the row is gone");
     }
@@ -640,13 +661,13 @@ mod tests {
     /// A write computed from a row that has since been removed must not bring it back: the delete wins.
     #[tokio::test]
     async fn an_update_after_the_delete_is_dropped() {
-        let storage = seeded(vec![execution("run-1", "uid-1")]).await;
+        let storage = seeded(vec![execution("run-1", 1)]).await;
         let mut txn = storage.begin();
-        txn.delete_execution(execution("run-1", "uid-1"));
+        txn.delete_execution(execution("run-1", 1));
         txn.commit().await.expect("the write succeeds");
 
         let mut txn = storage.begin();
-        txn.update_execution(execution("run-1", "uid-1"));
+        txn.update_execution(execution("run-1", 1));
         assert!(
             txn.into_batch().events().is_empty(),
             "an update on a removed row stages nothing"
@@ -656,18 +677,18 @@ mod tests {
     /// The uid is what tells one incarnation from the next: a write naming the old one lands nowhere.
     #[tokio::test]
     async fn a_write_for_another_incarnation_is_dropped() {
-        let storage = seeded(vec![execution("run-1", "uid-1")]).await;
+        let storage = seeded(vec![execution("run-1", 1)]).await;
 
         let mut txn = storage.begin();
-        txn.update_execution(execution("run-1", "uid-old"));
-        txn.delete_execution(execution("run-1", "uid-old"));
+        txn.update_execution(execution("run-1", 99));
+        txn.delete_execution(execution("run-1", 99));
         assert!(
             txn.into_batch().events().is_empty(),
             "neither the update nor the delete names the row that is there"
         );
         assert_eq!(
             read(&storage, "run-1").await.map(|row| row.meta.uid),
-            Some(ObjectUid::new("uid-1")),
+            Some(ObjectUid::new(1)),
             "the row that is there is untouched"
         );
     }
@@ -675,13 +696,13 @@ mod tests {
     /// A delete for a row that is already gone is a no-op, not a tombstone for nothing.
     #[tokio::test]
     async fn a_second_delete_is_dropped() {
-        let storage = seeded(vec![execution("run-1", "uid-1")]).await;
+        let storage = seeded(vec![execution("run-1", 1)]).await;
         let mut txn = storage.begin();
-        txn.delete_execution(execution("run-1", "uid-1"));
+        txn.delete_execution(execution("run-1", 1));
         txn.commit().await.expect("the write succeeds");
 
         let mut txn = storage.begin();
-        txn.delete_execution(execution("run-1", "uid-1"));
+        txn.delete_execution(execution("run-1", 1));
         assert!(txn.into_batch().events().is_empty());
     }
 
@@ -689,15 +710,15 @@ mod tests {
     /// not clear it — while the rest of that update still lands.
     #[tokio::test]
     async fn an_update_cannot_clear_the_deletion_timestamp() {
-        let storage = seeded(vec![execution("run-1", "uid-1")]).await;
+        let storage = seeded(vec![execution("run-1", 1)]).await;
 
-        let mut marked = execution("run-1", "uid-1");
+        let mut marked = execution("run-1", 1);
         marked.meta.deletion_timestamp = Some(200);
         let mut txn = storage.begin();
         txn.update_execution(marked);
         txn.commit().await.expect("the write succeeds");
 
-        let mut stale = execution("run-1", "uid-1");
+        let mut stale = execution("run-1", 1);
         stale.meta.generation = 2;
         let mut txn = storage.begin();
         txn.update_execution(stale);
@@ -712,8 +733,8 @@ mod tests {
     /// a staged create is visible before the commit.
     #[tokio::test]
     async fn listing_activities_sees_the_transactions_own_writes() {
-        let storage = seeded(vec![execution("run-1", "uid-1")]).await;
-        let run = execution("run-1", "uid-1");
+        let storage = seeded(vec![execution("run-1", 1)]).await;
+        let run = execution("run-1", 1);
         let init = activity(&run, "Init");
         let mut txn = storage.begin();
         txn.create_activity(init.clone());
