@@ -13,6 +13,7 @@ mod retry;
 mod state_path;
 mod succeed;
 mod task;
+mod transition;
 mod utils;
 mod wait;
 
@@ -34,8 +35,9 @@ pub use retry::Retrier;
 pub use state_path::{StatePath, StatePathError};
 pub use succeed::SucceedState;
 pub use task::{TaskHeartbeatSeconds, TaskState, TaskTimeoutSeconds};
+pub use transition::Transition;
 pub use utils::{IntOrExpr, JsonataExpr};
-pub use wait::{WaitSeconds, WaitState, WaitTimestamp};
+pub use wait::{WaitDelay, WaitSeconds, WaitState, WaitTimestamp};
 
 /// A state machine is defined by the states it contains and the relationships between them.
 /// An execution begins at the state referenced by `start_at` and follows `Next`/`End`
@@ -55,11 +57,13 @@ pub use wait::{WaitSeconds, WaitState, WaitTimestamp};
 /// TODO: add a submission-time `StateMachine::validate()` for the cross-state/cross-field
 /// constraints that `Deserialize` cannot express, so an invalid definition is rejected when it is
 /// submitted rather than when a state is first activated. At minimum: `StartAt` must name an
-/// existing state and be reachable, every non-terminal state must have a `Next` (or `End`), and —
-/// for `Wait` — `Seconds`/`Timestamp` are mutually exclusive and exactly one must be present.
-/// Once this validator exists and callers submit through it, replace the engine's runtime
-/// defenses (e.g. the `Seconds ⇄ Timestamp` checks in `crates/engine/src/elements/states/wait.rs`)
-/// with the assumption that a definition is well-formed at activation.
+/// existing state and be reachable, and every `Next`/`Default` must name an existing state. Once
+/// this validator exists and callers submit through it, replace the engine's runtime defenses
+/// (e.g. the `Seconds`/`Timestamp` value checks in
+/// `crates/engine/src/behaviors/states/wait.rs`) with the assumption that a definition is
+/// well-formed at activation. Field-pair constraints `Deserialize` can express, like a state's
+/// single `Next`/`End` transition and a `Wait`'s single `Seconds`/`Timestamp`, are already
+/// enforced at parse time.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "PascalCase")]
 pub struct StateMachine {
@@ -311,6 +315,11 @@ mod tests {
         "map-with-object-items.json",
         "map-with-null-tolerated-failure-count.json",
         "map-with-out-of-range-tolerated-failure-percentage.json",
+        "app_decompose_for_parallelism_runner_simplewait.json",
+        "aws_step_functions_waitable_pattern.json",
+        "eventbridge_replay_events.json",
+        "request_response.json",
+        "smart_cron_job.json",
     ];
 
     const PARSE_OK_IN_INVALID: &[&str] = &[
@@ -322,11 +331,6 @@ mod tests {
         "no-terminal.json",
         "empty-error-equals-on-catch.json",
         "empty-error-equals-on-retry.json",
-        "app_decompose_for_parallelism_runner_simplewait.json",
-        "aws_step_functions_waitable_pattern.json",
-        "eventbridge_replay_events.json",
-        "request_response.json",
-        "smart_cron_job.json",
         "sync_buckets_state_machine.json",
         "bad_path.json",
     ];

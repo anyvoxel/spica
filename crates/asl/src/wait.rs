@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AssignObject,
+    AssignObject, Transition,
     utils::{IntOrExpr, JsonataExpr, parse_int_or_expr},
 };
 
@@ -48,6 +48,62 @@ impl<'de> Deserialize<'de> for WaitTimestamp {
     }
 }
 
+/// How a `Wait` state measures its delay: exactly one of `Seconds` (relative to the state's start)
+/// or `Timestamp` (an absolute instant).
+///
+/// ASL spells these as two sibling fields, so a lenient parse would admit a wait that names both
+/// or neither. One value keeps that shape unrepresentable: the definition fails where it is read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "WaitDelayRepr", into = "WaitDelayRepr")]
+pub enum WaitDelay {
+    /// Wait this many seconds from when the state begins.
+    Seconds(WaitSeconds),
+    /// Wait until this absolute instant.
+    Timestamp(WaitTimestamp),
+}
+
+/// The wire form of `WaitDelay`, kept private so only the enum reaches consumers. `TryFrom`
+/// enforces that exactly one field is set.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+struct WaitDelayRepr {
+    #[serde(
+        default,
+        deserialize_with = "deserialize_wait_seconds_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    seconds: Option<WaitSeconds>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timestamp: Option<WaitTimestamp>,
+}
+
+impl TryFrom<WaitDelayRepr> for WaitDelay {
+    type Error = &'static str;
+
+    fn try_from(repr: WaitDelayRepr) -> Result<Self, Self::Error> {
+        match (repr.seconds, repr.timestamp) {
+            (Some(seconds), None) => Ok(Self::Seconds(seconds)),
+            (None, Some(timestamp)) => Ok(Self::Timestamp(timestamp)),
+            _ => Err("a Wait state must name exactly one of Seconds or Timestamp"),
+        }
+    }
+}
+
+impl From<WaitDelay> for WaitDelayRepr {
+    fn from(delay: WaitDelay) -> Self {
+        match delay {
+            WaitDelay::Seconds(seconds) => Self {
+                seconds: Some(seconds),
+                timestamp: None,
+            },
+            WaitDelay::Timestamp(timestamp) => Self {
+                seconds: None,
+                timestamp: Some(timestamp),
+            },
+        }
+    }
+}
+
 /// A `Wait` state (`"Type": "Wait"`) delays the state machine from continuing for a specified
 /// time. The wait can be relative (a number of seconds from when the state begins) or absolute
 /// (a timestamp). Exactly one of `seconds` or `timestamp` must be specified; both accept JSONata
@@ -56,7 +112,7 @@ impl<'de> Deserialize<'de> for WaitTimestamp {
 /// See:
 /// - https://docs.aws.amazon.com/step-functions/latest/dg/state-wait.html
 /// - https://states-language.net/spec.html#wait-state
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WaitState {
     /// Optional. A human-readable description of the state.
@@ -74,39 +130,22 @@ pub struct WaitState {
     #[serde(rename = "Assign", skip_serializing_if = "Option::is_none")]
     pub assign: Option<AssignObject>,
 
-    /// Optional. The name of the next state that is run when the current state finishes. Only
-    /// one of `next` or `end` may be used.
-    #[serde(rename = "Next", skip_serializing_if = "Option::is_none")]
-    pub next: Option<String>,
+    /// Required. Where the run goes when the wait ends: `Next` (a state name) or `End: true`
+    /// (the execution ends).
+    #[serde(flatten)]
+    pub transition: Transition,
 
-    /// Optional. Designates this state as a terminal state (ends the execution) when `true`.
-    /// Only one of `next` or `end` may be used.
-    #[serde(rename = "End", skip_serializing_if = "Option::is_none")]
-    pub end: Option<bool>,
-
-    /// Optional. A time, in seconds, to wait before beginning the state specified in `next`. An
-    /// integer value from 0 to 99,999,999. A JSONata expression evaluating to an integer in that
-    /// range is also accepted.
-    #[serde(
-        rename = "Seconds",
-        default,
-        deserialize_with = "deserialize_wait_seconds_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub seconds: Option<WaitSeconds>,
-
-    /// Optional. An absolute time to wait until before beginning the state specified in `next`.
-    /// Must conform to the RFC3339 profile of ISO 8601 (e.g. `2024-08-18T17:33:00Z`). A JSONata
-    /// expression evaluating to such a string is also accepted.
-    #[serde(rename = "Timestamp", skip_serializing_if = "Option::is_none")]
-    pub timestamp: Option<WaitTimestamp>,
+    /// Required. How long to wait before continuing: `Seconds` (a relative delay) or `Timestamp`
+    /// (an absolute instant). Both accept JSONata expressions.
+    #[serde(flatten)]
+    pub delay: WaitDelay,
 }
 
 #[cfg(test)]
 mod tests {
     use std::error::Error;
 
-    use crate::{JsonataExpr, State, WaitSeconds, WaitTimestamp};
+    use crate::{JsonataExpr, State, Transition, WaitDelay, WaitSeconds, WaitTimestamp};
 
     #[test]
     fn test_wait_state_seconds() -> Result<(), Box<dyn Error>> {
@@ -122,9 +161,8 @@ mod tests {
             panic!("expected Wait state, got {:?}", value);
         };
 
-        assert_eq!(wait.seconds, Some(WaitSeconds::Int(10)));
-        assert_eq!(wait.next.as_deref(), Some("NextState"));
-        assert_eq!(wait.end, None);
+        assert_eq!(wait.delay, WaitDelay::Seconds(WaitSeconds::Int(10)));
+        assert_eq!(wait.transition, Transition::Next("NextState".to_string()));
 
         // Round-trip.
         let reserialized = serde_json::to_string(&value)?;
@@ -152,13 +190,12 @@ mod tests {
         };
 
         assert_eq!(
-            wait.seconds,
-            Some(WaitSeconds::Expr(
+            wait.delay,
+            WaitDelay::Seconds(WaitSeconds::Expr(
                 JsonataExpr::new("{% $states.input.delaySeconds %}").unwrap()
             ))
         );
-        assert_eq!(wait.next.as_deref(), Some("NextState"));
-        assert_eq!(wait.end, None);
+        assert_eq!(wait.transition, Transition::Next("NextState".to_string()));
 
         // Round-trip.
         let reserialized = serde_json::to_string(&value)?;
@@ -183,11 +220,10 @@ mod tests {
         };
 
         assert_eq!(
-            wait.timestamp,
-            Some(WaitTimestamp::Literal("2016-03-14T01:59:00Z".to_string()))
+            wait.delay,
+            WaitDelay::Timestamp(WaitTimestamp::Literal("2016-03-14T01:59:00Z".to_string()))
         );
-        assert_eq!(wait.next.as_deref(), Some("NextState"));
-        assert_eq!(wait.end, None);
+        assert_eq!(wait.transition, Transition::Next("NextState".to_string()));
 
         // Round-trip.
         let reserialized = serde_json::to_string(&value)?;
@@ -215,6 +251,21 @@ mod tests {
     }
 
     #[test]
+    fn test_wait_state_rejects_both_or_neither_deadline() {
+        for content in [
+            r#"{"Type":"Wait","Next":"NextState"}"#,
+            r#"{"Type":"Wait","Seconds":1,"Timestamp":"2016-03-14T01:59:00Z","Next":"NextState"}"#,
+        ] {
+            let err = serde_json::from_str::<State>(content).expect_err("expected parse failure");
+            assert!(
+                err.to_string()
+                    .contains("exactly one of Seconds or Timestamp"),
+                "unexpected error for {content}: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn test_wait_state_assign_jsonata() -> Result<(), Box<dyn Error>> {
         // In JSONata states the wait time fields accept JSONata expressions directly, so
         // `Timestamp` reads the absolute wait time from the state input.
@@ -229,11 +280,10 @@ mod tests {
             panic!("expected Wait state, got {:?}", value);
         };
 
-        assert_eq!(wait.next.as_deref(), Some("NextState"));
-        assert_eq!(wait.end, None);
+        assert_eq!(wait.transition, Transition::Next("NextState".to_string()));
         assert_eq!(
-            wait.timestamp,
-            Some(WaitTimestamp::Expr(
+            wait.delay,
+            WaitDelay::Timestamp(WaitTimestamp::Expr(
                 JsonataExpr::new("{% $states.input.expirydate %}").unwrap()
             ))
         );

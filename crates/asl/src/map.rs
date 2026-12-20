@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
 
 use crate::{
-    AssignObject, Catcher, Retrier, State,
+    AssignObject, Catcher, Retrier, State, Transition,
     utils::{IntOrExpr, JsonataExpr, parse_non_negative_int_or_expr},
 };
 
@@ -232,13 +232,10 @@ pub struct MapState {
     /// surrounded by `{% %}` is evaluated as JSONata.
     pub assign: Option<AssignObject>,
 
-    /// Optional. The name of the next state that is run when all iterations terminate. One of
-    /// `next` or `end` must be set.
-    pub next: Option<String>,
-
-    /// Optional. Designates this state as a terminal state (ends the execution) when `true`.
-    /// One of `next` or `end` must be set.
-    pub end: Option<bool>,
+    /// Required. Where the run goes when all iterations terminate: `Next` (a state name) or
+    /// `End: true` (the execution ends).
+    #[serde(flatten)]
+    pub transition: Transition,
 
     /// Optional. The item processor defining the state machine that processes each item.
     pub item_processor: Option<ItemProcessor>,
@@ -342,7 +339,7 @@ impl MapState {
 mod tests {
     use std::error::Error;
 
-    use crate::{AssignObject, JsonataExpr, State};
+    use crate::{AssignObject, JsonataExpr, State, Transition};
 
     use super::{
         MapItems, MapMaxConcurrency, MapToleratedFailureCount, MapToleratedFailurePercentage,
@@ -378,8 +375,7 @@ mod tests {
             panic!("expected Map state, got {:?}", value);
         };
 
-        assert_eq!(map.end, Some(true));
-        assert_eq!(map.next, None);
+        assert_eq!(map.transition, Transition::End);
 
         let processor = map
             .item_processor
@@ -505,8 +501,7 @@ mod tests {
             panic!("expected Map state, got {:?}", value);
         };
 
-        assert_eq!(map.end, Some(true));
-        assert_eq!(map.next, None);
+        assert_eq!(map.transition, Transition::End);
         assert_eq!(map.max_concurrency, Some(MapMaxConcurrency::Int(0)));
         assert_eq!(
             map.items,
@@ -607,7 +602,7 @@ mod tests {
             panic!("expected Map state, got {:?}", value);
         };
 
-        assert_eq!(map.end, Some(true));
+        assert_eq!(map.transition, Transition::End);
         assert_eq!(map.max_concurrency, Some(MapMaxConcurrency::Int(0)));
         assert_eq!(
             map.item_selector,

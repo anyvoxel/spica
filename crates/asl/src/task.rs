@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
 
 use crate::{
-    AssignObject, Catcher, Retrier,
+    AssignObject, Catcher, Retrier, Transition,
     utils::{IntOrExpr, parse_int_or_expr},
 };
 
@@ -57,7 +57,7 @@ where
 /// - https://states-language.net/spec.html#task-state
 /// - https://docs.aws.amazon.com/step-functions/latest/dg/concepts-error-handling.html
 #[skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
 pub struct TaskState {
     /// Optional. A human-readable description of the state.
@@ -73,13 +73,10 @@ pub struct TaskState {
     /// surrounded by `{% %}` is evaluated as JSONata.
     pub assign: Option<AssignObject>,
 
-    /// Optional. The name of the next state that is run when the task completes. One of `next`
-    /// or `end` must be set.
-    pub next: Option<String>,
-
-    /// Optional. Designates this state as a terminal state (ends the execution) when `true`.
-    /// One of `next` or `end` must be set.
-    pub end: Option<bool>,
+    /// Required. Where the run goes when the task completes: `Next` (a state name) or
+    /// `End: true` (the execution ends).
+    #[serde(flatten)]
+    pub transition: Transition,
 
     /// Optional. Used to pass information to the API actions of connected resources. Values can
     /// include JSONata expressions.
@@ -119,7 +116,9 @@ pub struct TaskState {
 mod tests {
     use std::error::Error;
 
-    use crate::{AssignObject, JsonataExpr, State, TaskHeartbeatSeconds, TaskTimeoutSeconds};
+    use crate::{
+        AssignObject, JsonataExpr, State, TaskHeartbeatSeconds, TaskTimeoutSeconds, Transition,
+    };
 
     fn assign(v: serde_json::Value) -> Option<AssignObject> {
         Some(AssignObject(
@@ -152,8 +151,7 @@ mod tests {
         };
 
         assert_eq!(task.resource, "arn:aws:states:::lambda:invoke");
-        assert_eq!(task.next.as_deref(), Some("Check Price"));
-        assert_eq!(task.end, None);
+        assert_eq!(task.transition, Transition::Next("Check Price".to_string()));
         assert_eq!(
             task.arguments,
             Some(serde_json::json!({
@@ -192,8 +190,7 @@ mod tests {
             panic!("expected Task state, got {:?}", value);
         };
 
-        assert_eq!(task.next, None);
-        assert_eq!(task.end, Some(true));
+        assert_eq!(task.transition, Transition::End);
 
         // Round-trip.
         let reserialized = serde_json::to_string(&value)?;
@@ -237,7 +234,7 @@ mod tests {
             panic!("expected Task state, got {:?}", value);
         };
 
-        assert_eq!(task.next.as_deref(), Some("Y"));
+        assert_eq!(task.transition, Transition::Next("Y".to_string()));
         let retry = task.retry.as_ref().expect("retry should be present");
         assert_eq!(retry.len(), 2);
         assert_eq!(retry[0].error_equals, ["ErrorA", "ErrorB"]);
@@ -278,7 +275,7 @@ mod tests {
 
         assert_eq!(task.timeout_seconds, Some(TaskTimeoutSeconds::Int(300)));
         assert_eq!(task.heartbeat_seconds, Some(TaskHeartbeatSeconds::Int(60)));
-        assert_eq!(task.next.as_deref(), Some("NextState"));
+        assert_eq!(task.transition, Transition::Next("NextState".to_string()));
 
         // Round-trip.
         let reserialized = serde_json::to_string(&value)?;

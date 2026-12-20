@@ -8,7 +8,7 @@ use crate::runtime::ReconcileCtx;
 
 use super::{
     complete_failed_step, evaluate_assign, evaluate_field, evaluate_output, fail_query_evaluation,
-    terminate_inconsistent,
+    require_defined, terminate_inconsistent,
 };
 
 /// Runs a Choice state: selects the first rule whose condition holds and records where the run goes.
@@ -56,11 +56,7 @@ impl ChoiceStateReconciler {
         }
         let (next, output, assigned) = match selected {
             Some((index, rule)) => {
-                if !machine.states.contains_key(&rule.next) {
-                    let reason = format!(
-                        "the state {:?} goes to {:?}, which is not defined",
-                        activity.spec.state, rule.next
-                    );
+                if let Err(reason) = require_defined(machine, &activity.spec.state, &rule.next) {
                     return terminate_inconsistent(ctx, activity, reason);
                 }
                 let output = match evaluate_output(
@@ -94,11 +90,7 @@ impl ChoiceStateReconciler {
                         Some(cause),
                     );
                 };
-                if !machine.states.contains_key(default) {
-                    let reason = format!(
-                        "the state {:?} goes to {default:?}, which is not defined",
-                        activity.spec.state
-                    );
+                if let Err(reason) = require_defined(machine, &activity.spec.state, default) {
                     return terminate_inconsistent(ctx, activity, reason);
                 }
                 let output = match evaluate_output(

@@ -826,14 +826,6 @@ mod tests {
     async fn a_wait_definition_the_engine_cannot_run_terminates_the_activity() {
         let definitions = [
             (
-                r#"{"StartAt":"Init","States":{"Init":{"Type":"Wait","Next":"After"},"After":{"Type":"Pass","End":true}}}"#,
-                "exactly one of Seconds or Timestamp",
-            ),
-            (
-                r#"{"StartAt":"Init","States":{"Init":{"Type":"Wait","Seconds":1,"Timestamp":"1970-01-01T00:03:20Z","End":true}}}"#,
-                "exactly one of Seconds or Timestamp",
-            ),
-            (
                 r#"{"StartAt":"Init","States":{"Init":{"Type":"Wait","Seconds":-1,"End":true}}}"#,
                 "not an integer from 0 to 99999999",
             ),
@@ -844,14 +836,6 @@ mod tests {
             (
                 r#"{"StartAt":"Init","States":{"Init":{"Type":"Wait","Timestamp":"tomorrow","End":true}}}"#,
                 "not an RFC3339 timestamp",
-            ),
-            (
-                r#"{"StartAt":"Init","States":{"Init":{"Type":"Wait","Seconds":0}}}"#,
-                "exactly one of Next or End",
-            ),
-            (
-                r#"{"StartAt":"Init","States":{"Init":{"Type":"Wait","Seconds":0,"End":false}}}"#,
-                "exactly one of Next or End",
             ),
             (
                 r#"{"StartAt":"Init","States":{"Init":{"Type":"Wait","Seconds":0,"Next":"Ghost"}}}"#,
@@ -928,39 +912,6 @@ mod tests {
             &Continuation::Next("After".to_string()),
             "the run is told where to go next"
         );
-    }
-
-    /// A state moves on through exactly one of `Next` or `End: true`; any other combination cannot be run.
-    #[tokio::test]
-    async fn a_pass_must_name_exactly_one_of_next_and_end() {
-        let definitions = [
-            r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass"}}}"#,
-            r#"{"StartAt":"Init","States":{
-                "Init":{"Type":"Pass","Next":"After","End":true},
-                "After":{"Type":"Pass","End":true}
-            }}"#,
-            r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","End":false}}}"#,
-        ];
-        for definition in definitions {
-            let version = version("orders", definition);
-            let (run, frame, activity) = started(&version, json!({}), "Init");
-            let deps = seeded(&version, &run, &frame, &activity).await;
-
-            let batch = stage(&reconcile(activity.meta.key()), &deps).await;
-
-            let Object::Activity(activity) = &batch.events()[0].object else {
-                panic!("the entry carries the Activity");
-            };
-            assert!(
-                matches!(activity.status.state, ActivityState::Terminated { .. }),
-                "{definition}"
-            );
-            let reason = &terminated(activity).reason;
-            assert!(
-                reason.contains("exactly one of Next or End"),
-                "the reason states the rule: {reason}"
-            );
-        }
     }
 
     /// `Next` has to name a state the definition contains; a dangling transition is a definition the engine

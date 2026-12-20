@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::AssignObject;
+use crate::{AssignObject, Transition};
 
 /// A `Pass` state (`"Type": "Pass"`) passes its input to its output without performing work.
 /// `Pass` states are useful when constructing and debugging state machines, and can also be
@@ -9,7 +9,7 @@ use crate::AssignObject;
 /// See:
 /// - https://docs.aws.amazon.com/step-functions/latest/dg/state-pass.html
 /// - https://states-language.net/spec.html#pass-state
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PassState {
     /// Optional. A human-readable description of the state.
@@ -28,22 +28,17 @@ pub struct PassState {
     #[serde(rename = "Assign", skip_serializing_if = "Option::is_none")]
     pub assign: Option<AssignObject>,
 
-    /// Optional. The name of the next state that is run when the current state finishes. Only
-    /// one of `next` or `end` may be used.
-    #[serde(rename = "Next", skip_serializing_if = "Option::is_none")]
-    pub next: Option<String>,
-
-    /// Optional. Designates this state as a terminal state (ends the execution) when `true`.
-    /// Only one of `next` or `end` may be used.
-    #[serde(rename = "End", skip_serializing_if = "Option::is_none")]
-    pub end: Option<bool>,
+    /// Required. Where the run goes when the state finishes: `Next` (a state name) or
+    /// `End: true` (the execution ends).
+    #[serde(flatten)]
+    pub transition: Transition,
 }
 
 #[cfg(test)]
 mod tests {
     use std::error::Error;
 
-    use crate::{AssignObject, State};
+    use crate::{AssignObject, State, Transition};
 
     fn assign(v: serde_json::Value) -> Option<AssignObject> {
         Some(AssignObject(
@@ -73,8 +68,7 @@ mod tests {
             panic!("expected Pass state, got {:?}", value);
         };
 
-        assert_eq!(pass.next.as_deref(), Some("End"));
-        assert_eq!(pass.end, None);
+        assert_eq!(pass.transition, Transition::Next("End".to_string()));
         assert_eq!(
             pass.assign,
             assign(serde_json::json!({
@@ -115,8 +109,7 @@ mod tests {
         };
 
         assert_eq!(pass.comment, None);
-        assert_eq!(pass.next, None);
-        assert_eq!(pass.end, Some(true));
+        assert_eq!(pass.transition, Transition::End);
         assert_eq!(
             pass.output,
             Some(serde_json::json!({
@@ -132,5 +125,15 @@ mod tests {
         assert!(reserialized.contains(r#""End":true"#));
 
         Ok(())
+    }
+
+    #[test]
+    fn test_pass_state_rejects_an_unknown_field() {
+        // The flattened transition must not loosen `deny_unknown_fields` for the rest of the state.
+        let content = r#"{"Type":"Pass","Next":"After","Nxt":"After"}"#;
+
+        let err = serde_json::from_str::<State>(content).expect_err("Nxt is not a state field");
+
+        assert!(err.to_string().contains("unknown field `Nxt`"), "{err}");
     }
 }

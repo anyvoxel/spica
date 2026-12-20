@@ -1,13 +1,14 @@
 use serde_json::Value;
-use spica_asl::{StateMachine, WaitSeconds, WaitState, WaitTimestamp};
-use spica_protocol::{Activity, ActivityState, Continuation, Ending};
+use spica_asl::{StateMachine, WaitDelay, WaitSeconds, WaitState, WaitTimestamp};
+use spica_protocol::{Activity, ActivityState, Continuation};
 use tracing::debug;
 
 use crate::error::ExecutionError;
 use crate::runtime::ReconcileCtx;
 
 use super::{
-    evaluate_assign, evaluate_field, evaluate_output, fail_query_evaluation, terminate_inconsistent,
+    evaluate_assign, evaluate_field, evaluate_output, fail_query_evaluation, require_defined,
+    terminate_inconsistent, to_continuation,
 };
 
 /// The upper bound ASL places on a relative Wait duration, in seconds.
@@ -28,24 +29,10 @@ impl WaitStateReconciler {
         wait: &WaitState,
         machine: &StateMachine,
     ) -> Result<(), ExecutionError> {
-        let continuation = match (&wait.next, wait.end) {
-            (Some(next), None) => Continuation::Next(next.clone()),
-            (None, Some(true)) => Continuation::End(Ending::Succeed),
-            _ => {
-                let reason = format!(
-                    "the state {:?} must name exactly one of Next or End: true",
-                    activity.spec.state
-                );
-                return terminate_inconsistent(ctx, activity, reason);
-            }
-        };
+        let continuation = to_continuation(&wait.transition);
         if let Continuation::Next(next) = &continuation
-            && !machine.states.contains_key(next)
+            && let Err(reason) = require_defined(machine, &activity.spec.state, next)
         {
-            let reason = format!(
-                "the state {:?} goes to {next:?}, which is not defined",
-                activity.spec.state
-            );
             return terminate_inconsistent(ctx, activity, reason);
         }
         if activity.status.state != ActivityState::Running {
@@ -110,8 +97,8 @@ impl WaitStateReconciler {
     }
 
     fn deadline(activity: &Activity, wait: &WaitState, now: i64) -> Result<i64, DeadlineError> {
-        match (&wait.seconds, &wait.timestamp) {
-            (Some(seconds), None) => {
+        match &wait.delay {
+            WaitDelay::Seconds(seconds) => {
                 let seconds = match seconds {
                     WaitSeconds::Int(seconds) => Self::checked_seconds(*seconds).ok_or_else(|| {
                         DeadlineError::Inconsistent(format!(
@@ -141,7 +128,7 @@ impl WaitStateReconciler {
                     ))
                 })
             }
-            (None, Some(timestamp)) => match timestamp {
+            WaitDelay::Timestamp(timestamp) => match timestamp {
                 WaitTimestamp::Literal(text) => {
                     parse_timestamp(text).map_err(|error| {
                         DeadlineError::Inconsistent(format!(
@@ -170,10 +157,6 @@ impl WaitStateReconciler {
                     })
                 }
             },
-            _ => Err(DeadlineError::Inconsistent(format!(
-                "the state {:?} must name exactly one of Seconds or Timestamp",
-                activity.spec.state
-            ))),
         }
     }
 
