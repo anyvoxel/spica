@@ -6,7 +6,7 @@ use async_channel::Receiver;
 use tokio::sync::{mpsc, watch};
 use tracing::info;
 
-use spica_protocol::{Batch, Event};
+use spica_protocol::{Batch, Event, ObjectUid};
 
 use crate::error::ExecutionError;
 use crate::request::Request;
@@ -68,6 +68,22 @@ impl Controller {
         let executions = self.deps.storage.list_executions().await?;
         let fibers = self.deps.storage.list_fibers().await?;
         let activities = self.deps.storage.list_activities().await?;
+        // The generator must not mint a uid the log already used, and it has to be raised before any worker
+        // runs — the synthetic round below is what starts them looking, and replay has already folded the
+        // high-water into the projection. The rows are scanned as well so a projection rebuilt without its
+        // metadata still resumes above everything it holds.
+        let mut last_uid = self.deps.storage.last_uid().await?;
+        for uid in flows
+            .iter()
+            .map(|flow| flow.meta.uid)
+            .chain(versions.iter().map(|version| version.meta.uid))
+            .chain(executions.iter().map(|execution| execution.meta.uid))
+            .chain(fibers.iter().map(|fiber| fiber.meta.uid))
+            .chain(activities.iter().map(|activity| activity.meta.uid))
+        {
+            last_uid = last_uid.max(uid.as_u64());
+        }
+        self.deps.ids.set_if_higher(ObjectUid::new(last_uid));
         if flows.is_empty()
             && versions.is_empty()
             && executions.is_empty()

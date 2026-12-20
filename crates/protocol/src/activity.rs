@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::object::{ObjectKey, ObjectKind, ObjectMeta, ObjectName};
+use crate::object::{ObjectKey, ObjectKind, ObjectMeta, ObjectName, ObjectUid};
 use crate::stop::{StopCause, Termination};
 
 /// One state activated by an Execution (§5.2): the unit a run makes progress through.
@@ -111,15 +111,16 @@ pub enum Ending {
 }
 
 impl Activity {
-    /// The address of the Activity running `state` for `execution`: `{execution}.{state}`.
+    /// The address of one activation of a state for `execution`: `{execution}.{uid}`.
     ///
-    /// Unambiguous because an Execution name is a DNS-1123 label and therefore has no dot, so everything
-    /// after the first one is the state — and the state is never split back out, since callers ask by the
-    /// name they already hold.
-    pub fn key(execution: &ObjectName, state: &str) -> ObjectKey {
+    /// The suffix is the activation's own uid, not the state name: a state may run any number of times
+    /// (a loop, a retry, one Map item each) and its name may contain any character, so only a fresh
+    /// identity separates one activation from the next. The Execution prefix keeps every Activity of a
+    /// run contiguous and bounded regardless of how deeply states nest.
+    pub fn key(execution: &ObjectName, uid: &ObjectUid) -> ObjectKey {
         ObjectKey::new(
             ObjectKind::Activity,
-            ObjectName::derived(format!("{execution}.{state}")),
+            ObjectName::derived(format!("{execution}.{uid}")),
         )
     }
 
@@ -187,13 +188,14 @@ mod tests {
     use crate::object::ObjectUid;
 
     fn running_activity() -> Activity {
+        let uid = ObjectUid::new(1);
         Activity {
             meta: ObjectMeta::new(
                 Activity::key(
                     &ObjectName::new("run-1").expect("the fixture name is valid"),
-                    "Init",
+                    &uid,
                 ),
-                ObjectUid::new("uid-1"),
+                uid,
                 100,
             ),
             spec: ActivitySpec {

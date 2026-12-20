@@ -25,7 +25,7 @@ pub(crate) fn flow_key(name: &str) -> ObjectKey {
 /// entry holds the post-change object rather than a delta.
 pub(crate) fn flow(name: &str, now: i64) -> Flow {
     Flow {
-        meta: ObjectMeta::new(flow_key(name), ObjectUid::new(format!("uid-{name}")), now),
+        meta: ObjectMeta::new(flow_key(name), ObjectUid::new(name.len() as u64), now),
         spec: FlowSpec {},
         status: FlowStatus { latest_version: 1 },
     }

@@ -41,8 +41,8 @@ pub use self::engine::{Engine, EngineBuilder};
 pub use self::error::ExecutionError;
 pub use self::request::Request;
 pub use self::runtime::{
-    Clock, Deps, Enqueuer, IdGenerator, ReconcileCtx, Reply, SystemClock, Task, TaskDispatcher,
-    UuidIdGenerator,
+    Clock, Deps, Enqueuer, IdGenerator, ReconcileCtx, Reply, SequenceIdGenerator, SystemClock,
+    Task, TaskDispatcher,
 };
 pub use spica_logstream::LogStream;
 pub use spica_logstream_memory::InMemoryLogStream;

@@ -13,7 +13,7 @@ use spica_engine::{
     ObjectKind, ObjectName, StopCause,
 };
 
-use support::{Gate, Point, Server};
+use support::{ActivityLookup, Gate, Point, Server};
 
 /// The definition every run starts with: one Pass state that ends, which is the shortest run that still goes
 /// through an Activity and back.
@@ -25,10 +25,6 @@ fn name(value: &str) -> ObjectName {
 
 fn execution_key(execution: &str) -> ObjectKey {
     ObjectKey::new(ObjectKind::Execution, name(execution))
-}
-
-fn activity_key(execution: &str, state: &str) -> ObjectKey {
-    Activity::key(&name(execution), state)
 }
 
 fn version_key(flow: &str, version: u64) -> ObjectKey {
@@ -84,7 +80,7 @@ async fn activity_until(
     for _ in 0..500 {
         if let Some(row) = server
             .engine
-            .get_activity(execution, state)
+            .activity(execution, state)
             .await
             .expect("the read succeeds")
             && done(&row)
@@ -218,7 +214,7 @@ fn a_run_whose_creation_was_applied_before_the_crash_finishes_after_a_restart() 
         );
         let activity = server
             .engine
-            .get_activity("run-1", "Init")
+            .activity("run-1", "Init")
             .await
             .expect("the read succeeds")
             .expect("the activity survived");
@@ -249,7 +245,7 @@ fn a_run_whose_completion_was_never_appended_finishes_after_a_restart() {
         // The first batch naming the Activity creates it; the second is its completion.
         server
             .gate
-            .hold(Point::BeforeAppend, Some(activity_key("run-1", "Init")), 2);
+            .hold_kind(Point::BeforeAppend, ObjectKind::Activity, 2);
         server
             .engine
             .create_execution("run-1", "orders", None, None)
@@ -265,7 +261,7 @@ fn a_run_whose_completion_was_never_appended_finishes_after_a_restart() {
         );
         let activity = server
             .engine
-            .get_activity("run-1", "Init")
+            .activity("run-1", "Init")
             .await
             .expect("the read succeeds")
             .expect("the activity is there");
@@ -314,7 +310,7 @@ fn a_run_whose_completion_was_applied_before_the_crash_finishes_after_a_restart(
 
         server
             .gate
-            .hold(Point::AfterApply, Some(activity_key("run-1", "Init")), 2);
+            .hold_kind(Point::AfterApply, ObjectKind::Activity, 2);
         server
             .engine
             .create_execution("run-1", "orders", None, None)
@@ -330,7 +326,7 @@ fn a_run_whose_completion_was_applied_before_the_crash_finishes_after_a_restart(
         );
         let activity = server
             .engine
-            .get_activity("run-1", "Init")
+            .activity("run-1", "Init")
             .await
             .expect("the read succeeds")
             .expect("the activity is there");
@@ -601,7 +597,7 @@ fn a_lost_projection_is_rebuilt_from_the_log() {
         );
         let activity = server
             .engine
-            .get_activity("run-1", "Init")
+            .activity("run-1", "Init")
             .await
             .expect("the read succeeds")
             .expect("the activity was rebuilt from the log");
@@ -659,7 +655,7 @@ fn a_partially_lost_projection_is_rebuilt_by_replaying_from_the_start() {
         .await;
         let activity = server
             .engine
-            .get_activity("run-1", "Init")
+            .activity("run-1", "Init")
             .await
             .expect("the read succeeds")
             .expect("the activity is there");
@@ -694,7 +690,7 @@ fn a_run_whose_activity_creation_was_never_appended_finishes_after_a_restart() {
 
         server
             .gate
-            .hold(Point::BeforeAppend, Some(activity_key("run-1", "Init")), 1);
+            .hold_kind(Point::BeforeAppend, ObjectKind::Activity, 1);
         server
             .engine
             .create_execution("run-1", "orders", None, None)
@@ -711,7 +707,7 @@ fn a_run_whose_activity_creation_was_never_appended_finishes_after_a_restart() {
         assert!(
             server
                 .engine
-                .get_activity("run-1", "Init")
+                .activity("run-1", "Init")
                 .await
                 .expect("the read succeeds")
                 .is_none(),
@@ -757,7 +753,7 @@ fn a_run_whose_activity_creation_was_appended_but_never_applied_finishes_after_a
 
         server
             .gate
-            .hold(Point::AfterAppend, Some(activity_key("run-1", "Init")), 1);
+            .hold_kind(Point::AfterAppend, ObjectKind::Activity, 1);
         server
             .engine
             .create_execution("run-1", "orders", None, None)
@@ -787,7 +783,7 @@ fn a_run_whose_activity_creation_was_appended_but_never_applied_finishes_after_a
         .await;
         let activity = server
             .engine
-            .get_activity("run-1", "Init")
+            .activity("run-1", "Init")
             .await
             .expect("the read succeeds")
             .expect("the activity is there");
@@ -822,7 +818,7 @@ fn a_run_whose_activity_creation_was_applied_before_the_crash_finishes_after_a_r
 
         server
             .gate
-            .hold(Point::AfterApply, Some(activity_key("run-1", "Init")), 1);
+            .hold_kind(Point::AfterApply, ObjectKind::Activity, 1);
         server
             .engine
             .create_execution("run-1", "orders", None, None)
@@ -1017,7 +1013,7 @@ fn a_delete_whose_answer_was_lost_is_refused_when_retried() {
     // run and its frame marked and unremoved — the frame's reconciler is only woken by the removal being
     // announced — while the execution's key stays free for the retried request.
     let (gate, mut watcher) = Gate::new();
-    gate.hold(Point::AfterApply, Some(activity_key("run-1", "Init")), 2);
+    gate.hold_kind(Point::AfterApply, ObjectKind::Activity, 2);
     let log_path = log.path().to_path_buf();
     let storage_path = storage.path().to_path_buf();
     let runtime = support::runtime();
@@ -1077,7 +1073,7 @@ fn a_deletion_whose_activity_was_removed_before_the_crash_completes_after_a_rest
         // The Activity appears twice in the deletion: its mark, then its removal.
         server
             .gate
-            .hold(Point::AfterApply, Some(activity_key("run-1", "Init")), 2);
+            .hold_kind(Point::AfterApply, ObjectKind::Activity, 2);
         server
             .engine
             .delete_execution("run-1")
@@ -1090,7 +1086,7 @@ fn a_deletion_whose_activity_was_removed_before_the_crash_completes_after_a_rest
         assert!(
             server
                 .engine
-                .get_activity("run-1", "Init")
+                .activity("run-1", "Init")
                 .await
                 .expect("the read succeeds")
                 .is_none(),
@@ -1144,7 +1140,7 @@ fn a_deletion_of_a_running_run_finishes_after_a_restart() {
         // Hold the Activity's completion: the run stays Running and its job keeps the Activity occupied.
         server
             .gate
-            .hold(Point::BeforeAppend, Some(activity_key("run-1", "Init")), 2);
+            .hold_kind(Point::BeforeAppend, ObjectKind::Activity, 2);
         server
             .engine
             .create_execution("run-1", "orders", None, None)
@@ -1428,7 +1424,7 @@ fn a_cancel_whose_mark_was_applied_before_the_crash_ends_the_run_after_a_restart
         // arrives: a cancel with nothing to stop would end the run before the crash could matter.
         server
             .gate
-            .hold(Point::BeforeAppend, Some(activity_key("run-1", "Init")), 2);
+            .hold_kind(Point::BeforeAppend, ObjectKind::Activity, 2);
         server
             .engine
             .create_execution("run-1", "orders", None, None)
@@ -1480,7 +1476,7 @@ fn a_cancel_whose_mark_was_applied_before_the_crash_ends_the_run_after_a_restart
         );
         let activity = server
             .engine
-            .get_activity("run-1", "Init")
+            .activity("run-1", "Init")
             .await
             .expect("the read succeeds")
             .expect("the activity is there");
@@ -1511,7 +1507,7 @@ fn a_cancel_whose_mark_was_never_appended_is_lost_with_the_crash() {
 
         server
             .gate
-            .hold(Point::BeforeAppend, Some(activity_key("run-1", "Init")), 2);
+            .hold_kind(Point::BeforeAppend, ObjectKind::Activity, 2);
         server
             .engine
             .create_execution("run-1", "orders", None, None)
@@ -1591,7 +1587,7 @@ fn a_cancel_whose_mark_was_appended_but_never_applied_ends_the_run_after_a_resta
 
         server
             .gate
-            .hold(Point::BeforeAppend, Some(activity_key("run-1", "Init")), 2);
+            .hold_kind(Point::BeforeAppend, ObjectKind::Activity, 2);
         server
             .engine
             .create_execution("run-1", "orders", None, None)
@@ -1680,7 +1676,7 @@ fn a_cancel_whose_mark_reached_its_activity_before_the_crash_ends_the_run_after_
 
         server
             .gate
-            .hold(Point::BeforeAppend, Some(activity_key("run-1", "Init")), 2);
+            .hold_kind(Point::BeforeAppend, ObjectKind::Activity, 2);
         server
             .engine
             .create_execution("run-1", "orders", None, None)
@@ -1694,7 +1690,7 @@ fn a_cancel_whose_mark_reached_its_activity_before_the_crash_ends_the_run_after_
         // still held.
         server
             .gate
-            .hold(Point::AfterAppend, Some(activity_key("run-1", "Init")), 1);
+            .hold_kind(Point::AfterAppend, ObjectKind::Activity, 1);
         let answered = server
             .engine
             .cancel_execution("run-1")
@@ -1720,7 +1716,7 @@ fn a_cancel_whose_mark_reached_its_activity_before_the_crash_ends_the_run_after_
         );
         let activity = server
             .engine
-            .get_activity("run-1", "Init")
+            .activity("run-1", "Init")
             .await
             .expect("the read succeeds")
             .expect("the activity is there");
@@ -1744,7 +1740,7 @@ fn a_cancel_whose_mark_reached_its_activity_before_the_crash_ends_the_run_after_
         .await;
         let activity = server
             .engine
-            .get_activity("run-1", "Init")
+            .activity("run-1", "Init")
             .await
             .expect("the read succeeds")
             .expect("the activity is there");

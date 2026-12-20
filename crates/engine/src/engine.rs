@@ -257,21 +257,6 @@ impl Engine {
         self.storage.get_fiber(&Fiber::key(&execution)).await
     }
 
-    /// Read the Activity running one state of an Execution. The address is derived, so a name that is not
-    /// a label names no object and reads as absent.
-    pub async fn get_activity(
-        &self,
-        execution: &str,
-        state: &str,
-    ) -> Result<Option<Activity>, ExecutionError> {
-        let Ok(execution) = ObjectName::new(execution) else {
-            return Ok(None);
-        };
-        self.storage
-            .get_activity(&Activity::key(&execution, state))
-            .await
-    }
-
     /// Every Activity of one Execution, in address order. An Execution name is a label, so `{execution}.`
     /// prefixes exactly its activities.
     pub async fn list_activities(&self, execution: &str) -> Result<Vec<Activity>, ExecutionError> {

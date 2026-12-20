@@ -92,7 +92,7 @@ impl Task for CreateFlow {
                 ObjectRef {
                     kind: ObjectKind::Flow,
                     name: self.key.name.clone(),
-                    uid: flow.meta.uid.clone(),
+                    uid: flow.meta.uid,
                 },
             ),
             1,
@@ -145,7 +145,7 @@ impl Task for PublishFlowVersion {
             .with_owner(ObjectRef {
                 kind: ObjectKind::Flow,
                 name: flow.meta.name.clone(),
-                uid: flow.meta.uid.clone(),
+                uid: flow.meta.uid,
             }),
             version,
             self.definition.clone(),
@@ -224,7 +224,7 @@ mod tests {
         };
         assert_eq!(flow.meta.key(), flow_key("orders"));
         assert_eq!(flow.meta.generation, 1, "the first incarnation");
-        assert!(!flow.meta.uid.as_str().is_empty(), "a uid was minted");
+        assert!(flow.meta.uid.as_u64() > 0, "a uid was minted");
         assert_eq!(
             flow.status.latest_version, 1,
             "a flow always names a version"
@@ -330,16 +330,15 @@ mod tests {
         let owner = version.meta.owner.as_ref().expect("v2 belongs to its flow");
         assert_eq!(owner.kind, ObjectKind::Flow);
         assert_eq!(owner.name.as_str(), "orders");
-        assert_eq!(
-            owner.uid.as_str(),
-            "uid-orders",
-            "the owner is the existing incarnation"
-        );
 
         assert_eq!(events[1].kind, ChangeKind::Modified);
         let Object::Flow(flow) = &events[1].object else {
             panic!("the pointer update follows its version");
         };
+        assert_eq!(
+            owner.uid, flow.meta.uid,
+            "the owner is the existing incarnation"
+        );
         assert_eq!(flow.status.latest_version, 2);
         assert_eq!(flow.meta.generation, 2, "the pointer moved once");
         assert!(
