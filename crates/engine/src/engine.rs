@@ -5,11 +5,14 @@ use tokio::sync::mpsc;
 use tracing::info;
 
 use spica_logstream::LogStream;
-use spica_protocol::{Activity, Execution, Flow, FlowVersion, ObjectKey, ObjectKind, ObjectName};
+use spica_protocol::{
+    Activity, Execution, Fiber, Flow, FlowVersion, ObjectKey, ObjectKind, ObjectName,
+};
 use spica_storage::Storage;
 
 use crate::behaviors::activity::ActivityTaskDispatcher;
 use crate::behaviors::execution::ExecutionTaskDispatcher;
+use crate::behaviors::fiber::FiberTaskDispatcher;
 use crate::behaviors::flow::FlowTaskDispatcher;
 use crate::error::ExecutionError;
 use crate::request::Request;
@@ -31,7 +34,7 @@ pub struct EngineBuilder {
 
 impl EngineBuilder {
     /// Wire the engine to its durable seams. The dispatchers the engine ships — the ones that answer Flow
-    /// and Execution requests and queue the work that runs Activities — are installed here, and
+    /// and Execution requests and queue the work that runs frames and Activities — are installed here, and
     /// [`dispatcher`](EngineBuilder::dispatcher) adds to them: an engine that does not recognize a subject
     /// is an engine that cannot maintain it.
     pub fn new(logstream: Arc<dyn LogStream>, storage: Arc<dyn Storage>) -> Self {
@@ -41,6 +44,7 @@ impl EngineBuilder {
             dispatchers: vec![
                 Arc::new(FlowTaskDispatcher),
                 Arc::new(ExecutionTaskDispatcher),
+                Arc::new(FiberTaskDispatcher),
                 Arc::new(ActivityTaskDispatcher),
             ],
             workers: default_workers(),
@@ -216,10 +220,10 @@ impl Engine {
 
     /// Ask for the Execution named `name` to be cancelled.
     ///
-    /// Cancelling is a process, not a write: the request records `spec.cancel`, and the run and its
+    /// Cancelling is a process, not a write: the request records `spec.stop`, and the run and its
     /// Activities converge on it — no new state is activated, the running one is told to stop, and the run
-    /// ends `Cancelled` once nothing it owns is still running. So the answer carries the row with the flag,
-    /// and the run's phase is what says the process finished. A name that is absent, a run being deleted, a
+    /// ends `Cancelled` once nothing it owns is still running. So the answer carries the row with the cause,
+    /// and the run's state is what says the process finished. A name that is absent, a run being deleted, a
     /// run that already finished, or one that is already being cancelled is an error.
     pub async fn cancel_execution(
         &self,
@@ -242,6 +246,15 @@ impl Engine {
         self.storage
             .get_execution(&ObjectKey::new(ObjectKind::Execution, name))
             .await
+    }
+
+    /// Read the root frame of an Execution. The address is derived from the run's name, so a name that is
+    /// not a valid label names no object and reads as absent.
+    pub async fn get_fiber(&self, execution: &str) -> Result<Option<Fiber>, ExecutionError> {
+        let Ok(execution) = ObjectName::new(execution) else {
+            return Ok(None);
+        };
+        self.storage.get_fiber(&Fiber::key(&execution)).await
     }
 
     /// Read the Activity running one state of an Execution. The address is derived, so a name that is not

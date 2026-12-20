@@ -8,17 +8,23 @@
 pub mod activity;
 pub mod error;
 pub mod execution;
+pub mod fiber;
 pub mod flow;
 pub mod flow_version;
 pub mod object;
+pub mod stop;
 pub mod types;
 
-pub use self::activity::{Activity, ActivityPhase, ActivitySpec, ActivityStatus};
+pub use self::activity::{
+    Activity, ActivitySpec, ActivityState, ActivityStatus, Continuation, Ending,
+};
 pub use self::error::ExecutionError;
-pub use self::execution::{Execution, ExecutionPhase, ExecutionSpec, ExecutionStatus};
+pub use self::execution::{Completion, Execution, ExecutionSpec, ExecutionState, ExecutionStatus};
+pub use self::fiber::{Fiber, FiberSpec, FiberState, FiberStatus};
 pub use self::flow::{Flow, FlowSpec, FlowStatus};
 pub use self::flow_version::{FlowVersion, FlowVersionSpec};
 pub use self::object::{
     Object, ObjectKey, ObjectKind, ObjectMeta, ObjectName, ObjectRef, ObjectUid,
 };
+pub use self::stop::{StopCause, Termination, TerminationCode};
 pub use self::types::{Batch, ChangeKind, Event};

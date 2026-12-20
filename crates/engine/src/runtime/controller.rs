@@ -66,8 +66,13 @@ impl Controller {
         let flows = self.deps.storage.list_flows().await?;
         let versions = self.deps.storage.list_flow_versions().await?;
         let executions = self.deps.storage.list_executions().await?;
+        let fibers = self.deps.storage.list_fibers().await?;
         let activities = self.deps.storage.list_activities().await?;
-        if flows.is_empty() && versions.is_empty() && executions.is_empty() && activities.is_empty()
+        if flows.is_empty()
+            && versions.is_empty()
+            && executions.is_empty()
+            && fibers.is_empty()
+            && activities.is_empty()
         {
             return Ok(());
         }
@@ -77,6 +82,7 @@ impl Controller {
                 .map(Event::created)
                 .chain(versions.into_iter().map(Event::created))
                 .chain(executions.into_iter().map(Event::created))
+                .chain(fibers.into_iter().map(Event::created))
                 .chain(activities.into_iter().map(Event::created))
                 .collect(),
         );

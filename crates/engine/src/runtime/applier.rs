@@ -104,6 +104,9 @@ impl EventApplier {
                 (Object::Execution(execution), ChangeKind::Deleted) => {
                     txn.delete_execution(execution.clone())
                 }
+                (Object::Fiber(fiber), ChangeKind::Created) => txn.create_fiber(fiber.clone()),
+                (Object::Fiber(fiber), ChangeKind::Modified) => txn.update_fiber(fiber.clone()),
+                (Object::Fiber(fiber), ChangeKind::Deleted) => txn.delete_fiber(fiber.clone()),
                 (Object::Activity(activity), ChangeKind::Created) => {
                     txn.create_activity(activity.clone())
                 }

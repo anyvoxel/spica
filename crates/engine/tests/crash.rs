@@ -9,8 +9,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use spica_engine::{
-    Activity, ActivityPhase, Execution, ExecutionError, ExecutionPhase, FlowVersion, ObjectKey,
-    ObjectKind, ObjectName,
+    Activity, ActivityState, Execution, ExecutionError, ExecutionState, FlowVersion, ObjectKey,
+    ObjectKind, ObjectName, StopCause,
 };
 
 use support::{Gate, Point, Server};
@@ -106,7 +106,7 @@ async fn completed_run(server: &Server, flow: &str, run: &str) {
         .await
         .expect("the run is created");
     execution_until(server, run, |row| {
-        row.status.phase == ExecutionPhase::Completed
+        matches!(row.status.state, ExecutionState::Completed(_))
     })
     .await;
 }
@@ -147,7 +147,13 @@ async fn deleted_by(server: &Server, execution: &str) {
             .await
             .expect("the read succeeds")
             .is_empty();
-        if gone && drained {
+        let frameless = server
+            .engine
+            .get_fiber(execution)
+            .await
+            .expect("the read succeeds")
+            .is_none();
+        if gone && drained && frameless {
             return;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -184,7 +190,7 @@ fn a_run_whose_creation_was_applied_before_the_crash_finishes_after_a_restart() 
 
         assert_eq!(hit.point(), Point::AfterApply);
         execution_until(&server, "run-1", |run| {
-            run.status.phase == ExecutionPhase::Running
+            run.status.state == ExecutionState::Running
         })
         .await;
         assert_eq!(
@@ -202,12 +208,12 @@ fn a_run_whose_creation_was_applied_before_the_crash_finishes_after_a_restart() 
     runtime.block_on(async {
         let (server, _watcher) = support::start(log.path(), storage.path()).await;
         execution_until(&server, "run-1", |run| {
-            run.status.phase == ExecutionPhase::Completed
+            matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
         assert_eq!(
             server.entries().await,
-            5,
+            7,
             "the restart drives the run to completion and appends exactly that work"
         );
         let activity = server
@@ -216,7 +222,10 @@ fn a_run_whose_creation_was_applied_before_the_crash_finishes_after_a_restart() 
             .await
             .expect("the read succeeds")
             .expect("the activity survived");
-        assert_eq!(activity.status.phase, ActivityPhase::Completed);
+        assert!(matches!(
+            activity.status.state,
+            ActivityState::Completed { .. }
+        ));
     });
 }
 
@@ -251,8 +260,8 @@ fn a_run_whose_completion_was_never_appended_finishes_after_a_restart() {
         assert_eq!(hit.point(), Point::BeforeAppend);
         assert_eq!(
             server.entries().await,
-            3,
-            "the flow, the run and the Activity exist; the completion does not"
+            4,
+            "the flow, the run, the frame and the Activity exist; the completion does not"
         );
         let activity = server
             .engine
@@ -260,9 +269,9 @@ fn a_run_whose_completion_was_never_appended_finishes_after_a_restart() {
             .await
             .expect("the read succeeds")
             .expect("the activity is there");
-        assert_eq!(activity.status.phase, ActivityPhase::Running);
+        assert_eq!(activity.status.state, ActivityState::Running);
         execution_until(&server, "run-1", |run| {
-            run.status.phase == ExecutionPhase::Running
+            run.status.state == ExecutionState::Running
         })
         .await;
         (server, hit)
@@ -275,12 +284,12 @@ fn a_run_whose_completion_was_never_appended_finishes_after_a_restart() {
     runtime.block_on(async {
         let (server, _watcher) = support::start(log.path(), storage.path()).await;
         execution_until(&server, "run-1", |run| {
-            run.status.phase == ExecutionPhase::Completed
+            matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
         assert_eq!(
             server.entries().await,
-            5,
+            7,
             "the restart re-runs the unrecorded Activity and finishes the run"
         );
     });
@@ -316,8 +325,8 @@ fn a_run_whose_completion_was_applied_before_the_crash_finishes_after_a_restart(
         assert_eq!(hit.point(), Point::AfterApply);
         assert_eq!(
             server.entries().await,
-            4,
-            "the flow, the run, the Activity and its completion are on the log"
+            5,
+            "the flow, the run, the frame, the Activity and its completion are on the log"
         );
         let activity = server
             .engine
@@ -325,9 +334,12 @@ fn a_run_whose_completion_was_applied_before_the_crash_finishes_after_a_restart(
             .await
             .expect("the read succeeds")
             .expect("the activity is there");
-        assert_eq!(activity.status.phase, ActivityPhase::Completed);
+        assert!(matches!(
+            activity.status.state,
+            ActivityState::Completed { .. }
+        ));
         execution_until(&server, "run-1", |run| {
-            run.status.phase == ExecutionPhase::Running
+            run.status.state == ExecutionState::Running
         })
         .await;
         (server, hit)
@@ -340,13 +352,13 @@ fn a_run_whose_completion_was_applied_before_the_crash_finishes_after_a_restart(
     runtime.block_on(async {
         let (server, _watcher) = support::start(log.path(), storage.path()).await;
         execution_until(&server, "run-1", |run| {
-            run.status.phase == ExecutionPhase::Completed
+            matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
         assert_eq!(
             server.entries().await,
-            5,
-            "the restart only has the run's completion left to record"
+            7,
+            "the restart only has the frame's and the run's completion left to record"
         );
     });
 }
@@ -373,7 +385,7 @@ fn a_deletion_whose_mark_was_applied_before_the_crash_completes_after_a_restart(
             .await
             .expect("the run is created");
         execution_until(&server, "run-1", |run| {
-            run.status.phase == ExecutionPhase::Completed
+            matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
 
@@ -394,7 +406,7 @@ fn a_deletion_whose_mark_was_applied_before_the_crash_completes_after_a_restart(
         .await;
         assert_eq!(
             server.entries().await,
-            6,
+            8,
             "the mark is the only entry the deletion has recorded so far"
         );
         (server, hit)
@@ -455,7 +467,7 @@ fn a_create_whose_answer_was_lost_is_refused_when_retried() {
     runtime.block_on(async {
         let (server, _watcher) = support::start(log.path(), storage.path()).await;
         execution_until(&server, "run-1", |run| {
-            run.status.phase == ExecutionPhase::Completed
+            matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
 
@@ -470,7 +482,7 @@ fn a_create_whose_answer_was_lost_is_refused_when_retried() {
         );
         assert_eq!(
             server.entries().await,
-            5,
+            7,
             "the refused retry appends nothing"
         );
     });
@@ -561,7 +573,7 @@ fn a_lost_projection_is_rebuilt_from_the_log() {
             .await
             .expect("the run is created");
         execution_until(&server, "run-1", |run| {
-            run.status.phase == ExecutionPhase::Completed
+            matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
         server
@@ -574,7 +586,7 @@ fn a_lost_projection_is_rebuilt_from_the_log() {
     runtime.block_on(async {
         let (server, _watcher) = support::start(log.path(), empty.path()).await;
         execution_until(&server, "run-1", |run| {
-            run.status.phase == ExecutionPhase::Completed
+            matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
         assert_eq!(
@@ -593,7 +605,10 @@ fn a_lost_projection_is_rebuilt_from_the_log() {
             .await
             .expect("the read succeeds")
             .expect("the activity was rebuilt from the log");
-        assert_eq!(activity.status.phase, ActivityPhase::Completed);
+        assert!(matches!(
+            activity.status.state,
+            ActivityState::Completed { .. }
+        ));
         assert_eq!(
             server.entries().await,
             entries,
@@ -625,7 +640,7 @@ fn a_partially_lost_projection_is_rebuilt_by_replaying_from_the_start() {
             .await
             .expect("the run is created");
         execution_until(&server, "run-1", |run| {
-            run.status.phase == ExecutionPhase::Completed
+            matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
         server
@@ -639,7 +654,7 @@ fn a_partially_lost_projection_is_rebuilt_by_replaying_from_the_start() {
     runtime.block_on(async {
         let (server, _watcher) = support::start(log.path(), storage.path()).await;
         execution_until(&server, "run-1", |run| {
-            run.status.phase == ExecutionPhase::Completed
+            matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
         let activity = server
@@ -648,7 +663,10 @@ fn a_partially_lost_projection_is_rebuilt_by_replaying_from_the_start() {
             .await
             .expect("the read succeeds")
             .expect("the activity is there");
-        assert_eq!(activity.status.phase, ActivityPhase::Completed);
+        assert!(matches!(
+            activity.status.state,
+            ActivityState::Completed { .. }
+        ));
         assert_eq!(
             server.entries().await,
             entries,
@@ -687,8 +705,8 @@ fn a_run_whose_activity_creation_was_never_appended_finishes_after_a_restart() {
         assert_eq!(hit.point(), Point::BeforeAppend);
         assert_eq!(
             server.entries().await,
-            2,
-            "the flow and the run are on the log; the Activity never was"
+            3,
+            "the flow, the run and its frame are on the log; the Activity never was"
         );
         assert!(
             server
@@ -709,12 +727,12 @@ fn a_run_whose_activity_creation_was_never_appended_finishes_after_a_restart() {
     runtime.block_on(async {
         let (server, _watcher) = support::start(log.path(), storage.path()).await;
         execution_until(&server, "run-1", |run| {
-            run.status.phase == ExecutionPhase::Completed
+            matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
         assert_eq!(
             server.entries().await,
-            5,
+            7,
             "the restart activates the state again and records the whole run"
         );
     });
@@ -748,10 +766,10 @@ fn a_run_whose_activity_creation_was_appended_but_never_applied_finishes_after_a
         let hit = watcher.next().await;
 
         assert_eq!(hit.point(), Point::AfterAppend);
-        assert_eq!(hit.position(), 3);
+        assert_eq!(hit.position(), 4);
         assert_eq!(
             server.entries().await,
-            3,
+            4,
             "the Activity's creation is durable, whatever the projection has folded"
         );
         (server, hit)
@@ -764,7 +782,7 @@ fn a_run_whose_activity_creation_was_appended_but_never_applied_finishes_after_a
     runtime.block_on(async {
         let (server, _watcher) = support::start(log.path(), storage.path()).await;
         execution_until(&server, "run-1", |run| {
-            run.status.phase == ExecutionPhase::Completed
+            matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
         let activity = server
@@ -773,11 +791,14 @@ fn a_run_whose_activity_creation_was_appended_but_never_applied_finishes_after_a
             .await
             .expect("the read succeeds")
             .expect("the activity is there");
-        assert_eq!(activity.status.phase, ActivityPhase::Completed);
+        assert!(matches!(
+            activity.status.state,
+            ActivityState::Completed { .. }
+        ));
         assert_eq!(
             server.entries().await,
-            5,
-            "the same Activity finishes once, and the run completes once"
+            7,
+            "the same Activity finishes once, and the frame and the run complete once"
         );
     });
 }
@@ -811,10 +832,10 @@ fn a_run_whose_activity_creation_was_applied_before_the_crash_finishes_after_a_r
 
         assert_eq!(hit.point(), Point::AfterApply);
         activity_until(&server, "run-1", "Init", |activity| {
-            activity.status.phase == ActivityPhase::Running
+            activity.status.state == ActivityState::Running
         })
         .await;
-        assert_eq!(server.entries().await, 3);
+        assert_eq!(server.entries().await, 4);
         (server, hit)
     });
 
@@ -825,7 +846,7 @@ fn a_run_whose_activity_creation_was_applied_before_the_crash_finishes_after_a_r
     runtime.block_on(async {
         let (server, _watcher) = support::start(log.path(), storage.path()).await;
         execution_until(&server, "run-1", |run| {
-            run.status.phase == ExecutionPhase::Completed
+            matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
         assert_eq!(
@@ -838,7 +859,7 @@ fn a_run_whose_activity_creation_was_applied_before_the_crash_finishes_after_a_r
             1,
             "the recovered Activity is the only one the run has"
         );
-        assert_eq!(server.entries().await, 5);
+        assert_eq!(server.entries().await, 7);
     });
 }
 
@@ -872,9 +893,9 @@ fn a_run_that_was_completed_before_the_crash_is_not_advanced_again() {
         let hit = watcher.next().await;
 
         assert_eq!(hit.point(), Point::AfterApply);
-        assert_eq!(hit.position(), 5);
+        assert_eq!(hit.position(), 7);
         execution_until(&server, "run-1", |run| {
-            run.status.phase == ExecutionPhase::Completed
+            matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
         (server, hit)
@@ -887,14 +908,14 @@ fn a_run_that_was_completed_before_the_crash_is_not_advanced_again() {
     runtime.block_on(async {
         let (server, _watcher) = support::start(log.path(), storage.path()).await;
         execution_until(&server, "run-1", |run| {
-            run.status.phase == ExecutionPhase::Completed
+            matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
         // Give a wrongful duplicate append the time to show up before asserting that none happened.
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(
             server.entries().await,
-            5,
+            7,
             "a completed run is not pushed forward again by the restart"
         );
     });
@@ -985,7 +1006,7 @@ fn a_delete_whose_answer_was_lost_is_refused_when_retried() {
         let hit = watcher.next().await;
 
         assert_eq!(hit.point(), Point::AfterAppend);
-        assert_eq!(hit.position(), 6, "the mark is the deletion's first entry");
+        assert_eq!(hit.position(), 8, "the mark is the deletion's first entry");
         (server, hit)
     });
 
@@ -993,8 +1014,8 @@ fn a_delete_whose_answer_was_lost_is_refused_when_retried() {
     drop(hit);
 
     // The retry needs the run to still be there. Holding the Activity's removal after it commits leaves the
-    // run marked and unremoved — its reconciler is only woken by the removal being announced — while the
-    // execution's key stays free for the retried request.
+    // run and its frame marked and unremoved — the frame's reconciler is only woken by the removal being
+    // announced — while the execution's key stays free for the retried request.
     let (gate, mut watcher) = Gate::new();
     gate.hold(Point::AfterApply, Some(activity_key("run-1", "Init")), 2);
     let log_path = log.path().to_path_buf();
@@ -1007,8 +1028,8 @@ fn a_delete_whose_answer_was_lost_is_refused_when_retried() {
         assert_eq!(hit.point(), Point::AfterApply);
         assert_eq!(
             server.entries().await,
-            8,
-            "the Activity's mark and removal are recorded, the run's removal is not"
+            11,
+            "the Activity's mark and removal are recorded, the frame's and the run's removal are not"
         );
         let error = server
             .engine
@@ -1021,7 +1042,7 @@ fn a_delete_whose_answer_was_lost_is_refused_when_retried() {
         );
         assert_eq!(
             server.entries().await,
-            8,
+            11,
             "the refused retry appends nothing"
         );
 
@@ -1029,8 +1050,8 @@ fn a_delete_whose_answer_was_lost_is_refused_when_retried() {
         deleted_by(&server, "run-1").await;
         assert_eq!(
             server.entries().await,
-            9,
-            "the rest of the deletion records the Activity's mark, its removal and the run's"
+            13,
+            "the rest of the deletion records the frame's and the run's removals"
         );
     });
 }
@@ -1065,7 +1086,7 @@ fn a_deletion_whose_activity_was_removed_before_the_crash_completes_after_a_rest
         let hit = watcher.next().await;
 
         assert_eq!(hit.point(), Point::AfterApply);
-        assert_eq!(hit.position(), 8);
+        assert_eq!(hit.position(), 11);
         assert!(
             server
                 .engine
@@ -1097,8 +1118,8 @@ fn a_deletion_whose_activity_was_removed_before_the_crash_completes_after_a_rest
         deleted_by(&server, "run-1").await;
         assert_eq!(
             server.entries().await,
-            9,
-            "the restart records only the run's removal"
+            13,
+            "the restart records only the frame's and the run's removals"
         );
     });
 }
@@ -1131,23 +1152,23 @@ fn a_deletion_of_a_running_run_finishes_after_a_restart() {
             .expect("the run is created");
         let hit = watcher.next().await;
         assert_eq!(hit.point(), Point::BeforeAppend);
-        assert_eq!(server.entries().await, 3);
+        assert_eq!(server.entries().await, 4);
 
         server
             .engine
             .delete_execution("run-1")
             .await
             .expect("the deletion is requested");
-        // The run's reconciler marks the Activity, but its own job cannot remove it while the completion is
-        // held, so both marks are durable and nothing has been removed.
+        // The run's frame marks the Activity, but the Activity's own job cannot remove it while the completion
+        // is held, so every mark is durable and nothing has been removed.
         activity_until(&server, "run-1", "Init", |activity| {
             activity.meta.deletion_timestamp.is_some()
         })
         .await;
         assert_eq!(
             server.entries().await,
-            5,
-            "the run's mark and the Activity's mark are recorded"
+            7,
+            "the run's mark, the frame's mark and the Activity's mark are recorded"
         );
         (server, hit)
     });
@@ -1161,7 +1182,7 @@ fn a_deletion_of_a_running_run_finishes_after_a_restart() {
         deleted_by(&server, "run-1").await;
         assert_eq!(
             server.entries().await,
-            7,
+            10,
             "a marked running Activity is removed without being run to its end"
         );
     });
@@ -1226,12 +1247,12 @@ fn a_crash_during_recovery_resumes_the_replay() {
     runtime.block_on(async {
         let (server, _watcher) = support::start(log.path(), storage.path()).await;
         execution_until(&server, "run-1", |run| {
-            run.status.phase == ExecutionPhase::Completed
+            matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
         assert_eq!(
             server.entries().await,
-            5,
+            7,
             "the interrupted recovery continues instead of replaying from the start"
         );
     });
@@ -1264,7 +1285,7 @@ fn a_restart_recovers_every_run_and_survives_being_recovered_again() {
         }
         server
     });
-    assert_eq!(runtime.block_on(server.entries()), 15);
+    assert_eq!(runtime.block_on(server.entries()), 21);
     support::crash(server, runtime);
 
     let runtime = support::runtime();
@@ -1272,7 +1293,7 @@ fn a_restart_recovers_every_run_and_survives_being_recovered_again() {
         let (server, _watcher) = support::start(log.path(), storage.path()).await;
         for run in ["run-a", "run-b", "run-c"] {
             execution_until(&server, run, |row| {
-                row.status.phase == ExecutionPhase::Completed
+                matches!(row.status.state, ExecutionState::Completed(_))
             })
             .await;
         }
@@ -1280,7 +1301,7 @@ fn a_restart_recovers_every_run_and_survives_being_recovered_again() {
     });
     assert_eq!(
         runtime.block_on(server.entries()),
-        15,
+        21,
         "recovering three runs replays their history instead of recording it again"
     );
     support::crash(server, runtime);
@@ -1290,13 +1311,13 @@ fn a_restart_recovers_every_run_and_survives_being_recovered_again() {
         let (server, _watcher) = support::start(log.path(), storage.path()).await;
         for run in ["run-a", "run-b", "run-c"] {
             execution_until(&server, run, |row| {
-                row.status.phase == ExecutionPhase::Completed
+                matches!(row.status.state, ExecutionState::Completed(_))
             })
             .await;
         }
         assert_eq!(
             server.entries().await,
-            15,
+            21,
             "a recovered projection can be recovered again unchanged"
         );
     });
@@ -1341,12 +1362,12 @@ fn a_failed_commit_exits_the_process_and_a_restart_continues() {
     runtime.block_on(async {
         let (server, _watcher) = support::start(log.path(), storage.path()).await;
         execution_until(&server, "run-1", |run| {
-            run.status.phase == ExecutionPhase::Completed
+            matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
         assert_eq!(
             server.entries().await,
-            5,
+            7,
             "the entry the failed commit could not fold is replayed and the run finishes"
         );
     });
@@ -1365,7 +1386,7 @@ fn failed_commit_child() {
     let runtime = support::runtime();
     runtime.block_on(async {
         let (gate, _watcher) = Gate::new();
-        // The third commit is the Activity's creation: the flow and the run fold, the Activity does not.
+        // The third commit is the frame's creation: the flow and the run fold, the frame does not.
         gate.fail_commit(3);
         let server = support::start_with(gate, Path::new(&log), Path::new(&storage)).await;
         server
@@ -1415,7 +1436,7 @@ fn a_cancel_whose_mark_was_applied_before_the_crash_ends_the_run_after_a_restart
             .expect("the run is created");
         let completion = watcher.next().await;
         assert_eq!(completion.point(), Point::BeforeAppend);
-        assert_eq!(server.entries().await, 3);
+        assert_eq!(server.entries().await, 4);
 
         server
             .gate
@@ -1426,11 +1447,11 @@ fn a_cancel_whose_mark_was_applied_before_the_crash_ends_the_run_after_a_restart
         });
         let mark = watcher.next().await;
         assert_eq!(mark.point(), Point::AfterApply);
-        assert_eq!(mark.position(), 4);
-        let row = execution_until(&server, "run-1", |run| run.spec.cancel).await;
+        assert_eq!(mark.position(), 5);
+        let row = execution_until(&server, "run-1", |run| run.spec.stop.is_some()).await;
         assert_eq!(
-            row.status.phase,
-            ExecutionPhase::Running,
+            row.status.state,
+            ExecutionState::Running,
             "the mark is recorded, but the run has not acted on it yet"
         );
         (server, completion, mark)
@@ -1444,7 +1465,7 @@ fn a_cancel_whose_mark_was_applied_before_the_crash_ends_the_run_after_a_restart
     runtime.block_on(async {
         let (server, _watcher) = support::start(log.path(), storage.path()).await;
         execution_until(&server, "run-1", |run| {
-            run.status.phase == ExecutionPhase::Cancelled
+            run.status.state == ExecutionState::Cancelled
         })
         .await;
         // Which woken job reads the mark first decides whether the child finishes its step or records the
@@ -1464,8 +1485,8 @@ fn a_cancel_whose_mark_was_applied_before_the_crash_ends_the_run_after_a_restart
             .expect("the read succeeds")
             .expect("the activity is there");
         assert_ne!(
-            activity.status.phase,
-            ActivityPhase::Running,
+            activity.status.state,
+            ActivityState::Running,
             "the run only ended once its child did"
         );
     });
@@ -1498,7 +1519,7 @@ fn a_cancel_whose_mark_was_never_appended_is_lost_with_the_crash() {
             .expect("the run is created");
         let completion = watcher.next().await;
         assert_eq!(completion.point(), Point::BeforeAppend);
-        assert_eq!(server.entries().await, 3);
+        assert_eq!(server.entries().await, 4);
 
         server
             .gate
@@ -1511,7 +1532,7 @@ fn a_cancel_whose_mark_was_never_appended_is_lost_with_the_crash() {
         assert_eq!(lost.point(), Point::BeforeAppend);
         assert_eq!(
             server.entries().await,
-            3,
+            4,
             "the mark never became durable, so the caller's intent is gone with the process"
         );
         (server, completion, lost)
@@ -1525,12 +1546,12 @@ fn a_cancel_whose_mark_was_never_appended_is_lost_with_the_crash() {
     runtime.block_on(async {
         let (server, _watcher) = support::start(log.path(), storage.path()).await;
         execution_until(&server, "run-1", |run| {
-            run.status.phase == ExecutionPhase::Completed
+            matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
         assert_eq!(
             server.entries().await,
-            5,
+            7,
             "the restart finishes the run that nothing cancelled"
         );
 
@@ -1545,7 +1566,7 @@ fn a_cancel_whose_mark_was_never_appended_is_lost_with_the_crash() {
         );
         assert_eq!(
             server.entries().await,
-            5,
+            7,
             "the refused retry appends nothing"
         );
     });
@@ -1578,7 +1599,7 @@ fn a_cancel_whose_mark_was_appended_but_never_applied_ends_the_run_after_a_resta
             .expect("the run is created");
         let completion = watcher.next().await;
         assert_eq!(completion.point(), Point::BeforeAppend);
-        assert_eq!(server.entries().await, 3);
+        assert_eq!(server.entries().await, 4);
 
         server
             .gate
@@ -1589,10 +1610,10 @@ fn a_cancel_whose_mark_was_appended_but_never_applied_ends_the_run_after_a_resta
         });
         let mark = watcher.next().await;
         assert_eq!(mark.point(), Point::AfterAppend);
-        assert_eq!(mark.position(), 4);
+        assert_eq!(mark.position(), 5);
         assert_eq!(
             server.entries().await,
-            4,
+            5,
             "the mark is durable before the engine answers"
         );
         let row = server
@@ -1602,7 +1623,7 @@ fn a_cancel_whose_mark_was_appended_but_never_applied_ends_the_run_after_a_resta
             .expect("the read succeeds")
             .expect("the run is there");
         assert!(
-            !row.spec.cancel,
+            row.spec.stop.is_none(),
             "the mark is on the log, not yet in the projection"
         );
         (server, completion, mark)
@@ -1626,7 +1647,7 @@ fn a_cancel_whose_mark_was_appended_but_never_applied_ends_the_run_after_a_resta
         );
 
         execution_until(&server, "run-1", |run| {
-            run.status.phase == ExecutionPhase::Cancelled
+            run.status.state == ExecutionState::Cancelled
         })
         .await;
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1667,9 +1688,9 @@ fn a_cancel_whose_mark_reached_its_activity_before_the_crash_ends_the_run_after_
             .expect("the run is created");
         let completion = watcher.next().await;
         assert_eq!(completion.point(), Point::BeforeAppend);
-        assert_eq!(server.entries().await, 3);
+        assert_eq!(server.entries().await, 4);
 
-        // The child's only remaining append is the mark the run is about to write, since its completion is
+        // The child's only remaining append is the mark the frame is about to write, since its completion is
         // still held.
         server
             .gate
@@ -1679,20 +1700,23 @@ fn a_cancel_whose_mark_reached_its_activity_before_the_crash_ends_the_run_after_
             .cancel_execution("run-1")
             .await
             .expect("the cancel is accepted");
-        assert!(answered.spec.cancel, "the answer carries the mark");
+        assert!(
+            answered.spec.stop == Some(StopCause::Cancel),
+            "the answer carries the mark"
+        );
         assert_eq!(
-            answered.status.phase,
-            ExecutionPhase::Running,
+            answered.status.state,
+            ExecutionState::Running,
             "accepting the cancel is not carrying it out"
         );
 
         let mark = watcher.next().await;
         assert_eq!(mark.point(), Point::AfterAppend);
-        assert_eq!(mark.position(), 5);
+        assert_eq!(mark.position(), 7);
         assert_eq!(
             server.entries().await,
-            5,
-            "the run's mark on its child is durable"
+            7,
+            "the frame's mark on its child is durable"
         );
         let activity = server
             .engine
@@ -1701,7 +1725,7 @@ fn a_cancel_whose_mark_reached_its_activity_before_the_crash_ends_the_run_after_
             .expect("the read succeeds")
             .expect("the activity is there");
         assert!(
-            !activity.spec.cancel,
+            activity.spec.stop.is_none(),
             "the child's mark is on the log, not yet in the projection"
         );
         (server, completion, mark)
@@ -1715,7 +1739,7 @@ fn a_cancel_whose_mark_reached_its_activity_before_the_crash_ends_the_run_after_
     runtime.block_on(async {
         let (server, _watcher) = support::start(log.path(), storage.path()).await;
         execution_until(&server, "run-1", |run| {
-            run.status.phase == ExecutionPhase::Cancelled
+            run.status.state == ExecutionState::Cancelled
         })
         .await;
         let activity = server
@@ -1725,14 +1749,14 @@ fn a_cancel_whose_mark_reached_its_activity_before_the_crash_ends_the_run_after_
             .expect("the read succeeds")
             .expect("the activity is there");
         assert_eq!(
-            activity.status.phase,
-            ActivityPhase::Cancelled,
+            activity.status.state,
+            ActivityState::Cancelled,
             "the child recorded the end it was asked for"
         );
         assert_eq!(
             server.entries().await,
-            8,
-            "the restart records the child's stop, its end and the run's"
+            11,
+            "the restart records the child's stop, its end, the frame's and the run's"
         );
     });
 }

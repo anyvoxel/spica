@@ -6,7 +6,9 @@
 
 use async_trait::async_trait;
 
-use spica_protocol::{Activity, Batch, Execution, ExecutionError, Flow, FlowVersion, ObjectKey};
+use spica_protocol::{
+    Activity, Batch, Execution, ExecutionError, Fiber, Flow, FlowVersion, ObjectKey,
+};
 
 /// The projection: object rows folded from the log. It is a cache and never the authority (§5.1), so
 /// it may be dropped and rebuilt from the log at any time.
@@ -29,6 +31,11 @@ pub trait Storage: Send + Sync {
 
     /// Every Execution row.
     async fn list_executions(&self) -> Result<Vec<Execution>, ExecutionError>;
+
+    async fn get_fiber(&self, key: &ObjectKey) -> Result<Option<Fiber>, ExecutionError>;
+
+    /// Every Fiber row.
+    async fn list_fibers(&self) -> Result<Vec<Fiber>, ExecutionError>;
 
     async fn get_activity(&self, key: &ObjectKey) -> Result<Option<Activity>, ExecutionError>;
 
@@ -98,6 +105,15 @@ pub trait Txn: Send {
     /// Stage the removal of an Execution.
     fn delete_execution(&mut self, execution: Execution);
 
+    /// Stage a Fiber that did not exist.
+    fn create_fiber(&mut self, fiber: Fiber);
+
+    /// Stage a change to a Fiber that exists.
+    fn update_fiber(&mut self, fiber: Fiber);
+
+    /// Stage the removal of a Fiber.
+    fn delete_fiber(&mut self, fiber: Fiber);
+
     /// Stage an Activity that did not exist.
     fn create_activity(&mut self, activity: Activity);
 
@@ -120,6 +136,9 @@ pub trait Txn: Send {
 
     /// Read an Execution: what this transaction has staged, or else what is already committed.
     async fn get_execution(&self, key: &ObjectKey) -> Result<Option<Execution>, ExecutionError>;
+
+    /// Read a Fiber the same way.
+    async fn get_fiber(&self, key: &ObjectKey) -> Result<Option<Fiber>, ExecutionError>;
 
     /// Read an Activity the same way.
     async fn get_activity(&self, key: &ObjectKey) -> Result<Option<Activity>, ExecutionError>;
