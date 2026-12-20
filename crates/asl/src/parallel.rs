@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
 
-use crate::{AssignObject, Catcher, Retrier, State};
+use crate::{AssignObject, Catcher, Retrier, State, Transition};
 
 /// A branch is an element of a `Parallel` state's `branches` array. It is a self-contained
 /// sub-state-machine executed concurrently with the other branches; states within a branch
@@ -59,13 +59,10 @@ pub struct ParallelState {
     /// surrounded by `{% %}` is evaluated as JSONata.
     pub assign: Option<AssignObject>,
 
-    /// Optional. The name of the next state that is run when all branches terminate. One of
-    /// `next` or `end` must be set.
-    pub next: Option<String>,
-
-    /// Optional. Designates this state as a terminal state (ends the execution) when `true`.
-    /// One of `next` or `end` must be set.
-    pub end: Option<bool>,
+    /// Required. Where the run goes when all branches terminate: `Next` (a state name) or
+    /// `End: true` (the execution ends).
+    #[serde(flatten)]
+    pub transition: Transition,
 
     /// Required. An array of branch objects to execute in parallel. Each branch is a
     /// self-contained sub-state-machine (with its own `StartAt` and `States`); states within a
@@ -90,7 +87,7 @@ mod tests {
     use std::error::Error;
 
     use super::Branch;
-    use crate::State;
+    use crate::{State, Transition};
 
     #[test]
     fn test_parallel_state_branches() -> Result<(), Box<dyn Error>> {
@@ -128,8 +125,7 @@ mod tests {
             panic!("expected Parallel state, got {:?}", value);
         };
 
-        assert_eq!(parallel.next, None);
-        assert_eq!(parallel.end, Some(true));
+        assert_eq!(parallel.transition, Transition::End);
         assert_eq!(parallel.branches.len(), 2);
 
         let addr = &parallel.branches[0];
@@ -185,8 +181,10 @@ mod tests {
             panic!("expected Parallel state, got {:?}", value);
         };
 
-        assert_eq!(parallel.next.as_deref(), Some("MergeResults"));
-        assert_eq!(parallel.end, None);
+        assert_eq!(
+            parallel.transition,
+            Transition::Next("MergeResults".to_string())
+        );
 
         let retry = parallel.retry.as_ref().expect("retry should be present");
         assert_eq!(retry.len(), 1);

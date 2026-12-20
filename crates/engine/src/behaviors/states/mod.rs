@@ -11,7 +11,7 @@ pub(crate) mod wait;
 use std::fmt::Display;
 
 use serde_json::{Map, Value};
-use spica_asl::{AssignObject, State, StateMachine};
+use spica_asl::{AssignObject, State, StateMachine, Transition};
 use spica_jsonata::EvaluationContext;
 use spica_protocol::{Activity, Continuation, Ending, Termination};
 use tracing::info;
@@ -58,6 +58,31 @@ fn evaluation_context(activity: &Activity) -> EvaluationContext<'_> {
     EvaluationContext {
         input: &activity.spec.input,
         variables: &activity.spec.variables,
+    }
+}
+
+/// What a definition's `Transition` tells the frame to do after the step: follow it to the named
+/// state, or end the path successfully.
+pub(crate) fn to_continuation(transition: &Transition) -> Continuation {
+    match transition {
+        Transition::Next(next) => Continuation::Next(next.clone()),
+        Transition::End => Continuation::End(Ending::Succeed),
+    }
+}
+
+/// A `Next` or `Default` must name a state the machine defines; anything else makes the definition
+/// one the engine cannot run.
+pub(crate) fn require_defined(
+    machine: &StateMachine,
+    state: &str,
+    target: &str,
+) -> Result<(), String> {
+    if machine.states.contains_key(target) {
+        Ok(())
+    } else {
+        Err(format!(
+            "the state {state:?} goes to {target:?}, which is not defined"
+        ))
     }
 }
 

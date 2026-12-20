@@ -1,11 +1,14 @@
 use spica_asl::{PassState, StateMachine};
-use spica_protocol::{Activity, Continuation, Ending};
+use spica_protocol::{Activity, Continuation};
 use tracing::debug;
 
 use crate::error::ExecutionError;
 use crate::runtime::ReconcileCtx;
 
-use super::{evaluate_assign, evaluate_output, fail_query_evaluation, terminate_inconsistent};
+use super::{
+    evaluate_assign, evaluate_output, fail_query_evaluation, require_defined,
+    terminate_inconsistent, to_continuation,
+};
 
 /// Runs a Pass state to its end: evaluates its output and assignments, and records where the run goes next.
 pub(crate) struct PassStateReconciler;
@@ -17,24 +20,10 @@ impl PassStateReconciler {
         pass: &PassState,
         machine: &StateMachine,
     ) -> Result<(), ExecutionError> {
-        let continuation = match (&pass.next, pass.end) {
-            (Some(next), None) => Continuation::Next(next.clone()),
-            (None, Some(true)) => Continuation::End(Ending::Succeed),
-            _ => {
-                let reason = format!(
-                    "the state {:?} must name exactly one of Next or End: true",
-                    activity.spec.state
-                );
-                return terminate_inconsistent(ctx, activity, reason);
-            }
-        };
+        let continuation = to_continuation(&pass.transition);
         if let Continuation::Next(next) = &continuation
-            && !machine.states.contains_key(next)
+            && let Err(reason) = require_defined(machine, &activity.spec.state, next)
         {
-            let reason = format!(
-                "the state {:?} goes to {next:?}, which is not defined",
-                activity.spec.state
-            );
             return terminate_inconsistent(ctx, activity, reason);
         }
         // ASL evaluates Output and Assign in parallel against what the state entered with, so neither
