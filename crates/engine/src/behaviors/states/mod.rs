@@ -5,6 +5,7 @@
 pub(crate) mod choice;
 pub(crate) mod fail;
 pub(crate) mod map;
+pub(crate) mod parallel;
 pub(crate) mod pass;
 pub(crate) mod succeed;
 pub(crate) mod wait;
@@ -24,6 +25,7 @@ use crate::runtime::ReconcileCtx;
 use self::choice::ChoiceStateReconciler;
 use self::fail::FailStateReconciler;
 use self::map::MapStateReconciler;
+use self::parallel::ParallelStateReconciler;
 use self::pass::PassStateReconciler;
 use self::succeed::SucceedStateReconciler;
 use self::wait::WaitStateReconciler;
@@ -48,9 +50,12 @@ pub(crate) async fn reconcile_state(
         State::Succeed(succeed) => SucceedStateReconciler::reconcile(ctx, activity, succeed),
         State::Fail(fail) => FailStateReconciler::reconcile(ctx, activity, fail),
         State::Map(map) => MapStateReconciler::reconcile(ctx, activity, map, machine, fiber).await,
+        State::Parallel(parallel) => {
+            ParallelStateReconciler::reconcile(ctx, activity, parallel, machine, fiber).await
+        }
         other => {
             let reason = format!(
-                "the state {:?} is a {}, but only Pass, Wait, Choice, Map, Succeed and Fail are supported",
+                "the state {:?} is a {}, but only Pass, Wait, Choice, Map, Parallel, Succeed and Fail are supported",
                 activity.spec.state,
                 state_type(other)
             );
