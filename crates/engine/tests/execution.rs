@@ -10,7 +10,7 @@ use serde_json::json;
 use spica_engine::{
     Activity, ActivityState, ChangeKind, Completion, Continuation, Ending, Engine, EngineBuilder,
     Execution, ExecutionError, ExecutionState, InMemoryLogStream, InMemoryStorage, Job, JobState,
-    LogStream, Object, ObjectKind, Storage,
+    LogStream, Object, ObjectKind, ObjectUid, Storage,
 };
 
 use support::ActivityLookup;
@@ -300,7 +300,6 @@ async fn deletions_of(logstream: &Arc<dyn LogStream>, execution: &str) -> (usize
     let mut executions = 0;
     let mut fibers = 0;
     let mut activities = 0;
-    let prefix = format!("{execution}.");
     let mut position = 1;
     while let Some((_, batch)) = logstream
         .stream_read(position)
@@ -314,7 +313,10 @@ async fn deletions_of(logstream: &Arc<dyn LogStream>, execution: &str) -> (usize
             match &event.object {
                 Object::Execution(row) if row.meta.name.as_str() == execution => executions += 1,
                 Object::Fiber(row) if row.meta.name.as_str() == execution => fibers += 1,
-                Object::Activity(row) if row.meta.name.as_str().starts_with(&prefix) => {
+                Object::Activity(row)
+                    if row.meta.name.is_generated()
+                        && row.meta.name.base().as_str() == execution =>
+                {
                     activities += 1;
                 }
                 _ => {}
@@ -362,7 +364,7 @@ async fn a_created_execution_names_the_version_it_runs() {
         "orders.v1",
         "without a version, the create pins the one the flow names"
     );
-    assert!(created.meta.uid.as_u64() > 0, "a uid was minted");
+    assert_ne!(created.meta.uid, ObjectUid::from(0u128), "a uid was minted");
 
     let flow = engine
         .get_flow("orders")

@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use spica_asl::{CompiledStateMachine, StateMachine};
 
 use crate::error::ExecutionError;
-use crate::object::{ObjectKey, ObjectKind, ObjectMeta, ObjectName};
+use crate::object::ObjectMeta;
 
 /// One immutable version of a Flow's definition (§5.2.2).
 ///
@@ -56,17 +56,6 @@ impl FlowVersion {
             },
         })
     }
-
-    /// The name a version of `flow` lives under: `{flow}.v{version}`. The dot is what separates the two
-    /// halves, and it is unambiguous only because a Flow name is a DNS-1123 label.
-    pub fn name(flow: &ObjectName, version: u64) -> ObjectName {
-        ObjectName::derived(format!("{flow}.v{version}"))
-    }
-
-    /// The address of a version of `flow`.
-    pub fn key(flow: &ObjectName, version: u64) -> ObjectKey {
-        ObjectKey::new(ObjectKind::FlowVersion, Self::name(flow, version))
-    }
 }
 
 /// FNV-1a 64 over the definition's bytes: a stable fingerprint the engine can compare without parsing the
@@ -86,15 +75,18 @@ pub fn fnv1a_64(definition: &str) -> u64 {
 mod tests {
     use super::*;
 
-    use crate::object::ObjectUid;
+    use crate::object::{ObjectKey, ObjectKind, ObjectName, ObjectUid, PlainName};
 
     const PASS: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","End":true}}}"#;
 
     fn version_of(flow: &str, version: u64) -> FlowVersion {
-        let name = ObjectName::new(flow).expect("the name is valid");
+        let name = PlainName::new(flow).expect("the name is valid");
         let meta = ObjectMeta::new(
-            FlowVersion::key(&name, version),
-            ObjectUid::new(version),
+            ObjectKey::new(
+                ObjectKind::FlowVersion,
+                ObjectName::generated_version(&name, version),
+            ),
+            ObjectUid::from(u128::from(version)),
             100,
         );
         FlowVersion::new(meta, version, PASS).expect("the fixture definition compiles")
@@ -111,12 +103,32 @@ mod tests {
 
     #[test]
     fn a_version_is_named_after_its_flow_and_number() {
-        let flow = ObjectName::new("orders").expect("the name is valid");
+        let flow = PlainName::new("orders").expect("the name is valid");
 
-        assert_eq!(FlowVersion::name(&flow, 1).as_str(), "orders.v1");
-        assert_eq!(FlowVersion::name(&flow, 12).as_str(), "orders.v12");
         assert_eq!(
-            FlowVersion::key(&flow, 12).to_string(),
+            ObjectKey::new(
+                ObjectKind::FlowVersion,
+                ObjectName::generated_version(&flow, 1)
+            )
+            .name
+            .as_str(),
+            "orders.v1"
+        );
+        assert_eq!(
+            ObjectKey::new(
+                ObjectKind::FlowVersion,
+                ObjectName::generated_version(&flow, 12)
+            )
+            .name
+            .as_str(),
+            "orders.v12"
+        );
+        assert_eq!(
+            ObjectKey::new(
+                ObjectKind::FlowVersion,
+                ObjectName::generated_version(&flow, 12)
+            )
+            .to_string(),
             "default/default/FlowVersion/orders.v12"
         );
     }
@@ -133,8 +145,15 @@ mod tests {
     /// A definition that cannot be parsed is refused before a version exists.
     #[test]
     fn a_version_rejects_a_definition_that_does_not_parse() {
-        let name = ObjectName::new("orders").expect("the name is valid");
-        let meta = ObjectMeta::new(FlowVersion::key(&name, 1), ObjectUid::new(1), 100);
+        let name = PlainName::new("orders").expect("the name is valid");
+        let meta = ObjectMeta::new(
+            ObjectKey::new(
+                ObjectKind::FlowVersion,
+                ObjectName::generated_version(&name, 1),
+            ),
+            ObjectUid::from(1u128),
+            100,
+        );
 
         let error = FlowVersion::new(meta, 1, "{}")
             .expect_err("a definition without a state machine is refused");
@@ -152,8 +171,15 @@ mod tests {
     /// A definition that parses but fails compilation is refused with the compiler's reason and path.
     #[test]
     fn a_version_rejects_a_definition_that_does_not_compile() {
-        let name = ObjectName::new("orders").expect("the name is valid");
-        let meta = ObjectMeta::new(FlowVersion::key(&name, 1), ObjectUid::new(1), 100);
+        let name = PlainName::new("orders").expect("the name is valid");
+        let meta = ObjectMeta::new(
+            ObjectKey::new(
+                ObjectKind::FlowVersion,
+                ObjectName::generated_version(&name, 1),
+            ),
+            ObjectUid::from(1u128),
+            100,
+        );
 
         let error = FlowVersion::new(
             meta,

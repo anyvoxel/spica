@@ -7,6 +7,7 @@ use tokio::sync::mpsc;
 use spica_protocol::ObjectUid;
 use spica_storage::Storage;
 use spica_timer::Timer;
+use ulid::Ulid;
 
 pub use spica_timer::Clock;
 
@@ -18,7 +19,8 @@ use crate::request::Request;
 pub struct Deps {
     pub(crate) storage: Arc<dyn Storage>,
     pub(crate) clock: Arc<dyn Clock>,
-    pub(crate) ids: Arc<dyn IdGenerator>,
+    pub(crate) uids: Arc<dyn UidGenerator>,
+    pub(crate) sequences: Arc<dyn NameSequenceGenerator>,
     pub(crate) timer: Arc<Timer>,
     pub(crate) request_sender: Option<mpsc::UnboundedSender<Request>>,
 }
@@ -29,7 +31,8 @@ impl Deps {
         Self {
             storage,
             clock: Arc::clone(&clock),
-            ids: Arc::new(SequenceIdGenerator::default()),
+            uids: Arc::new(UlidGenerator),
+            sequences: Arc::new(AtomicNameSequenceGenerator::default()),
             timer: Arc::new(Timer::new(clock)),
             request_sender: None,
         }
@@ -58,39 +61,61 @@ impl Clock for SystemClock {
 
 /// Mints the uid that makes one incarnation of an object distinct from the next (§5.2).
 ///
-/// A uid is unique within one execution graph, not globally: the address it appears in is always
-/// `{execution}.{uid}`, so two graphs may hold the same number. That keeps partition routing a pure function
-/// of the execution name — every object of one execution lands on the same partition, and no key carries a
-/// partition bit. Merging partitions pauses allocation and takes the highest high-water of the sources;
-/// importing a snapshot replays [`set_if_higher`](IdGenerator::set_if_higher) over its keys before serving.
-///
-/// Behind a seam because it is the one input a reconcile cannot derive: the same reconcile run twice must
-/// be free to mint the same uid in a test and a different one in production.
-pub trait IdGenerator: Send + Sync {
+/// A uid is unique within one execution graph, not globally: two graphs may hold the same value without
+/// colliding, and a ULID needs no persisted counter to survive a restart. Behind a seam so a test can
+/// make uid generation deterministic while production mints a fresh value.
+pub trait UidGenerator: Send + Sync {
     fn next_uid(&self) -> ObjectUid;
-
-    /// Never allocate at or below `uid` again. A restart calls this with the projection's high-water before
-    /// any worker runs, so a uid an earlier incarnation of the engine used is not handed out twice.
-    fn set_if_higher(&self, uid: ObjectUid);
 }
 
-/// A process-wide monotonic counter: consecutive uids, one per allocation.
+/// A process-wide ULID source: one random identifier per allocation.
+pub struct UlidGenerator;
+
+impl UidGenerator for UlidGenerator {
+    fn next_uid(&self) -> ObjectUid {
+        ObjectUid::new(Ulid::new())
+    }
+}
+
+/// Mints the sequence that suffixes derived Activity, Fiber, and Job names.
 ///
-/// Consecutive rather than random because the uid is also the suffix of a derived Activity or frame name,
-/// and a name made of unrelated digits and letters is unreadable when it shows up in a log or a test. The
-/// counter is not the source of truth: the log is, and [`set_if_higher`](IdGenerator::set_if_higher) is
-/// how a restart catches up with it.
+/// A name suffix must not be reused after a restart, so the generator is raised to the projection's
+/// high-water before any worker runs. The log remains the source of truth; this only tracks the current
+/// allocation window.
+pub trait NameSequenceGenerator: Send + Sync {
+    fn next_sequence(&self) -> u64;
+
+    fn set_if_higher(&self, sequence: u64);
+}
+
+/// A process-wide monotonic counter: consecutive generated-name suffixes, one per allocation.
 #[derive(Default)]
-pub struct SequenceIdGenerator {
+pub struct AtomicNameSequenceGenerator {
     next: AtomicU64,
 }
 
-impl IdGenerator for SequenceIdGenerator {
-    fn next_uid(&self) -> ObjectUid {
-        ObjectUid::new(self.next.fetch_add(1, Ordering::Relaxed) + 1)
+impl NameSequenceGenerator for AtomicNameSequenceGenerator {
+    fn next_sequence(&self) -> u64 {
+        self.next.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    fn set_if_higher(&self, uid: ObjectUid) {
-        self.next.fetch_max(uid.as_u64(), Ordering::Relaxed);
+    fn set_if_higher(&self, sequence: u64) {
+        self.next.fetch_max(sequence, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_name_sequences_advance_and_never_lower() {
+        let generator = AtomicNameSequenceGenerator::default();
+
+        assert_eq!(generator.next_sequence(), 1);
+        generator.set_if_higher(7);
+        assert_eq!(generator.next_sequence(), 8);
+        generator.set_if_higher(3);
+        assert_eq!(generator.next_sequence(), 9);
     }
 }

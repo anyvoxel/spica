@@ -40,7 +40,7 @@ impl TaskDispatcher for ActivityTaskDispatcher {
                     && owner.kind == ObjectKind::Activity
                 {
                     queue.enqueue(Box::new(ActivityReconciler {
-                        key: ObjectKey::new(ObjectKind::Activity, owner.name.clone()),
+                        key: ObjectKey::from(owner),
                     }));
                 }
             }
@@ -52,7 +52,7 @@ impl TaskDispatcher for ActivityTaskDispatcher {
                     && owner.kind == ObjectKind::Activity
                 {
                     queue.enqueue(Box::new(ActivityReconciler {
-                        key: ObjectKey::new(ObjectKind::Activity, owner.name.clone()),
+                        key: ObjectKey::from(owner),
                     }));
                 }
             }
@@ -134,7 +134,7 @@ impl Task for ActivityReconciler {
             )
             .await;
         }
-        let fiber_key = ObjectKey::new(ObjectKind::Fiber, owner.name);
+        let fiber_key = ObjectKey::from(&owner);
         let Some(fiber) = ctx.txn().get_fiber(&fiber_key).await? else {
             return states::terminate_inconsistent(
                 ctx,
@@ -389,13 +389,13 @@ mod tests {
     use crate::request::Request;
     use crate::runtime::SideEffects;
     use crate::runtime::deps::{Clock, Deps};
-    use crate::runtime::job::Job;
+    use crate::runtime::runnable_task::RunnableTask;
     use crate::runtime::scheduler::Scheduler;
     use spica_logstream_memory::InMemoryLogStream;
     use spica_protocol::{
         Activity, ActivitySpec, ActivityState, ActivityStatus, Batch, ChangeKind, Completion,
         Continuation, Ending, Execution, ExecutionSpec, ExecutionState, ExecutionStatus, Fiber,
-        FiberSpec, FiberStatus, FlowVersion, Job as JobRow, JobSpec, JobState, JobStatus,
+        FiberSpec, FiberStatus, FlowVersion, GeneratedSuffix, Job, JobSpec, JobState, JobStatus,
         ObjectKind, ObjectMeta, ObjectName, ObjectRef, ObjectUid, Termination, TerminationCode,
     };
     use spica_storage::Storage;
@@ -491,13 +491,19 @@ mod tests {
     fn version(flow: &str, definition: &str) -> FlowVersion {
         let flow = name(flow);
         FlowVersion::new(
-            ObjectMeta::new(FlowVersion::key(&flow, 1), ObjectUid::new(1), 100).with_owner(
-                ObjectRef {
-                    kind: ObjectKind::Flow,
-                    name: flow.clone(),
-                    uid: ObjectUid::new(2),
-                },
-            ),
+            ObjectMeta::new(
+                ObjectKey::new(
+                    ObjectKind::FlowVersion,
+                    ObjectName::generated_version(flow.base(), 1),
+                ),
+                ObjectUid::from(1u128),
+                100,
+            )
+            .with_owner(ObjectRef {
+                kind: ObjectKind::Flow,
+                name: flow.clone(),
+                uid: ObjectUid::from(2u128),
+            }),
             1,
             definition,
         )
@@ -508,7 +514,7 @@ mod tests {
         Execution {
             meta: ObjectMeta::new(
                 ObjectKey::new(ObjectKind::Execution, name("run-1")),
-                ObjectUid::new(3),
+                ObjectUid::from(3u128),
                 100,
             ),
             spec: ExecutionSpec {
@@ -534,8 +540,12 @@ mod tests {
             uid: execution.meta.uid,
         };
         Fiber {
-            meta: ObjectMeta::new(Fiber::key(&execution.meta.name), ObjectUid::new(4), 100)
-                .with_owner(owner.clone()),
+            meta: ObjectMeta::new(
+                ObjectKey::new(ObjectKind::Fiber, execution.meta.name.clone()),
+                ObjectUid::from(4u128),
+                100,
+            )
+            .with_owner(owner.clone()),
             spec: FiberSpec::root(owner),
             status: FiberStatus {
                 state: ExecutionState::Running,
@@ -551,7 +561,7 @@ mod tests {
         frame: &Fiber,
         state: &str,
     ) -> Activity {
-        let uid = ObjectUid::new(5);
+        let uid = ObjectUid::from(5u128);
         let path = spica_asl::StatePath::root().state(state);
         let definition = version
             .spec
@@ -561,13 +571,19 @@ mod tests {
             .cloned()
             .expect("the fixture state is compiled");
         Activity {
-            meta: ObjectMeta::new(Activity::key(&execution.meta.name, &uid), uid, 100).with_owner(
-                ObjectRef {
-                    kind: ObjectKind::Fiber,
-                    name: Fiber::key(&execution.meta.name).name,
-                    uid: frame.meta.uid,
-                },
-            ),
+            meta: ObjectMeta::new(
+                ObjectKey::new(
+                    ObjectKind::Activity,
+                    ObjectName::generated_sequence(execution.meta.name.base(), 5),
+                ),
+                uid,
+                100,
+            )
+            .with_owner(ObjectRef {
+                kind: ObjectKind::Fiber,
+                name: ObjectKey::new(ObjectKind::Fiber, execution.meta.name.clone()).name,
+                uid: frame.meta.uid,
+            }),
             spec: ActivitySpec {
                 state: path,
                 definition: Box::new(definition),
@@ -603,14 +619,21 @@ mod tests {
 
     /// An item frame the step opened: owned by the step, carrying its slot and its item as input.
     fn item(execution: &Execution, activity: &Activity, slot: u64, state: ExecutionState) -> Fiber {
-        let uid = ObjectUid::new(100 + slot);
+        let uid = ObjectUid::from(u128::from(100 + slot));
         Fiber {
-            meta: ObjectMeta::new(Fiber::child_key(&execution.meta.name, &uid), uid, 100)
-                .with_owner(ObjectRef {
-                    kind: ObjectKind::Activity,
-                    name: activity.meta.name.clone(),
-                    uid: activity.meta.uid,
-                }),
+            meta: ObjectMeta::new(
+                ObjectKey::new(
+                    ObjectKind::Fiber,
+                    ObjectName::generated_sequence(execution.meta.name.base(), 100 + slot),
+                ),
+                uid,
+                100,
+            )
+            .with_owner(ObjectRef {
+                kind: ObjectKind::Activity,
+                name: activity.meta.name.clone(),
+                uid: activity.meta.uid,
+            }),
             spec: FiberSpec {
                 execution: ObjectRef {
                     kind: ObjectKind::Execution,
@@ -639,14 +662,21 @@ mod tests {
         input: Value,
         state: ExecutionState,
     ) -> Fiber {
-        let uid = ObjectUid::new(200 + slot);
+        let uid = ObjectUid::from(u128::from(200 + slot));
         Fiber {
-            meta: ObjectMeta::new(Fiber::child_key(&execution.meta.name, &uid), uid, 100)
-                .with_owner(ObjectRef {
-                    kind: ObjectKind::Activity,
-                    name: activity.meta.name.clone(),
-                    uid: activity.meta.uid,
-                }),
+            meta: ObjectMeta::new(
+                ObjectKey::new(
+                    ObjectKind::Fiber,
+                    ObjectName::generated_sequence(execution.meta.name.base(), 200 + slot),
+                ),
+                uid,
+                100,
+            )
+            .with_owner(ObjectRef {
+                kind: ObjectKind::Activity,
+                name: activity.meta.name.clone(),
+                uid: activity.meta.uid,
+            }),
             spec: FiberSpec {
                 execution: ObjectRef {
                     kind: ObjectKind::Execution,
@@ -720,16 +750,21 @@ mod tests {
     }
 
     /// A job the step created, owned by it and offering a worker pool.
-    fn job(activity: &Activity, uid: u64, state: JobState) -> JobRow {
-        let uid = ObjectUid::new(uid);
-        JobRow {
-            meta: ObjectMeta::new(JobRow::key(&name("run-1"), &uid), uid, 100).with_owner(
-                ObjectRef {
-                    kind: ObjectKind::Activity,
-                    name: activity.meta.name.clone(),
-                    uid: activity.meta.uid,
-                },
-            ),
+    fn job(activity: &Activity, uid: u64, state: JobState) -> Job {
+        Job {
+            meta: ObjectMeta::new(
+                ObjectKey::new(
+                    ObjectKind::Job,
+                    ObjectName::generated_sequence(name("run-1").base(), uid),
+                ),
+                ObjectUid::from(u128::from(uid)),
+                100,
+            )
+            .with_owner(ObjectRef {
+                kind: ObjectKind::Activity,
+                name: activity.meta.name.clone(),
+                uid: activity.meta.uid,
+            }),
             spec: JobSpec {
                 resource: "take-orders".to_string(),
                 arguments: json!({"order": "a"}),
@@ -744,7 +779,7 @@ mod tests {
         execution: &Execution,
         frame: &Fiber,
         activity: &Activity,
-        jobs: Vec<JobRow>,
+        jobs: Vec<Job>,
     ) -> Deps {
         let storage = Arc::new(InMemoryStorage::default());
         let mut txn = storage.begin();
@@ -765,7 +800,7 @@ mod tests {
         execution: &Execution,
         frame: &Fiber,
         activity: &Activity,
-        jobs: Vec<JobRow>,
+        jobs: Vec<Job>,
         now: i64,
     ) -> (Deps, Arc<FixedClock>) {
         let mut deps = seeded_with_jobs(version, execution, frame, activity, jobs).await;
@@ -781,16 +816,19 @@ mod tests {
     }
 
     /// An enqueuer over seams nothing here reaches through, plus the queue the work it raises lands in.
-    fn queue() -> (Enqueuer, async_channel::Receiver<Job>) {
-        let (scheduler, jobs) = Scheduler::new(
+    fn queue() -> (Enqueuer, async_channel::Receiver<RunnableTask>) {
+        let (scheduler, runnable_tasks) = Scheduler::new(
             Deps::new(Arc::new(InMemoryStorage::default())),
             Arc::new(InMemoryLogStream::default()),
         );
-        (Enqueuer::new(scheduler), jobs)
+        (Enqueuer::new(scheduler), runnable_tasks)
     }
 
-    fn queued(jobs: &async_channel::Receiver<Job>) -> Option<ObjectKey> {
-        jobs.try_recv().ok().map(|job| job.key().clone())
+    fn queued(runnable_tasks: &async_channel::Receiver<RunnableTask>) -> Option<ObjectKey> {
+        runnable_tasks
+            .try_recv()
+            .ok()
+            .map(|runnable| runnable.key().clone())
     }
 
     /// What a completed Activity produced, panicking if it never completed.
@@ -1483,7 +1521,7 @@ mod tests {
     /// A marked Activity raises its reconciler even after it finished: it still has itself to remove.
     #[test]
     fn a_marked_terminal_activity_raises_its_reconciler() {
-        let (queue, jobs) = queue();
+        let (queue, runnable_tasks) = queue();
         let version = version("orders", PASS_THROUGH);
         let (_run, _frame, mut activity) = started(&version, json!({}), "Init");
         activity.status.state = ActivityState::Completed {
@@ -1495,13 +1533,13 @@ mod tests {
 
         ActivityTaskDispatcher.changed(&Event::modified(activity.clone()), &queue);
 
-        assert_eq!(queued(&jobs), Some(activity.meta.key()));
+        assert_eq!(queued(&runnable_tasks), Some(activity.meta.key()));
     }
 
     /// A cancelling Activity raises its reconciler: someone has to record the end it is heading for.
     #[test]
     fn a_cancelling_activity_raises_its_reconciler() {
-        let (queue, jobs) = queue();
+        let (queue, runnable_tasks) = queue();
         let version = version("orders", PASS_THROUGH);
         let (_run, _frame, mut activity) = started(&version, json!({}), "Init");
         activity.spec.stop = Some(StopCause::Cancel);
@@ -1509,19 +1547,19 @@ mod tests {
 
         ActivityTaskDispatcher.changed(&Event::modified(activity.clone()), &queue);
 
-        assert_eq!(queued(&jobs), Some(activity.meta.key()));
+        assert_eq!(queued(&runnable_tasks), Some(activity.meta.key()));
     }
 
     /// An Activity's own removal raises nothing: the row is gone, so there is nothing to reconcile.
     #[test]
     fn a_removed_activity_raises_nothing() {
-        let (queue, jobs) = queue();
+        let (queue, runnable_tasks) = queue();
         let version = version("orders", PASS_THROUGH);
         let (_run, _frame, activity) = started(&version, json!({}), "Init");
 
         ActivityTaskDispatcher.changed(&Event::deleted(activity), &queue);
 
-        assert!(queued(&jobs).is_none());
+        assert!(queued(&runnable_tasks).is_none());
     }
 
     /// The owning run asked this Activity to stop: accepting is the Activity's own write, and the run reads
@@ -1715,12 +1753,26 @@ mod tests {
                 }),
                 "the step owns the frame it opened"
             );
-            assert_eq!(
-                child.meta.name,
-                Fiber::child_key(&run.meta.name, &child.meta.uid).name,
-                "the frame is addressed by its own uid"
+            assert_eq!(child.meta.name.base(), run.meta.name.base());
+            assert!(
+                matches!(child.meta.name.suffix(), Some(GeneratedSuffix::Sequence(_))),
+                "the item frame is named from the generated-name sequence"
             );
         }
+        let mut names: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.object {
+                Object::Fiber(child) => Some(child.meta.name.to_string()),
+                _ => None,
+            })
+            .collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(
+            names.len(),
+            events.len(),
+            "every item frame has its own name"
+        );
     }
 
     /// Once every item settled, the step completes with their results in slot order — the slot, not the
@@ -1966,13 +2018,13 @@ mod tests {
     /// Map learns an item settled or is gone.
     #[test]
     fn an_item_frame_event_wakes_its_map() {
-        let (enqueuer, jobs) = queue();
+        let (enqueuer, runnable_tasks) = queue();
         let version = version("orders", MAP_ITEMS);
         let (run, _frame, activity) = started(&version, json!({}), "Each");
         let child = item(&run, &activity, 0, ExecutionState::Running);
 
         ActivityTaskDispatcher.changed(&Event::modified(child.clone()), &enqueuer);
-        assert_eq!(queued(&jobs), Some(activity.meta.key()));
+        assert_eq!(queued(&runnable_tasks), Some(activity.meta.key()));
 
         let (second, second_jobs) = queue();
         ActivityTaskDispatcher.changed(&Event::deleted(child), &second);

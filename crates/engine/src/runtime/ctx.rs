@@ -7,7 +7,7 @@ use tokio::sync::mpsc;
 
 use crate::request::Request;
 use crate::runtime::SideEffects;
-use crate::runtime::deps::{Clock, Deps, IdGenerator};
+use crate::runtime::deps::{Clock, Deps, NameSequenceGenerator, UidGenerator};
 
 /// One reconcile's session: the transaction it stages into, plus the inputs it cannot derive from the
 /// projection.
@@ -23,7 +23,8 @@ use crate::runtime::deps::{Clock, Deps, IdGenerator};
 pub struct ReconcileCtx {
     txn: Box<dyn Txn>,
     clock: Arc<dyn Clock>,
-    ids: Arc<dyn IdGenerator>,
+    uids: Arc<dyn UidGenerator>,
+    sequences: Arc<dyn NameSequenceGenerator>,
     timer: Arc<Timer>,
     request_sender: Option<mpsc::UnboundedSender<Request>>,
     side_effects: SideEffects,
@@ -34,7 +35,8 @@ impl ReconcileCtx {
         Self {
             txn: deps.storage.begin(),
             clock: Arc::clone(&deps.clock),
-            ids: Arc::clone(&deps.ids),
+            uids: Arc::clone(&deps.uids),
+            sequences: Arc::clone(&deps.sequences),
             timer: Arc::clone(&deps.timer),
             request_sender: deps.request_sender.clone(),
             side_effects: SideEffects::default(),
@@ -54,7 +56,12 @@ impl ReconcileCtx {
 
     /// Mint the uid for an object this reconcile creates: what tells one incarnation from the next.
     pub fn next_uid(&self) -> ObjectUid {
-        self.ids.next_uid()
+        self.uids.next_uid()
+    }
+
+    /// Mint the sequence suffix for an engine-derived object name.
+    pub fn next_sequence(&self) -> u64 {
+        self.sequences.next_sequence()
     }
 
     /// Append an action to run once this reconcile's outcome is settled.

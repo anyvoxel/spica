@@ -61,7 +61,7 @@ mod tests {
     use crate::behaviors::flow::FlowTaskDispatcher;
     use crate::runtime::Reply;
     use crate::runtime::deps::Deps;
-    use crate::runtime::job::Job;
+    use crate::runtime::runnable_task::RunnableTask;
     use crate::runtime::scheduler::Scheduler;
     use crate::testing::{RaisesTasks, flow, flow_key};
     use spica_logstream_memory::InMemoryLogStream;
@@ -69,41 +69,47 @@ mod tests {
     use spica_storage_memory::InMemoryStorage;
 
     /// An informer over seams nothing here reaches through, plus the queue the work it raises lands in.
-    fn informer(dispatchers: Vec<Arc<dyn TaskDispatcher>>) -> (Informer, Receiver<Job>) {
-        let (scheduler, jobs) = Scheduler::new(
+    fn informer(dispatchers: Vec<Arc<dyn TaskDispatcher>>) -> (Informer, Receiver<RunnableTask>) {
+        let (scheduler, runnable_tasks) = Scheduler::new(
             Deps::new(Arc::new(InMemoryStorage::default())),
             Arc::new(InMemoryLogStream::default()),
         );
         let informer = Informer::new(dispatchers, Enqueuer::new(scheduler));
-        (informer, jobs)
+        (informer, runnable_tasks)
     }
 
-    /// The object a job was handed out for, which is what the dispatcher's task turned into.
-    fn handed_out(jobs: &Receiver<Job>) -> Option<ObjectKey> {
-        jobs.try_recv().ok().map(|job| job.key().clone())
+    /// The object a runnable task was handed out for, which is what the dispatcher's task turned into.
+    fn handed_out(runnable_tasks: &Receiver<RunnableTask>) -> Option<ObjectKey> {
+        runnable_tasks
+            .try_recv()
+            .ok()
+            .map(|runnable| runnable.key().clone())
     }
 
     /// The informer is what turns an arrival into work: nothing outside it has to know that a change
     /// implies a look.
     #[test]
     fn a_broadcast_change_reaches_the_queue() {
-        let (informer, jobs) = informer(vec![Arc::new(RaisesTasks)]);
+        let (informer, runnable_tasks) = informer(vec![Arc::new(RaisesTasks)]);
 
         informer.broadcast(&Batch::new(vec![Event::modified(flow("c", 1))]));
 
         assert_eq!(
-            handed_out(&jobs),
+            handed_out(&runnable_tasks),
             Some(flow_key("c")),
             "the dispatcher queued a task for it"
         );
-        assert!(handed_out(&jobs).is_none(), "one change is one task");
+        assert!(
+            handed_out(&runnable_tasks).is_none(),
+            "one change is one task"
+        );
     }
 
     /// A request takes the same hop: the caller asks, and the dispatcher that answers requests decides
     /// what work that is.
     #[test]
     fn a_create_flow_request_reaches_the_queue_through_its_dispatcher() {
-        let (informer, jobs) = informer(vec![Arc::new(FlowTaskDispatcher)]);
+        let (informer, runnable_tasks) = informer(vec![Arc::new(FlowTaskDispatcher)]);
         let (reply, _answer) = Reply::channel();
 
         informer.request(&Request::CreateFlow {
@@ -113,18 +119,21 @@ mod tests {
         });
 
         assert_eq!(
-            handed_out(&jobs),
+            handed_out(&runnable_tasks),
             Some(flow_key("c")),
             "the request raised the task that answers it"
         );
-        assert!(handed_out(&jobs).is_none(), "one request is one task");
+        assert!(
+            handed_out(&runnable_tasks).is_none(),
+            "one request is one task"
+        );
     }
 
     /// A publish targets the flow rather than a version, which is what queues it behind other work on the
     /// same flow instead of running beside it.
     #[test]
     fn a_publish_request_reaches_the_queue_under_the_flows_key() {
-        let (informer, jobs) = informer(vec![Arc::new(FlowTaskDispatcher)]);
+        let (informer, runnable_tasks) = informer(vec![Arc::new(FlowTaskDispatcher)]);
         let (reply, _answer) = Reply::channel();
 
         informer.request(&Request::PublishFlowVersion {
@@ -134,11 +143,14 @@ mod tests {
         });
 
         assert_eq!(
-            handed_out(&jobs),
+            handed_out(&runnable_tasks),
             Some(flow_key("c")),
             "the publish is serialized by its flow's key"
         );
-        assert!(handed_out(&jobs).is_none(), "one request is one task");
+        assert!(
+            handed_out(&runnable_tasks).is_none(),
+            "one request is one task"
+        );
     }
 
     /// A request no dispatcher takes is refused rather than left hanging: the caller waits on this answer,

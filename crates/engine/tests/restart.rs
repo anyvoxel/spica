@@ -109,6 +109,16 @@ async fn a_restart_recovers_the_state_and_continues_the_log() {
     .await;
     let entries = entry_count(&logstream).await;
     assert!(entries > 0, "the run recorded its progress on the log");
+    let activities = engine
+        .list_activities("run-1")
+        .await
+        .expect("the read succeeds");
+    assert_eq!(activities.len(), 1, "the first run has one activity");
+    assert_eq!(
+        activities[0].meta.name.as_str(),
+        "run-1.1",
+        "the first generated name takes the initial sequence"
+    );
     drop(engine);
     drop(logstream);
 
@@ -163,5 +173,24 @@ async fn a_restart_recovers_the_state_and_continues_the_log() {
             .expect("the read succeeds"),
         Some(run),
         "the recovered run is unchanged"
+    );
+
+    engine
+        .create_execution("run-2", "orders", None, None)
+        .await
+        .expect("the second run is created");
+    execution_until(&engine, "run-2", |run| {
+        matches!(run.status.state, ExecutionState::Completed(_))
+    })
+    .await;
+    let activities = engine
+        .list_activities("run-2")
+        .await
+        .expect("the read succeeds");
+    assert_eq!(activities.len(), 1, "the second run has one activity");
+    assert_eq!(
+        activities[0].meta.name.as_str(),
+        "run-2.2",
+        "the generated-name sequence resumes above every recovered name"
     );
 }

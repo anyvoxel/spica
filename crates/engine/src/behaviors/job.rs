@@ -409,7 +409,7 @@ mod tests {
 
     use crate::runtime::SideEffects;
     use crate::runtime::deps::{Clock, Deps};
-    use crate::runtime::job::Job as RuntimeJob;
+    use crate::runtime::runnable_task::RunnableTask;
     use crate::runtime::scheduler::Scheduler;
     use spica_logstream_memory::InMemoryLogStream;
     use spica_protocol::{
@@ -429,9 +429,15 @@ mod tests {
 
     fn job_row(state: JobState) -> Job {
         let execution = ObjectName::new("run-1").expect("the fixture name is valid");
-        let uid = ObjectUid::new(7);
         Job {
-            meta: ObjectMeta::new(Job::key(&execution, &uid), uid, 100),
+            meta: ObjectMeta::new(
+                ObjectKey::new(
+                    ObjectKind::Job,
+                    ObjectName::generated_sequence(execution.base(), 7),
+                ),
+                ObjectUid::from(7u128),
+                100,
+            ),
             spec: JobSpec {
                 resource: "arn:aws:states:::lambda:invoke".to_string(),
                 arguments: json!({"order": "a"}),
@@ -494,16 +500,19 @@ mod tests {
     }
 
     /// An enqueuer over seams nothing here reaches through, plus the queue the work it raises lands in.
-    fn queue() -> (Enqueuer, async_channel::Receiver<RuntimeJob>) {
-        let (scheduler, jobs) = Scheduler::new(
+    fn queue() -> (Enqueuer, async_channel::Receiver<RunnableTask>) {
+        let (scheduler, runnable_tasks) = Scheduler::new(
             Deps::new(Arc::new(InMemoryStorage::default())),
             Arc::new(InMemoryLogStream::default()),
         );
-        (Enqueuer::new(scheduler), jobs)
+        (Enqueuer::new(scheduler), runnable_tasks)
     }
 
-    fn queued(jobs: &async_channel::Receiver<RuntimeJob>) -> Option<ObjectKey> {
-        jobs.try_recv().ok().map(|job| job.key().clone())
+    fn queued(runnable_tasks: &async_channel::Receiver<RunnableTask>) -> Option<ObjectKey> {
+        runnable_tasks
+            .try_recv()
+            .ok()
+            .map(|runnable| runnable.key().clone())
     }
 
     /// A claim writes the Running state and answers the worker with the row it wrote.
@@ -820,19 +829,23 @@ mod tests {
             job_row(JobState::Pending),
             job_row(running("workers-a", 130)),
         ] {
-            let (enqueuer, jobs) = queue();
+            let (enqueuer, runnable_tasks) = queue();
             dispatcher.changed(&Event::modified(job.clone()), &enqueuer);
-            assert_eq!(queued(&jobs), Some(job.meta.key()));
+            assert_eq!(queued(&runnable_tasks), Some(job.meta.key()));
         }
 
         let settled = job_row(JobState::Completed {
             output: json!(null),
         });
-        let (enqueuer, jobs) = queue();
+        let (enqueuer, runnable_tasks) = queue();
         dispatcher.changed(&Event::modified(settled), &enqueuer);
-        assert_eq!(queued(&jobs), None, "a settled job has no work left");
+        assert_eq!(
+            queued(&runnable_tasks),
+            None,
+            "a settled job has no work left"
+        );
 
-        let (enqueuer, jobs) = queue();
+        let (enqueuer, runnable_tasks) = queue();
         dispatcher.changed(
             &Event {
                 kind: ChangeKind::Deleted,
@@ -840,13 +853,17 @@ mod tests {
             },
             &enqueuer,
         );
-        assert_eq!(queued(&jobs), None, "a removed job cannot be looked at");
+        assert_eq!(
+            queued(&runnable_tasks),
+            None,
+            "a removed job cannot be looked at"
+        );
     }
 
     /// A request aimed at a Job enters through its own key, and one aimed at another kind is left alone.
     #[tokio::test]
     async fn requests_reach_the_job_they_name_and_no_other() {
-        let (queue, jobs) = queue();
+        let (queue, runnable_tasks) = queue();
         let dispatcher = JobTaskDispatcher;
         let job = job_row(JobState::Pending);
         let key = job.meta.key();
@@ -861,7 +878,7 @@ mod tests {
             },
             &queue,
         ));
-        assert_eq!(queued(&jobs), Some(key.clone()));
+        assert_eq!(queued(&runnable_tasks), Some(key.clone()));
 
         assert!(!dispatcher.requested(
             &Request::StopObject {
@@ -873,6 +890,6 @@ mod tests {
             },
             &queue,
         ));
-        assert_eq!(queued(&jobs), None);
+        assert_eq!(queued(&runnable_tasks), None);
     }
 }

@@ -12,3 +12,4 @@ serde_json.workspace = true
 spica-asl.workspace = true
 serde = { workspace = true }
 thiserror.workspace = true
+ulid.workspace = true

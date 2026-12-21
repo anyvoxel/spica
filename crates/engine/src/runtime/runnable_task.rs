@@ -18,24 +18,24 @@ use crate::runtime::scheduler::Scheduler;
 ///
 /// An executor runs one of these knowing none of that, which is what lets §5.3's "the executor does not
 /// understand the task's type" hold to the end of the chain: what reaches it is a future, not work.
-pub(crate) struct Job {
+pub(crate) struct RunnableTask {
     /// The object it runs for: this runtime's own bookkeeping, and what its logs name.
     key: ObjectKey,
     run: Pin<Box<dyn Future<Output = ()> + Send>>,
 }
 
-impl Job {
+impl RunnableTask {
     pub(crate) fn key(&self) -> &ObjectKey {
         &self.key
     }
 
-    /// Carry it out. It takes `self` because the future *is* the job: once run, nothing of it is left.
+    /// Carry it out. It takes `self` because the future *is* the runnable task: once run, nothing of it is left.
     pub(crate) async fn run(self) {
         self.run.await
     }
 }
 
-/// Bind a dispatched task into a job.
+/// Bind a dispatched task into a runnable task.
 ///
 /// The object is already occupied when this is called — taking it and deciding to run the task are one step
 /// under the scheduler's lock — so all that is left to say here is when it comes back.
@@ -44,16 +44,16 @@ pub(crate) fn bind(
     logstream: &Arc<dyn LogStream>,
     scheduler: &Arc<Scheduler>,
     task: Box<dyn Task>,
-) -> Job {
+) -> RunnableTask {
     let key = task.key().clone();
     let held = key.clone();
     let deps = deps.clone();
     let logstream = Arc::clone(logstream);
-    // Weak, because a job waits in the queue the scheduler owns: a strong handle would close a cycle that
-    // keeps the whole runtime alive after the engine holding it is gone. The controller outlives every job it
+    // Weak, because a runnable task waits in the queue the scheduler owns: a strong handle would close a cycle that
+    // keeps the whole runtime alive after the engine holding it is gone. The controller outlives every runnable task it
     // dispatches, so upgrade only fails once nothing is left to give the object back to.
     let scheduler = Arc::downgrade(scheduler);
-    Job {
+    RunnableTask {
         key,
         run: Box::pin(async move {
             let mut ctx = ReconcileCtx::new(&deps);
@@ -71,7 +71,7 @@ pub(crate) fn bind(
 
             // Taking the batch out drops the session's transaction uncommitted, by design: the applier is
             // what writes the projection, from the entry this append produces. The side effects leave with
-            // it, because only the job learns whether the entry made it.
+            // it, because only the runnable task learns whether the entry made it.
             let side_effects = ctx.take_side_effects();
             let batch = ctx.into_batch();
             if batch.events().is_empty() {
@@ -216,9 +216,12 @@ mod tests {
         storage
     }
 
-    /// The object a job was handed out for, which is what the scheduler occupying one looks like.
-    fn handed_out(jobs: &async_channel::Receiver<Job>) -> Option<ObjectKey> {
-        jobs.try_recv().ok().map(|job| job.key().clone())
+    /// The object a runnable task was handed out for, which is what the scheduler occupying one looks like.
+    fn handed_out(runnable_tasks: &async_channel::Receiver<RunnableTask>) -> Option<ObjectKey> {
+        runnable_tasks
+            .try_recv()
+            .ok()
+            .map(|runnable| runnable.key().clone())
     }
 
     /// The row a `ForCaller` accepts with: what the payload holds only matters to `Reply`, so the fixture
@@ -227,32 +230,32 @@ mod tests {
         flow("c", 100)
     }
 
-    /// §5.3 supplementary constraint 3: a job appends what its task staged, and the object stays held past
+    /// §5.3 supplementary constraint 3: a runnable task appends what its task staged, and the object stays held past
     /// the append — durable is not yet visible — until the applier has applied that entry.
     #[tokio::test]
-    async fn a_job_that_wrote_appends_and_keeps_its_object_until_the_entry_is_applied() {
+    async fn a_runnable_task_that_wrote_appends_and_keeps_its_object_until_the_entry_is_applied() {
         let logstream: Arc<dyn LogStream> = Arc::new(InMemoryLogStream::default());
         let deps = Deps::new(storage(vec![flow("c", 0)]).await);
-        let (scheduler, jobs) = Scheduler::new(deps.clone(), Arc::clone(&logstream));
+        let (scheduler, runnable_tasks) = Scheduler::new(deps.clone(), Arc::clone(&logstream));
         let staged = flow("c", 100);
 
         scheduler.push(Box::new(Stages {
             key: flow_key("c"),
             flow: staged.clone(),
         }));
-        let job = jobs.try_recv().expect("the object was free");
+        let runnable = runnable_tasks.try_recv().expect("the object was free");
         assert_eq!(
-            job.key(),
+            runnable.key(),
             &flow_key("c"),
-            "the job runs for the object it holds"
+            "the runnable task runs for the object it holds"
         );
-        job.run().await;
+        runnable.run().await;
 
         let (position, entry) = logstream
             .stream_read(1)
             .await
             .expect("the read succeeds")
-            .expect("the job appended an entry");
+            .expect("the runnable task appended an entry");
         assert_eq!(position, 1, "the entry landed at the log's first position");
         assert_eq!(
             entry.events()[0].object,
@@ -262,28 +265,32 @@ mod tests {
 
         scheduler.push(Box::new(NoopTask::new(flow_key("c"))));
         assert!(
-            jobs.try_recv().is_err(),
+            runnable_tasks.try_recv().is_err(),
             "durable but not yet visible still holds the object"
         );
 
         scheduler.applied(position);
         assert_eq!(
-            handed_out(&jobs).expect("the object is free once its change is visible"),
+            handed_out(&runnable_tasks).expect("the object is free once its change is visible"),
             flow_key("c")
         );
     }
 
-    /// A job that wrote nothing gives the object back, or it would hold it for good: the change that raised
+    /// A runnable task that wrote nothing gives the object back, or it would hold it for good: the change that raised
     /// it is still on the log, so it comes round again — and until then no other task for that object may
     /// be blocked behind a task that is already done.
     #[tokio::test]
     async fn a_reconcile_that_failed_appends_nothing_and_gives_the_object_back() {
         let logstream: Arc<dyn LogStream> = Arc::new(InMemoryLogStream::default());
         let deps = Deps::new(storage(vec![flow("c", 0)]).await);
-        let (scheduler, jobs) = Scheduler::new(deps.clone(), Arc::clone(&logstream));
+        let (scheduler, runnable_tasks) = Scheduler::new(deps.clone(), Arc::clone(&logstream));
 
         scheduler.push(Box::new(Fails(flow_key("c"))));
-        jobs.try_recv().expect("the object was free").run().await;
+        runnable_tasks
+            .try_recv()
+            .expect("the object was free")
+            .run()
+            .await;
 
         assert!(
             logstream
@@ -295,7 +302,7 @@ mod tests {
         );
         scheduler.push(Box::new(NoopTask::new(flow_key("c"))));
         assert_eq!(
-            handed_out(&jobs).expect("the object went back"),
+            handed_out(&runnable_tasks).expect("the object went back"),
             flow_key("c")
         );
     }
@@ -306,10 +313,14 @@ mod tests {
     async fn a_reconcile_with_nothing_to_stage_appends_nothing_and_gives_the_object_back() {
         let logstream: Arc<dyn LogStream> = Arc::new(InMemoryLogStream::default());
         let deps = Deps::new(storage(vec![flow("c", 0)]).await);
-        let (scheduler, jobs) = Scheduler::new(deps.clone(), Arc::clone(&logstream));
+        let (scheduler, runnable_tasks) = Scheduler::new(deps.clone(), Arc::clone(&logstream));
 
         scheduler.push(Box::new(NoopTask::new(flow_key("c"))));
-        jobs.try_recv().expect("the object was free").run().await;
+        runnable_tasks
+            .try_recv()
+            .expect("the object was free")
+            .run()
+            .await;
 
         assert!(
             logstream
@@ -321,17 +332,17 @@ mod tests {
         );
         scheduler.push(Box::new(NoopTask::new(flow_key("c"))));
         assert_eq!(
-            handed_out(&jobs).expect("the object went back"),
+            handed_out(&runnable_tasks).expect("the object went back"),
             flow_key("c")
         );
     }
 
     /// The caller hears "yes" only after the entry its task staged is on the log — never before.
     #[tokio::test]
-    async fn a_job_runs_its_side_effects_once_the_entry_is_appended() {
+    async fn a_runnable_task_runs_its_side_effects_once_the_entry_is_appended() {
         let logstream: Arc<dyn LogStream> = Arc::new(InMemoryLogStream::default());
         let deps = Deps::new(storage(vec![flow("c", 0)]).await);
-        let (scheduler, jobs) = Scheduler::new(deps.clone(), Arc::clone(&logstream));
+        let (scheduler, runnable_tasks) = Scheduler::new(deps.clone(), Arc::clone(&logstream));
         let (reply, answer) = Reply::channel();
 
         scheduler.push(Box::new(ForCaller {
@@ -340,7 +351,11 @@ mod tests {
             answer: Answer::Accept,
             reply,
         }));
-        jobs.try_recv().expect("the object was free").run().await;
+        runnable_tasks
+            .try_recv()
+            .expect("the object was free")
+            .run()
+            .await;
 
         assert_eq!(
             answer
@@ -358,7 +373,7 @@ mod tests {
     async fn a_refused_request_is_answered_even_though_nothing_is_appended() {
         let logstream: Arc<dyn LogStream> = Arc::new(InMemoryLogStream::default());
         let deps = Deps::new(storage(vec![flow("c", 0)]).await);
-        let (scheduler, jobs) = Scheduler::new(deps.clone(), Arc::clone(&logstream));
+        let (scheduler, runnable_tasks) = Scheduler::new(deps.clone(), Arc::clone(&logstream));
         let (reply, answer) = Reply::channel();
 
         scheduler.push(Box::new(ForCaller {
@@ -367,7 +382,11 @@ mod tests {
             answer: Answer::Refuse,
             reply,
         }));
-        jobs.try_recv().expect("the object was free").run().await;
+        runnable_tasks
+            .try_recv()
+            .expect("the object was free")
+            .run()
+            .await;
 
         let error = answer
             .await
@@ -382,7 +401,7 @@ mod tests {
     async fn a_failed_reconcile_runs_no_side_effect() {
         let logstream: Arc<dyn LogStream> = Arc::new(InMemoryLogStream::default());
         let deps = Deps::new(storage(vec![flow("c", 0)]).await);
-        let (scheduler, jobs) = Scheduler::new(deps.clone(), Arc::clone(&logstream));
+        let (scheduler, runnable_tasks) = Scheduler::new(deps.clone(), Arc::clone(&logstream));
         let (reply, answer) = Reply::channel();
 
         scheduler.push(Box::new(ForCaller {
@@ -391,7 +410,11 @@ mod tests {
             answer: Answer::FailAfterAccept,
             reply,
         }));
-        jobs.try_recv().expect("the object was free").run().await;
+        runnable_tasks
+            .try_recv()
+            .expect("the object was free")
+            .run()
+            .await;
 
         assert!(answer.await.is_err(), "the staged acceptance never ran");
     }

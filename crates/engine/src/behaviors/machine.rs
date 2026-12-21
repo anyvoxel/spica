@@ -41,7 +41,7 @@ pub(crate) async fn resolve_machine(
         return Ok(None);
     };
     let flow_version = execution.spec.flow_version;
-    let version_key = ObjectKey::new(flow_version.kind, flow_version.name.clone());
+    let version_key = ObjectKey::from(&flow_version);
     let Some(version) = ctx.txn().get_flow_version(&version_key).await? else {
         return Err(MachineError::Inconsistent(format!(
             "the pinned version {version_key} no longer exists"
@@ -72,7 +72,7 @@ async fn active_execution(
         match owner.kind {
             ObjectKind::Execution => return active_execution_by_ref(ctx, &owner).await,
             ObjectKind::Activity => {
-                let activity_key = ObjectKey::new(ObjectKind::Activity, owner.name.clone());
+                let activity_key = ObjectKey::from(&owner);
                 let Some(activity) = ctx.txn().get_activity(&activity_key).await? else {
                     return Err(MachineError::Inconsistent(format!(
                         "the step {activity_key} that opened this frame no longer exists"
@@ -97,7 +97,7 @@ async fn active_execution(
                         parent.kind
                     )));
                 }
-                let parent_key = ObjectKey::new(ObjectKind::Fiber, parent.name.clone());
+                let parent_key = ObjectKey::from(&parent);
                 let Some(parent_frame) = ctx.txn().get_fiber(&parent_key).await? else {
                     return Err(MachineError::Inconsistent(format!(
                         "the fiber {parent_key} that opened this frame no longer exists"
@@ -128,7 +128,7 @@ async fn active_execution_by_ref(
     ctx: &mut ReconcileCtx,
     owner: &ObjectRef,
 ) -> Result<Option<Execution>, MachineError> {
-    let execution_key = ObjectKey::new(ObjectKind::Execution, owner.name.clone());
+    let execution_key = ObjectKey::from(owner);
     let Some(execution) = ctx.txn().get_execution(&execution_key).await? else {
         return Err(MachineError::Inconsistent(format!(
             "the run {execution_key} no longer exists"

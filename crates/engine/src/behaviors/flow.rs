@@ -1,7 +1,8 @@
 use async_trait::async_trait;
 
 use spica_protocol::{
-    Event, Flow, FlowSpec, FlowStatus, FlowVersion, ObjectKey, ObjectKind, ObjectMeta, ObjectRef,
+    Event, Flow, FlowSpec, FlowStatus, FlowVersion, ObjectKey, ObjectKind, ObjectMeta, ObjectName,
+    ObjectRef,
 };
 
 use crate::error::ExecutionError;
@@ -94,13 +95,19 @@ impl Task for CreateFlow {
         };
         // The version is built from the flow it belongs to, so the owner it names is this incarnation.
         let version = match FlowVersion::new(
-            ObjectMeta::new(FlowVersion::key(&self.key.name, 1), ctx.next_uid(), now).with_owner(
-                ObjectRef {
-                    kind: ObjectKind::Flow,
-                    name: self.key.name.clone(),
-                    uid: flow.meta.uid,
-                },
-            ),
+            ObjectMeta::new(
+                ObjectKey::new(
+                    ObjectKind::FlowVersion,
+                    ObjectName::generated_version(self.key.name.base(), 1),
+                ),
+                ctx.next_uid(),
+                now,
+            )
+            .with_owner(ObjectRef {
+                kind: ObjectKind::Flow,
+                name: self.key.name.clone(),
+                uid: flow.meta.uid,
+            }),
             1,
             self.definition.clone(),
         ) {
@@ -152,7 +159,10 @@ impl Task for PublishFlowVersion {
         let now = ctx.now();
         let next = match FlowVersion::new(
             ObjectMeta::new(
-                FlowVersion::key(&flow.meta.name, version),
+                ObjectKey::new(
+                    ObjectKind::FlowVersion,
+                    ObjectName::generated_version(flow.meta.name.base(), version),
+                ),
                 ctx.next_uid(),
                 now,
             )
@@ -195,7 +205,7 @@ mod tests {
     use crate::runtime::deps::Deps;
     use crate::testing::{flow, flow_key};
     use spica_protocol::flow_version::fnv1a_64;
-    use spica_protocol::{Batch, ChangeKind, Object};
+    use spica_protocol::{Batch, ChangeKind, Object, ObjectUid};
     use spica_storage::Storage;
     use spica_storage_memory::InMemoryStorage;
 
@@ -248,7 +258,7 @@ mod tests {
         };
         assert_eq!(flow.meta.key(), flow_key("orders"));
         assert_eq!(flow.meta.generation, 1, "the first incarnation");
-        assert!(flow.meta.uid.as_u64() > 0, "a uid was minted");
+        assert_ne!(flow.meta.uid, ObjectUid::from(0u128), "a uid was minted");
         assert_eq!(
             flow.status.latest_version, 1,
             "a flow always names a version"
@@ -261,7 +271,13 @@ mod tests {
         let Object::FlowVersion(version) = &events[1].object else {
             panic!("v1 follows its flow");
         };
-        assert_eq!(version.meta.key(), FlowVersion::key(&flow.meta.name, 1));
+        assert_eq!(
+            version.meta.key(),
+            ObjectKey::new(
+                ObjectKind::FlowVersion,
+                ObjectName::generated_version(flow.meta.name.base(), 1)
+            )
+        );
         assert_eq!(version.spec.version, 1);
         assert_eq!(version.spec.definition, PASS);
         assert_eq!(version.spec.checksum, fnv1a_64(PASS));

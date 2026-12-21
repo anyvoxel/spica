@@ -2,7 +2,7 @@ use serde_json::Value;
 use spica_asl::{CompiledMapState, MapItems};
 use spica_protocol::{
     Activity, ActivityState, Completion, Continuation, ExecutionState, Fiber, FiberSpec,
-    FiberStatus, ObjectKind, ObjectMeta, ObjectRef, StopCause,
+    FiberStatus, ObjectKey, ObjectKind, ObjectMeta, ObjectName, ObjectRef, StopCause,
 };
 use tracing::{debug, info};
 
@@ -190,10 +190,13 @@ impl MapStateReconciler {
         let count = items.len();
         for (index, item) in items.into_iter().enumerate() {
             let uid = ctx.next_uid();
+            let key = ObjectKey::new(
+                ObjectKind::Fiber,
+                ObjectName::generated_sequence(execution.name.base(), ctx.next_sequence()),
+            );
             let slot = index as u64;
             ctx.txn().create_fiber(Fiber {
-                meta: ObjectMeta::new(Fiber::child_key(&execution.name, &uid), uid, now)
-                    .with_owner(owner.clone()),
+                meta: ObjectMeta::new(key, uid, now).with_owner(owner.clone()),
                 spec: FiberSpec {
                     execution: execution.clone(),
                     input: Some(item),

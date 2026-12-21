@@ -81,13 +81,22 @@ mod tests {
     use super::*;
 
     use crate::testing::flow;
-    use spica_protocol::{Flow, FlowVersion, ObjectMeta, ObjectName, ObjectUid};
+    use spica_protocol::{
+        Flow, FlowVersion, ObjectKey, ObjectKind, ObjectMeta, ObjectName, ObjectUid,
+    };
 
     /// A version row of the same fixture, so the other request's type is exercised too.
     fn published() -> FlowVersion {
         let name = ObjectName::new("orders").expect("the fixture name is valid");
         FlowVersion::new(
-            ObjectMeta::new(FlowVersion::key(&name, 1), ObjectUid::new(1), 100),
+            ObjectMeta::new(
+                ObjectKey::new(
+                    ObjectKind::FlowVersion,
+                    ObjectName::generated_version(name.base(), 1),
+                ),
+                ObjectUid::from(1u128),
+                100,
+            ),
             1,
             r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","End":true}}}"#,
         )

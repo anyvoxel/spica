@@ -8,7 +8,7 @@ use spica_protocol::ObjectKey;
 
 use crate::runtime::Task;
 use crate::runtime::deps::Deps;
-use crate::runtime::job::{self, Job};
+use crate::runtime::runnable_task::{self, RunnableTask};
 
 /// The scheduling side of the chain: what is waiting, what is occupied, what an appended entry still owes,
 /// and the queue of work that may run right now.
@@ -43,8 +43,8 @@ use crate::runtime::job::{self, Job};
 /// projection, the log is the source of truth, and executors run tasks without understanding their types.
 pub(crate) struct Scheduler {
     state: Mutex<State>,
-    /// Jobs that may run now, taken from the other end by the pool.
-    runnable: Sender<Job>,
+    /// Runnable tasks that may run now, taken from the other end by the pool.
+    runnable: Sender<RunnableTask>,
     deps: Deps,
     logstream: Arc<dyn LogStream>,
 }
@@ -64,17 +64,20 @@ struct State {
 }
 
 impl Scheduler {
-    /// A scheduler and the queue its jobs land in. Both come out of here because how work is handed out is
+    /// A scheduler and the queue its runnable tasks land in. Both come out of here because how work is handed out is
     /// this type's business: the pool gets the queue, and whoever built the scheduler keeps nothing of it.
-    pub(crate) fn new(deps: Deps, logstream: Arc<dyn LogStream>) -> (Arc<Self>, Receiver<Job>) {
-        let (runnable, jobs) = async_channel::unbounded();
+    pub(crate) fn new(
+        deps: Deps,
+        logstream: Arc<dyn LogStream>,
+    ) -> (Arc<Self>, Receiver<RunnableTask>) {
+        let (runnable, runnable_tasks) = async_channel::unbounded();
         let scheduler = Arc::new(Self {
             state: Mutex::new(State::default()),
             runnable,
             deps,
             logstream,
         });
-        (scheduler, jobs)
+        (scheduler, runnable_tasks)
     }
 
     /// Put a task in the queue. Nothing is occupied yet: whether it can run is what [`assign`](Self::assign)
@@ -111,7 +114,7 @@ impl Scheduler {
         }
     }
 
-    /// Bind every task that can run now into a job and hand it to the pool.
+    /// Bind every task that can run now into a runnable task and hand it to the pool.
     ///
     /// Occupying an object and handing its task out are one step, and it happens while nothing else can
     /// dispatch: that is what keeps a second task for the same object from getting out before the first
@@ -121,10 +124,10 @@ impl Scheduler {
             let Some(task) = self.lock().dispatch() else {
                 return;
             };
-            let job = job::bind(&self.deps, &self.logstream, self, task);
-            // An unbounded queue only refuses a job by being closed, and that means the runtime is on its
-            // way down: what never ran is on the log for the next startup to replay.
-            if self.runnable.try_send(job).is_err() {
+            let runnable_task = runnable_task::bind(&self.deps, &self.logstream, self, task);
+            // An unbounded queue only refuses a runnable task by being closed, and that means the runtime is on
+            // its way down: what never ran is on the log for the next startup to replay.
+            if self.runnable.try_send(runnable_task).is_err() {
                 return;
             }
         }
@@ -184,43 +187,46 @@ mod tests {
         Box::new(NoopTask::new(flow_key(name)))
     }
 
-    /// A scheduler over seams the test never reaches through, and the queue it hands jobs to.
-    fn scheduler() -> (Arc<Scheduler>, Receiver<Job>) {
+    /// A scheduler over seams the test never reaches through, and the queue it hands runnable tasks to.
+    fn scheduler() -> (Arc<Scheduler>, Receiver<RunnableTask>) {
         Scheduler::new(
             Deps::new(Arc::new(InMemoryStorage::default())),
             Arc::new(InMemoryLogStream::default()),
         )
     }
 
-    /// What the scheduler handed out, by the object its job runs for.
-    fn handed_out(jobs: &Receiver<Job>) -> Option<ObjectKey> {
-        jobs.try_recv().ok().map(|job| job.key().clone())
+    /// What the scheduler handed out, by the object its runnable task runs for.
+    fn handed_out(runnable_tasks: &Receiver<RunnableTask>) -> Option<ObjectKey> {
+        runnable_tasks
+            .try_recv()
+            .ok()
+            .map(|runnable| runnable.key().clone())
     }
 
     /// §5.3's exclusion rule: a task whose object is occupied must wait, even at the head of the queue
     /// while a later task could run.
     #[test]
     fn a_conflicting_task_waits_until_its_object_is_released() {
-        let (scheduler, jobs) = scheduler();
+        let (scheduler, runnable_tasks) = scheduler();
         scheduler.push(change("c"));
 
-        assert_eq!(handed_out(&jobs), Some(flow_key("c")));
+        assert_eq!(handed_out(&runnable_tasks), Some(flow_key("c")));
 
         scheduler.push(change("c"));
         scheduler.push(change("other"));
         assert_eq!(
-            handed_out(&jobs),
+            handed_out(&runnable_tasks),
             Some(flow_key("other")),
             "a task blocked on a running object must not hold up an unrelated one"
         );
         assert!(
-            handed_out(&jobs).is_none(),
+            handed_out(&runnable_tasks).is_none(),
             "the remaining task conflicts with the object still running"
         );
 
         scheduler.release(&flow_key("c"));
         assert_eq!(
-            handed_out(&jobs),
+            handed_out(&runnable_tasks),
             Some(flow_key("c")),
             "releasing the object makes its task dispatchable again"
         );
@@ -230,32 +236,35 @@ mod tests {
     /// is not — so what a task wrote keeps it occupied until the applier has applied that entry.
     #[test]
     fn a_task_holds_its_object_until_the_entry_it_wrote_is_applied() {
-        let (scheduler, jobs) = scheduler();
+        let (scheduler, runnable_tasks) = scheduler();
         scheduler.push(change("c"));
-        assert_eq!(handed_out(&jobs), Some(flow_key("c")));
+        assert_eq!(handed_out(&runnable_tasks), Some(flow_key("c")));
 
         scheduler.appended(1, &flow_key("c"));
         scheduler.push(change("c"));
         assert!(
-            handed_out(&jobs).is_none(),
+            handed_out(&runnable_tasks).is_none(),
             "an entry that is durable but not yet visible still holds the object"
         );
 
         scheduler.applied(1);
-        assert_eq!(handed_out(&jobs), Some(flow_key("c")));
+        assert_eq!(handed_out(&runnable_tasks), Some(flow_key("c")));
     }
 
     /// An entry nothing owes frees nothing: a position that was never appended for must not hand back an
     /// object another task is still holding.
     #[test]
     fn an_entry_nothing_owes_gives_no_object_back() {
-        let (scheduler, jobs) = scheduler();
+        let (scheduler, runnable_tasks) = scheduler();
         scheduler.push(change("c"));
-        assert!(handed_out(&jobs).is_some());
+        assert!(handed_out(&runnable_tasks).is_some());
 
         scheduler.applied(7);
 
         scheduler.push(change("c"));
-        assert!(handed_out(&jobs).is_none(), "the occupant keeps the object");
+        assert!(
+            handed_out(&runnable_tasks).is_none(),
+            "the occupant keeps the object"
+        );
     }
 }

@@ -17,10 +17,9 @@ const ENTRIES: &str = "entries";
 /// The stream's own bookkeeping, kept apart from the entries so a scan never meets a non-entry key.
 const META: &str = "meta";
 const FORMAT_VERSION_KEY: &[u8] = b"format_version";
-/// Bumped whenever an existing directory would be misread by the code that opens it. Format 4 stores the
-/// compiled state machine on FlowVersion and compiled state paths, definitions, and scope entry paths on
-/// Activity and Fiber rows.
-const FORMAT_VERSION: u64 = 4;
+/// Bumped whenever an existing directory would be misread by the code that opens it. Format 5 stores ULID
+/// string uids alongside the compiled FlowVersion and Activity/Fiber fields.
+const FORMAT_VERSION: u64 = 5;
 
 /// A stream kept in one RocksDB directory. Opening it again resumes numbering where the last append left
 /// off; nothing outside the database is trusted to remember that.
@@ -167,14 +166,14 @@ mod tests {
                         ObjectKind::Execution,
                         ObjectName::new(name).expect("the fixture name is valid"),
                     ),
-                    ObjectUid::new(name.bytes().map(u64::from).sum()),
+                    ObjectUid::from(u128::from(name.bytes().map(u64::from).sum::<u64>())),
                     100,
                 ),
                 spec: ExecutionSpec {
                     flow_version: ObjectRef {
                         kind: ObjectKind::FlowVersion,
                         name: ObjectName::new("f").expect("the fixture name is valid"),
-                        uid: ObjectUid::new(1),
+                        uid: ObjectUid::from(1u128),
                     },
                     input: serde_json::json!({}),
                     stop: None,

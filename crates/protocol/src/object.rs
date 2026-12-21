@@ -48,17 +48,12 @@ impl fmt::Display for ObjectKind {
 
 /// A name a caller chooses for an object, kept valid by construction: a DNS-1123 label.
 ///
-/// Banning dots is what lets a derived name — a FlowVersion's `{flow}.v{n}` — be split without
-/// ambiguity, so the rule lives in the type instead of in every function that accepts a name.
-///
-/// Deserialization is transparent and skips the label check: persisted rows were either validated at
-/// the request that created them or derived by the engine, and a caller's name still enters through
-/// [`new`](Self::new).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ObjectName(String);
+/// Banning dots reserves `.` for engine-derived names and keeps every name unambiguous without
+/// checking how it was produced.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PlainName(String);
 
-impl ObjectName {
+impl PlainName {
     /// Parse a caller-chosen name, refusing anything that is not a DNS-1123 label.
     pub fn new(name: impl Into<String>) -> Result<Self, ExecutionError> {
         let name = name.into();
@@ -73,13 +68,6 @@ impl ObjectName {
 
     pub fn as_str(&self) -> &str {
         &self.0
-    }
-
-    /// A name the engine derives itself. It is not caller-chosen, so the label rule does not apply; the
-    /// derivation is what keeps it unambiguous — a Flow name cannot contain a dot, so a name like
-    /// `{flow}.v{n}` splits exactly one way.
-    pub(crate) fn derived(name: impl Into<String>) -> Self {
-        Self(name.into())
     }
 
     /// The DNS-1123 label rule. Every accepted character is ASCII, so the byte length is the length.
@@ -99,34 +87,267 @@ impl ObjectName {
     }
 }
 
-impl fmt::Display for ObjectName {
+impl fmt::Display for PlainName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
 }
 
+/// The suffix form of an engine-derived name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GeneratedSuffix {
+    /// `{base}.{n}`, used for objects allocated a generated-name sequence.
+    Sequence(u64),
+    /// `{base}.v{n}`, used for versions of a Flow.
+    Version(u64),
+}
+
+impl GeneratedSuffix {
+    pub fn value(self) -> u64 {
+        match self {
+            Self::Sequence(value) | Self::Version(value) => value,
+        }
+    }
+}
+
+/// A name the engine derives from a plain base and a numeric suffix.
+///
+/// The base can only be a [`PlainName`], so a generated name cannot be nested. Only the structured
+/// parts are kept; the canonical form is rebuilt when it is read.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct GeneratedName {
+    base: PlainName,
+    suffix: GeneratedSuffix,
+}
+
+impl GeneratedName {
+    fn sequence(base: PlainName, suffix: u64) -> Self {
+        Self {
+            base,
+            suffix: GeneratedSuffix::Sequence(suffix),
+        }
+    }
+
+    fn version(base: PlainName, version: u64) -> Self {
+        Self {
+            base,
+            suffix: GeneratedSuffix::Version(version),
+        }
+    }
+
+    pub fn base(&self) -> &PlainName {
+        &self.base
+    }
+
+    pub fn suffix(&self) -> GeneratedSuffix {
+        self.suffix
+    }
+
+    pub fn as_str(&self) -> String {
+        self.to_string()
+    }
+}
+
+impl fmt::Display for GeneratedName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.suffix {
+            GeneratedSuffix::Sequence(value) => write!(f, "{}.{}", self.base, value),
+            GeneratedSuffix::Version(value) => write!(f, "{}.v{}", self.base, value),
+        }
+    }
+}
+
+/// A name of any object: either chosen by a caller or derived by the engine.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ObjectName {
+    Plain(PlainName),
+    Generated(GeneratedName),
+}
+
+impl ObjectName {
+    /// Parse a caller-chosen plain name, refusing anything that is not a DNS-1123 label.
+    pub fn new(name: impl Into<String>) -> Result<Self, ExecutionError> {
+        PlainName::new(name).map(Self::Plain)
+    }
+
+    /// A derived name whose suffix is a generated-name sequence: `{base}.{suffix}`.
+    pub fn generated_sequence(base: &PlainName, suffix: u64) -> Self {
+        Self::Generated(GeneratedName::sequence(base.clone(), suffix))
+    }
+
+    /// A derived name for a FlowVersion: `{base}.v{version}`.
+    pub fn generated_version(base: &PlainName, version: u64) -> Self {
+        Self::Generated(GeneratedName::version(base.clone(), version))
+    }
+
+    pub fn as_str(&self) -> String {
+        match self {
+            Self::Plain(name) => name.as_str().to_string(),
+            Self::Generated(name) => name.to_string(),
+        }
+    }
+
+    pub fn is_generated(&self) -> bool {
+        matches!(self, Self::Generated(_))
+    }
+
+    /// The plain name this name is or was derived from.
+    pub fn base(&self) -> &PlainName {
+        match self {
+            Self::Plain(name) => name,
+            Self::Generated(name) => name.base(),
+        }
+    }
+
+    pub fn as_plain(&self) -> Option<&PlainName> {
+        match self {
+            Self::Plain(name) => Some(name),
+            Self::Generated(_) => None,
+        }
+    }
+
+    pub fn as_generated(&self) -> Option<&GeneratedName> {
+        match self {
+            Self::Generated(name) => Some(name),
+            Self::Plain(_) => None,
+        }
+    }
+
+    pub fn suffix(&self) -> Option<GeneratedSuffix> {
+        self.as_generated().map(GeneratedName::suffix)
+    }
+}
+
+impl std::str::FromStr for ObjectName {
+    type Err = ExecutionError;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        if let Ok(plain) = PlainName::new(name) {
+            return Ok(Self::Plain(plain));
+        }
+        let Some((base, suffix)) = name.split_once('.') else {
+            return PlainName::new(name).map(Self::Plain);
+        };
+        let base = PlainName::new(base)?;
+        if suffix.contains('.') {
+            return Err(ExecutionError::InvalidRequest(format!(
+                "invalid object name {name:?}: at most one dot separates a generated suffix"
+            )));
+        }
+        if let Some(version) = suffix.strip_prefix('v') {
+            let version = parse_canonical_u64(version, name)?;
+            return Ok(Self::Generated(GeneratedName::version(base, version)));
+        }
+        let suffix = parse_canonical_u64(suffix, name)?;
+        Ok(Self::Generated(GeneratedName::sequence(base, suffix)))
+    }
+}
+
+fn parse_canonical_u64(value: &str, whole: &str) -> Result<u64, ExecutionError> {
+    let canonical = !value.is_empty()
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+        && (value == "0" || !value.starts_with('0'));
+    if !canonical {
+        return Err(ExecutionError::InvalidRequest(format!(
+            "invalid object name {whole:?}: a generated suffix must be a canonical decimal number"
+        )));
+    }
+    value.parse::<u64>().map_err(|_| {
+        ExecutionError::InvalidRequest(format!(
+            "invalid object name {whole:?}: a generated suffix is out of range"
+        ))
+    })
+}
+
+impl fmt::Display for ObjectName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Plain(name) => fmt::Display::fmt(name, f),
+            Self::Generated(name) => fmt::Display::fmt(name, f),
+        }
+    }
+}
+
+impl PartialOrd for ObjectName {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ObjectName {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.as_str().cmp(&other.as_str())
+    }
+}
+
+impl Serialize for ObjectName {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::Plain(name) => serializer.serialize_str(name.as_str()),
+            Self::Generated(name) => serializer.collect_str(name),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ObjectName {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let name = String::deserialize(deserializer)?;
+        name.parse().map_err(serde::de::Error::custom)
+    }
+}
+
 /// An engine-minted identifier for one incarnation of an object.
 ///
-/// A monotonically increasing counter, not a random value: it is also the suffix of the names the engine
-/// derives for Activities and child frames, and a restart must be able to tell that the counter has
-/// already been used. Only uniqueness is relied on — never the numeric order — and only within one
-/// engine's projection.
+/// A ULID makes an incarnation unique without a persisted counter, so deleting and recreating the same
+/// name yields a different uid. Only uniqueness is relied on — never the timestamp or ordering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct ObjectUid(u64);
+pub struct ObjectUid(ulid::Ulid);
 
 impl ObjectUid {
-    pub fn new(uid: u64) -> Self {
+    pub fn new(uid: ulid::Ulid) -> Self {
         Self(uid)
     }
 
-    pub fn as_u64(self) -> u64 {
+    pub fn as_ulid(self) -> ulid::Ulid {
         self.0
+    }
+}
+
+impl From<ulid::Ulid> for ObjectUid {
+    fn from(uid: ulid::Ulid) -> Self {
+        Self(uid)
+    }
+}
+
+impl From<ObjectUid> for ulid::Ulid {
+    fn from(uid: ObjectUid) -> Self {
+        uid.0
+    }
+}
+
+impl From<u128> for ObjectUid {
+    fn from(uid: u128) -> Self {
+        Self(ulid::Ulid::from(uid))
     }
 }
 
 impl fmt::Display for ObjectUid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0)
+    }
+}
+
+impl std::str::FromStr for ObjectUid {
+    type Err = ulid::DecodeError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        value.parse::<ulid::Ulid>().map(Self)
     }
 }
 
@@ -152,6 +373,12 @@ impl ObjectKey {
             kind,
             name,
         }
+    }
+}
+
+impl From<&ObjectRef> for ObjectKey {
+    fn from(reference: &ObjectRef) -> Self {
+        Self::new(reference.kind, reference.name.clone())
     }
 }
 
@@ -194,7 +421,7 @@ pub struct ObjectMeta {
     pub namespace: String,
     /// Which family the object belongs to; a name is unique only within its kind and scope.
     pub kind: ObjectKind,
-    /// The caller-chosen name, unique within the tenant, namespace and kind.
+    /// The object's name, unique within the tenant, namespace and kind.
     pub name: ObjectName,
     /// The engine-minted id of this incarnation: deleting and recreating the same name yields a new
     /// uid, so a stale reference cannot resolve to the replacement.
@@ -329,7 +556,7 @@ mod tests {
                 ObjectKind::Flow,
                 ObjectName::new("flow-a").expect("the name is valid"),
             ),
-            ObjectUid::new(1),
+            ObjectUid::from(1u128),
             now,
         )
     }
@@ -429,7 +656,7 @@ mod tests {
         assert_eq!(meta.namespace, DEFAULT_NAMESPACE);
         assert_eq!(meta.kind, ObjectKind::Flow);
         assert_eq!(meta.name.as_str(), "flow-a");
-        assert_eq!(meta.uid.as_u64(), 1);
+        assert_eq!(meta.uid, ObjectUid::from(1u128));
         assert_eq!(meta.created_at, 100);
         assert_eq!(meta.updated_at, 100);
         assert_eq!(meta.generation, 1);
@@ -443,7 +670,7 @@ mod tests {
             ObjectKind::Flow,
             ObjectName::new("flow-a").expect("the name is valid"),
         );
-        let meta = ObjectMeta::new(key.clone(), ObjectUid::new(1), 100);
+        let meta = ObjectMeta::new(key.clone(), ObjectUid::from(1u128), 100);
 
         assert_eq!(meta.key(), key);
         assert_eq!(meta.key().to_string(), "default/default/Flow/flow-a");
@@ -454,12 +681,150 @@ mod tests {
         let owner = ObjectRef {
             kind: ObjectKind::Flow,
             name: ObjectName::new("order").expect("the name is valid"),
-            uid: ObjectUid::new(9),
+            uid: ObjectUid::from(9u128),
         };
 
         let meta = flow_meta(100).with_owner(owner.clone());
 
         assert_eq!(meta.owner, Some(owner.clone()));
-        assert_eq!(owner.to_string(), "Flow/order/9");
+        assert_eq!(
+            owner.to_string(),
+            format!("Flow/order/{}", ObjectUid::from(9u128))
+        );
+    }
+
+    #[test]
+    fn generated_names_expose_the_base_and_suffix_structurally() {
+        let sequence: ObjectName = "run-1.7".parse().expect("the name is a generated sequence");
+        assert!(sequence.is_generated());
+        assert_eq!(sequence.as_str(), "run-1.7");
+        assert_eq!(sequence.base().as_str(), "run-1");
+        assert_eq!(sequence.suffix(), Some(GeneratedSuffix::Sequence(7)));
+        assert!(sequence.as_plain().is_none());
+        assert_eq!(
+            sequence
+                .as_generated()
+                .expect("the name is generated")
+                .as_str(),
+            "run-1.7"
+        );
+
+        let version: ObjectName = "orders.v12"
+            .parse()
+            .expect("the name is a generated version");
+        assert!(version.is_generated());
+        assert_eq!(version.base().as_str(), "orders");
+        assert_eq!(version.suffix(), Some(GeneratedSuffix::Version(12)));
+        assert_eq!(GeneratedSuffix::Version(12).value(), 12);
+
+        let plain: ObjectName = "orders".parse().expect("the name is plain");
+        assert!(!plain.is_generated());
+        assert_eq!(plain.base().as_str(), "orders");
+        assert_eq!(plain.suffix(), None);
+    }
+
+    #[test]
+    fn generated_names_round_trip_as_their_canonical_string() {
+        let max_sequence = format!("orders.{}", u64::MAX);
+        for canonical in [
+            "orders",
+            "orders.0",
+            "orders.7",
+            "orders.v12",
+            &max_sequence,
+        ] {
+            let name: ObjectName = canonical.parse().expect("the fixture name parses");
+            let encoded = serde_json::to_string(&name).expect("the name encodes");
+            assert_eq!(encoded, format!("\"{canonical}\""));
+            let decoded: ObjectName = serde_json::from_str(&encoded).expect("the name decodes");
+            assert_eq!(decoded, name);
+        }
+    }
+
+    #[test]
+    fn non_canonical_generated_names_are_rejected() {
+        for name in [
+            "orders.01",
+            "orders.v01",
+            "orders.",
+            "orders..1",
+            ".1",
+            "orders.v",
+            "orders.v1.2",
+            "orders.x1",
+            "orders.+1",
+            "orders.-1",
+            "orders. 1",
+            "orders.999999999999999999999999999999999999999999",
+        ] {
+            assert!(
+                name.parse::<ObjectName>().is_err(),
+                "{name:?} must not parse as an object name"
+            );
+            assert!(
+                serde_json::from_str::<ObjectName>(&format!("\"{name}\"")).is_err(),
+                "{name:?} must not decode as an object name"
+            );
+        }
+    }
+
+    #[test]
+    fn generated_name_constructors_derive_the_two_suffix_forms() {
+        let base = PlainName::new("orders").expect("the base name is valid");
+
+        let sequence = ObjectName::generated_sequence(&base, 7);
+        assert_eq!(sequence.as_str(), "orders.7");
+        assert_eq!(sequence.suffix(), Some(GeneratedSuffix::Sequence(7)));
+        let activity = ObjectKey::new(ObjectKind::Activity, sequence);
+        assert_eq!(activity.to_string(), "default/default/Activity/orders.7");
+
+        let version_name = ObjectName::generated_version(&base, 12);
+        assert_eq!(version_name.as_str(), "orders.v12");
+        assert_eq!(version_name.suffix(), Some(GeneratedSuffix::Version(12)));
+        let version = ObjectKey::new(ObjectKind::FlowVersion, version_name);
+        assert_eq!(version.kind, ObjectKind::FlowVersion);
+        assert_eq!(
+            version.to_string(),
+            "default/default/FlowVersion/orders.v12"
+        );
+
+        let reference = ObjectRef {
+            kind: ObjectKind::Activity,
+            name: activity.name.clone(),
+            uid: ObjectUid::from(7u128),
+        };
+        assert_eq!(ObjectKey::from(&reference), activity);
+    }
+
+    #[test]
+    fn a_uid_round_trips_as_a_ulid_string() {
+        let ulid = ulid::Ulid::from(0x0123_4567_89ab_cdef_0123_4567_89ab_cdefu128);
+        let uid = ObjectUid::new(ulid);
+        let canonical = ulid.to_string();
+
+        assert_eq!(uid.as_ulid(), ulid);
+        assert_eq!(uid.to_string(), canonical);
+        assert_eq!(canonical.parse::<ObjectUid>(), Ok(uid));
+        let encoded = serde_json::to_string(&uid).expect("the uid encodes");
+        assert_eq!(encoded, format!("\"{canonical}\""));
+        let decoded: ObjectUid = serde_json::from_str(&encoded).expect("the uid decodes");
+        assert_eq!(decoded, uid);
+    }
+
+    #[test]
+    fn object_names_order_by_their_canonical_string() {
+        let mut names: Vec<ObjectName> =
+            ["orders.v2", "orders.10", "orders.2", "orders.v10", "orders"]
+                .into_iter()
+                .map(|name| name.parse().expect("the fixture name parses"))
+                .collect();
+
+        names.sort();
+
+        let ordered: Vec<String> = names.iter().map(ObjectName::as_str).collect();
+        assert_eq!(
+            ordered,
+            ["orders", "orders.10", "orders.2", "orders.v10", "orders.v2"]
+        );
     }
 }

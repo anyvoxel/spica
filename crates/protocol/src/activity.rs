@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use spica_asl::{CompiledState, StatePath};
 
-use crate::object::{ObjectKey, ObjectKind, ObjectMeta, ObjectName, ObjectUid};
+use crate::object::ObjectMeta;
 use crate::stop::{StopCause, Termination};
 
 /// One state activated by an Execution (§5.2): the unit a run makes progress through.
@@ -114,19 +114,6 @@ pub enum Ending {
 }
 
 impl Activity {
-    /// The address of one activation of a state for `execution`: `{execution}.{uid}`.
-    ///
-    /// The suffix is the activation's own uid, not the state name: a state may run any number of times
-    /// (a loop, a retry, one Map item each) and its name may contain any character, so only a fresh
-    /// identity separates one activation from the next. The Execution prefix keeps every Activity of a
-    /// run contiguous and bounded regardless of how deeply states nest.
-    pub fn key(execution: &ObjectName, uid: &ObjectUid) -> ObjectKey {
-        ObjectKey::new(
-            ObjectKind::Activity,
-            ObjectName::derived(format!("{execution}.{uid}")),
-        )
-    }
-
     /// Record that the running Activity is waiting for `until` before it can complete.
     pub fn enter_waiting(&mut self, until: i64, now: i64) {
         self.status.state = ActivityState::Running;
@@ -188,7 +175,7 @@ mod tests {
     use serde_json::{Map, json};
 
     use super::*;
-    use crate::object::ObjectUid;
+    use crate::object::{ObjectKey, ObjectKind, ObjectName, ObjectUid};
     use spica_asl::{CompiledPassState, CompiledTransition};
 
     fn path(name: &str) -> StatePath {
@@ -204,12 +191,16 @@ mod tests {
     }
 
     fn running_activity() -> Activity {
-        let uid = ObjectUid::new(1);
+        let uid = ObjectUid::from(1u128);
+        let execution = ObjectName::new("run-1").expect("the fixture name is valid");
         Activity {
             meta: ObjectMeta::new(
-                Activity::key(
-                    &ObjectName::new("run-1").expect("the fixture name is valid"),
-                    &uid,
+                ObjectKey::new(
+                    ObjectKind::Activity,
+                    ObjectName::generated_sequence(
+                        execution.as_plain().expect("the fixture name is plain"),
+                        7,
+                    ),
                 ),
                 uid,
                 100,

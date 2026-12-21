@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::object::{ObjectKey, ObjectKind, ObjectMeta, ObjectName, ObjectUid};
+use crate::object::ObjectMeta;
 use crate::stop::Termination;
 
 /// One unit of work a Task state handed to an external worker.
@@ -83,17 +83,6 @@ impl JobState {
 }
 
 impl Job {
-    /// The address of one job a Task state created for `execution`: `{execution}.{uid}`.
-    ///
-    /// The same derivation as an Activity's, so every object of a run stays contiguous in address order,
-    /// and the uid keeps two jobs of one run distinct.
-    pub fn key(execution: &ObjectName, uid: &ObjectUid) -> ObjectKey {
-        ObjectKey::new(
-            ObjectKind::Job,
-            ObjectName::derived(format!("{execution}.{uid}")),
-        )
-    }
-
     /// A worker took the job until `lease_until`.
     pub fn enter_running(&mut self, claim: JobClaim, now: i64) {
         self.enter(JobState::Running { claim }, now);
@@ -139,15 +128,20 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::object::{ObjectKey, ObjectKind, ObjectName, ObjectUid};
     use crate::stop::Termination;
 
     fn pending_job() -> Job {
-        let uid = ObjectUid::new(7);
+        let uid = ObjectUid::from(7u128);
+        let execution = ObjectName::new("run-1").expect("the fixture name is valid");
         Job {
             meta: ObjectMeta::new(
-                Job::key(
-                    &ObjectName::new("run-1").expect("the fixture name is valid"),
-                    &uid,
+                ObjectKey::new(
+                    ObjectKind::Job,
+                    ObjectName::generated_sequence(
+                        execution.as_plain().expect("the fixture name is plain"),
+                        7,
+                    ),
                 ),
                 uid,
                 100,
@@ -252,7 +246,7 @@ mod tests {
         assert_eq!(
             key.to_string(),
             "default/default/Job/run-1.7",
-            "the name is the run's name plus the uid"
+            "the name is the run's name plus the generated-name sequence"
         );
 
         job.enter_running(

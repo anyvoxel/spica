@@ -3,7 +3,7 @@ use std::sync::Arc;
 use tracing::debug;
 
 use spica_logstream::LogStream;
-use spica_protocol::{Batch, ChangeKind, Object};
+use spica_protocol::{Batch, ChangeKind, GeneratedSuffix, Object};
 
 use crate::error::ExecutionError;
 use crate::runtime::deps::Deps;
@@ -121,13 +121,16 @@ impl EventApplier {
                 (Object::Job(job), ChangeKind::Deleted) => txn.delete_job(job.clone()),
             }
         }
-        if let Some(uid) = batch
+        if let Some(sequence) = batch
             .events()
             .iter()
-            .map(|event| event.object.meta().uid.as_u64())
+            .filter_map(|event| match event.object.meta().name.suffix() {
+                Some(GeneratedSuffix::Sequence(sequence)) => Some(sequence),
+                _ => None,
+            })
             .max()
         {
-            txn.set_uid_if_higher(uid);
+            txn.set_generated_sequence_if_higher(sequence);
         }
         txn.set_cursor(position);
         txn.commit().await?;
@@ -149,21 +152,25 @@ mod tests {
 
     use crate::runtime::Enqueuer;
     use crate::runtime::Task;
-    use crate::runtime::job::Job;
+    use crate::runtime::runnable_task::RunnableTask;
     use crate::runtime::scheduler::Scheduler;
     use crate::testing::{NoopTask, flow, flow_key};
+    use serde_json::json;
     use spica_logstream_memory::InMemoryLogStream;
-    use spica_protocol::{Event, ObjectKey};
+    use spica_protocol::{
+        Event, Job, JobSpec, JobState, JobStatus, ObjectKey, ObjectKind, ObjectMeta, ObjectName,
+        ObjectUid,
+    };
     use spica_storage::Storage;
     use spica_storage_memory::InMemoryStorage;
 
-    /// The chain's two seams, plus the scheduler over them and the queue its jobs land in: an object being
-    /// occupied is a job handed out for it, so a test watches the queue the pool would.
+    /// The chain's two seams, plus the scheduler over them and the queue its runnable tasks land in: an object
+    /// being occupied is a runnable task handed out for it, so a test watches the queue the pool would.
     struct Seams {
         logstream: Arc<dyn LogStream>,
         storage: Arc<dyn Storage>,
         scheduler: Arc<Scheduler>,
-        jobs: Receiver<Job>,
+        runnable_tasks: Receiver<RunnableTask>,
     }
 
     /// An applier wired to seams the test can watch, with no dispatchers: what these tests are about is the
@@ -172,7 +179,7 @@ mod tests {
         let logstream: Arc<dyn LogStream> = Arc::new(InMemoryLogStream::default());
         let storage: Arc<dyn Storage> = Arc::new(InMemoryStorage::default());
         let deps = Deps::new(Arc::clone(&storage));
-        let (scheduler, jobs) = Scheduler::new(deps.clone(), Arc::clone(&logstream));
+        let (scheduler, runnable_tasks) = Scheduler::new(deps.clone(), Arc::clone(&logstream));
         let applier = EventApplier::new(
             deps,
             Arc::clone(&logstream),
@@ -188,7 +195,7 @@ mod tests {
                 logstream,
                 storage,
                 scheduler,
-                jobs,
+                runnable_tasks,
             },
         )
     }
@@ -198,9 +205,33 @@ mod tests {
         Box::new(NoopTask::new(flow_key(name)))
     }
 
-    /// The object a job was handed out for, which is what the scheduler occupying one looks like.
-    fn handed_out(jobs: &Receiver<Job>) -> Option<ObjectKey> {
-        jobs.try_recv().ok().map(|job| job.key().clone())
+    /// The object a runnable task was handed out for, which is what the scheduler occupying one looks like.
+    fn handed_out(runnable_tasks: &Receiver<RunnableTask>) -> Option<ObjectKey> {
+        runnable_tasks
+            .try_recv()
+            .ok()
+            .map(|runnable| runnable.key().clone())
+    }
+
+    fn generated_job(sequence: u64) -> Job {
+        let base = ObjectName::new("run-1").expect("the fixture name is valid");
+        Job {
+            meta: ObjectMeta::new(
+                ObjectKey::new(
+                    ObjectKind::Job,
+                    ObjectName::generated_sequence(base.base(), sequence),
+                ),
+                ObjectUid::from(9u128),
+                100,
+            ),
+            spec: JobSpec {
+                resource: "pool".to_string(),
+                arguments: json!({}),
+            },
+            status: JobStatus {
+                state: JobState::Pending,
+            },
+        }
     }
 
     async fn append(logstream: &Arc<dyn LogStream>, object: impl Into<Object>) {
@@ -218,13 +249,13 @@ mod tests {
         // An executor is working on "c", and a second task for it is waiting for the object.
         seams.scheduler.push(change("c"));
         assert_eq!(
-            handed_out(&seams.jobs),
+            handed_out(&seams.runnable_tasks),
             Some(flow_key("c")),
             "the first task takes the object"
         );
         seams.scheduler.push(change("c"));
         assert!(
-            handed_out(&seams.jobs).is_none(),
+            handed_out(&seams.runnable_tasks).is_none(),
             "the second task waits for the object"
         );
 
@@ -248,7 +279,7 @@ mod tests {
             "the projection knows how far it has applied"
         );
         assert_eq!(
-            handed_out(&seams.jobs),
+            handed_out(&seams.runnable_tasks),
             Some(flow_key("c")),
             "the object is free once its change is visible"
         );
@@ -262,8 +293,8 @@ mod tests {
         // Two executors are working, holding different objects.
         seams.scheduler.push(change("c"));
         seams.scheduler.push(change("other"));
-        assert!(handed_out(&seams.jobs).is_some());
-        assert!(handed_out(&seams.jobs).is_some());
+        assert!(handed_out(&seams.runnable_tasks).is_some());
+        assert!(handed_out(&seams.runnable_tasks).is_some());
 
         // The one holding "c" appends an entry that names "other".
         append(&seams.logstream, flow("other", 100)).await;
@@ -272,12 +303,12 @@ mod tests {
 
         seams.scheduler.push(change("c"));
         assert!(
-            handed_out(&seams.jobs).is_some(),
+            handed_out(&seams.runnable_tasks).is_some(),
             "the entry's writer is done with the object it held"
         );
         seams.scheduler.push(change("other"));
         assert!(
-            handed_out(&seams.jobs).is_none(),
+            handed_out(&seams.runnable_tasks).is_none(),
             "an entry naming another object must not free the task that holds it"
         );
     }
@@ -320,8 +351,27 @@ mod tests {
         );
         seams.scheduler.push(change("c"));
         assert!(
-            handed_out(&seams.jobs).is_some(),
+            handed_out(&seams.runnable_tasks).is_some(),
             "nothing was occupied, so nothing had to be freed"
+        );
+    }
+    /// The sequence high-water is folded from the generated names in an entry, not from its uids, so a
+    /// restart can resume allocating suffixes above every derived name already recorded.
+    #[tokio::test]
+    async fn applying_a_generated_name_raises_the_sequence_high_water() {
+        let (mut applier, seams) = applier();
+        append(&seams.logstream, generated_job(7)).await;
+
+        applier.apply().await.expect("the apply succeeds");
+
+        assert_eq!(
+            seams
+                .storage
+                .last_generated_sequence()
+                .await
+                .expect("the read succeeds"),
+            7,
+            "the entry's generated sequence is folded as the high-water"
         );
     }
 }

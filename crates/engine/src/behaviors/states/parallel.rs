@@ -1,8 +1,8 @@
 use serde_json::Value;
 use spica_asl::CompiledParallelState;
 use spica_protocol::{
-    Activity, ActivityState, Completion, ExecutionState, Fiber, FiberSpec, FiberStatus, ObjectKind,
-    ObjectMeta, ObjectRef, StopCause,
+    Activity, ActivityState, Completion, ExecutionState, Fiber, FiberSpec, FiberStatus, ObjectKey,
+    ObjectKind, ObjectMeta, ObjectName, ObjectRef, StopCause,
 };
 use tracing::{debug, info};
 
@@ -171,10 +171,13 @@ impl ParallelStateReconciler {
         let count = parallel.branches.len();
         for (index, start_at) in parallel.branches.iter().enumerate() {
             let uid = ctx.next_uid();
+            let key = ObjectKey::new(
+                ObjectKind::Fiber,
+                ObjectName::generated_sequence(execution.name.base(), ctx.next_sequence()),
+            );
             let slot = index as u64;
             ctx.txn().create_fiber(Fiber {
-                meta: ObjectMeta::new(Fiber::child_key(&execution.name, &uid), uid, now)
-                    .with_owner(owner.clone()),
+                meta: ObjectMeta::new(key, uid, now).with_owner(owner.clone()),
                 spec: FiberSpec {
                     execution: execution.clone(),
                     input: Some(input.clone()),

@@ -3,12 +3,13 @@
 //! One chain serves every entry point. An [`Event`] is appended to the [`LogStream`]; the runtime's apply
 //! loop commits it into the projection and hands it to the informer, which asks each registered
 //! [`TaskDispatcher`] whether it cares. A dispatcher that does queues a [`Task`] through the [`Enqueuer`] it
-//! is given; the scheduler binds a task into a job and hands it to an executor only while nothing else
-//! targets the same object; the job stages what the task writes through [`ReconcileCtx`] and appends it to
-//! the log — which is what the apply loop commits next. Requests take the same queue, and a restart replays
-//! the log before synthesizing a Created event per object. A request is answered only after the entry it
-//! caused is on the log, so "accepted" means durable rather than intended; the answer, like any action that
-//! must wait for the write, travels as a side effect the job runs once the batch is settled.
+//! is given; the scheduler binds a task into a runnable task and hands it to an executor only while nothing
+//! else targets the same object; the runnable task stages what the task writes through [`ReconcileCtx`] and
+//! appends it to the log — which is what the apply loop commits next. Requests take the same queue, and a
+//! restart replays the log before synthesizing a Created event per object. A request is answered only after
+//! the entry it caused is on the log, so "accepted" means durable rather than intended; the answer, like any
+//! action that must wait for the write, travels as a side effect the runnable task runs once the batch is
+//! settled.
 //!
 //! Nothing schedules itself: progress is self-sustaining because every append comes back around the
 //! chain. Reconcile is level-triggered — a task reads the object's current state and computes the next
@@ -44,8 +45,8 @@ pub use self::engine::{Engine, EngineBuilder};
 pub use self::error::ExecutionError;
 pub use self::request::Request;
 pub use self::runtime::{
-    Clock, Deps, Enqueuer, IdGenerator, ReconcileCtx, Reply, SequenceIdGenerator, SystemClock,
-    Task, TaskDispatcher,
+    AtomicNameSequenceGenerator, Clock, Deps, Enqueuer, NameSequenceGenerator, ReconcileCtx, Reply,
+    SystemClock, Task, TaskDispatcher, UidGenerator, UlidGenerator,
 };
 pub use spica_logstream::LogStream;
 pub use spica_logstream_memory::InMemoryLogStream;
