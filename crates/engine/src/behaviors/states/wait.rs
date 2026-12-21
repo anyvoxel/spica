@@ -1,5 +1,8 @@
 use serde_json::Value;
-use spica_asl::{StateMachine, WaitDelay, WaitSeconds, WaitState, WaitTimestamp};
+use spica_asl::{
+    CompiledWaitDelay, CompiledWaitSeconds, CompiledWaitState, CompiledWaitTimestamp,
+    MAX_WAIT_SECONDS,
+};
 use spica_protocol::{Activity, ActivityState, Continuation};
 use tracing::debug;
 
@@ -7,12 +10,9 @@ use crate::error::ExecutionError;
 use crate::runtime::ReconcileCtx;
 
 use super::{
-    evaluate_assign, evaluate_field, evaluate_output, fail_query_evaluation, require_defined,
+    evaluate_assign, evaluate_field, evaluate_output, fail_query_evaluation,
     terminate_inconsistent, to_continuation,
 };
-
-/// The upper bound ASL places on a relative Wait duration, in seconds.
-const MAX_WAIT_SECONDS: i64 = 99_999_999;
 
 /// Runs a Wait state: records the instant its step can continue, and completes it once the clock reaches it.
 pub(crate) struct WaitStateReconciler;
@@ -26,15 +26,9 @@ impl WaitStateReconciler {
     pub(crate) async fn reconcile(
         ctx: &mut ReconcileCtx,
         mut activity: Activity,
-        wait: &WaitState,
-        machine: &StateMachine,
+        wait: &CompiledWaitState,
     ) -> Result<(), ExecutionError> {
         let continuation = to_continuation(&wait.transition);
-        if let Continuation::Next(next) = &continuation
-            && let Err(reason) = require_defined(machine, &activity.spec.state, next)
-        {
-            return terminate_inconsistent(ctx, activity, reason).await;
-        }
         if activity.status.state != ActivityState::Running {
             return Ok(());
         }
@@ -71,13 +65,13 @@ impl WaitStateReconciler {
     fn complete(
         ctx: &mut ReconcileCtx,
         mut activity: Activity,
-        wait: &WaitState,
+        wait: &CompiledWaitState,
         continuation: Continuation,
     ) -> Result<(), ExecutionError> {
         let output = match evaluate_output(
             &activity,
             &wait.output,
-            format!("the Output of {:?}", activity.spec.state),
+            format!("the Output of {:?}", activity.spec.state.state_name()),
         ) {
             Ok(output) => output,
             Err(cause) => return fail_query_evaluation(ctx, activity, cause),
@@ -85,7 +79,7 @@ impl WaitStateReconciler {
         let assigned = match evaluate_assign(
             &activity,
             &wait.assign,
-            format!("the Assign of {:?}", activity.spec.state),
+            format!("the Assign of {:?}", activity.spec.state.state_name()),
         ) {
             Ok(assigned) => assigned,
             Err(cause) => return fail_query_evaluation(ctx, activity, cause),
@@ -96,67 +90,59 @@ impl WaitStateReconciler {
         Ok(())
     }
 
-    fn deadline(activity: &Activity, wait: &WaitState, now: i64) -> Result<i64, DeadlineError> {
+    fn deadline(
+        activity: &Activity,
+        wait: &CompiledWaitState,
+        now: i64,
+    ) -> Result<i64, DeadlineError> {
+        let state = activity.spec.state.state_name();
         match &wait.delay {
-            WaitDelay::Seconds(seconds) => {
-                let seconds = match seconds {
-                    WaitSeconds::Int(seconds) => Self::checked_seconds(*seconds).ok_or_else(|| {
-                        DeadlineError::Inconsistent(format!(
-                            "the Seconds of {:?} is {seconds}, which is not an integer from 0 to {MAX_WAIT_SECONDS}",
-                            activity.spec.state
-                        ))
-                    })?,
-                    WaitSeconds::Expr(expression) => {
-                        let description = format!("the Seconds of {:?}", activity.spec.state);
-                        let value = evaluate_field(
-                            activity,
-                            &description,
-                            &Value::String(expression.as_str().to_string()),
-                        )
-                        .map_err(DeadlineError::Evaluation)?;
-                        Self::evaluated_seconds(&value).ok_or_else(|| {
-                            DeadlineError::Evaluation(format!(
-                                "{description} evaluated to {value}, which is not an integer from 0 to {MAX_WAIT_SECONDS}"
-                            ))
-                        })?
-                    }
-                };
-                now.checked_add(seconds).ok_or_else(|| {
+            CompiledWaitDelay::Seconds(CompiledWaitSeconds::Literal(seconds)) => {
+                now.checked_add(*seconds).ok_or_else(|| {
                     DeadlineError::Inconsistent(format!(
-                        "the Seconds of {:?} moves the deadline beyond the supported range",
-                        activity.spec.state
+                        "the Seconds of {state:?} moves the deadline beyond the supported range"
                     ))
                 })
             }
-            WaitDelay::Timestamp(timestamp) => match timestamp {
-                WaitTimestamp::Literal(text) => {
-                    parse_timestamp(text).map_err(|error| {
-                        DeadlineError::Inconsistent(format!(
-                            "the Timestamp of {:?} is {text:?}, which is not an RFC3339 timestamp: {error}",
-                            activity.spec.state
-                        ))
-                    })
-                }
-                WaitTimestamp::Expr(expression) => {
-                    let description = format!("the Timestamp of {:?}", activity.spec.state);
-                    let value = evaluate_field(
-                        activity,
-                        &description,
-                        &Value::String(expression.as_str().to_string()),
-                    )
-                    .map_err(DeadlineError::Evaluation)?;
-                    let Value::String(text) = value else {
-                        return Err(DeadlineError::Evaluation(format!(
-                            "{description} evaluated to {value}, which is not an RFC3339 timestamp string"
-                        )));
-                    };
-                    parse_timestamp(&text).map_err(|error| {
-                        DeadlineError::Evaluation(format!(
-                            "{description} evaluated to {text:?}, which is not an RFC3339 timestamp: {error}"
-                        ))
-                    })
-                }
-            },
+            CompiledWaitDelay::Seconds(CompiledWaitSeconds::Expr(expression)) => {
+                let description = format!("the Seconds of {state:?}");
+                let value = evaluate_field(
+                    activity,
+                    &description,
+                    &Value::String(expression.as_str().to_string()),
+                )
+                .map_err(DeadlineError::Evaluation)?;
+                let seconds = Self::evaluated_seconds(&value).ok_or_else(|| {
+                    DeadlineError::Evaluation(format!(
+                        "{description} evaluated to {value}, which is not an integer from 0 to {MAX_WAIT_SECONDS}"
+                    ))
+                })?;
+                now.checked_add(seconds).ok_or_else(|| {
+                    DeadlineError::Inconsistent(format!(
+                        "the Seconds of {state:?} moves the deadline beyond the supported range"
+                    ))
+                })
+            }
+            CompiledWaitDelay::Timestamp(CompiledWaitTimestamp::Literal(instant)) => Ok(*instant),
+            CompiledWaitDelay::Timestamp(CompiledWaitTimestamp::Expr(expression)) => {
+                let description = format!("the Timestamp of {state:?}");
+                let value = evaluate_field(
+                    activity,
+                    &description,
+                    &Value::String(expression.as_str().to_string()),
+                )
+                .map_err(DeadlineError::Evaluation)?;
+                let Value::String(text) = value else {
+                    return Err(DeadlineError::Evaluation(format!(
+                        "{description} evaluated to {value}, which is not an RFC3339 timestamp string"
+                    )));
+                };
+                parse_timestamp(&text).map_err(|error| {
+                    DeadlineError::Evaluation(format!(
+                        "{description} evaluated to {text:?}, which is not an RFC3339 timestamp: {error}"
+                    ))
+                })
+            }
         }
     }
 

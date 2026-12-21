@@ -15,5 +15,6 @@ spica-storage.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+spica-asl.workspace = true
 tempfile.workspace = true
 tokio.workspace = true

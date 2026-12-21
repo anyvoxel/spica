@@ -9,9 +9,14 @@ use spica_engine::{
     LogStream, Object, ObjectKey, ObjectKind, ObjectName, Storage,
 };
 
-/// The definition every flow starts with: a publish only needs a distinct string, since the engine does
-/// not interpret definitions.
-const INITIAL: &str = r#"{"StartAt":"Init","States":{}}"#;
+/// The definition every flow starts with.
+const INITIAL: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","End":true}}}"#;
+
+/// A second valid definition, distinct from [`INITIAL`], for publish tests.
+const SECOND: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","Next":"After"},"After":{"Type":"Succeed"}}}"#;
+
+/// A third valid definition, distinct from the first two, for publish tests.
+const THIRD: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Succeed"}}}"#;
 
 /// An engine over fresh in-memory seams, with the log and the projection it was built on.
 async fn engine() -> (Engine, Arc<dyn LogStream>) {
@@ -177,7 +182,7 @@ async fn creating_the_same_flow_twice_keeps_the_first_incarnation() {
     let created = flow_once_there(&engine, "orders").await;
 
     let error = engine
-        .create_flow("orders", r#"{"v":2}"#)
+        .create_flow("orders", SECOND)
         .await
         .expect_err("the name is taken");
     assert!(matches!(error, ExecutionError::AlreadyExists(_)));
@@ -265,7 +270,7 @@ async fn publishing_appends_a_version_and_moves_the_pointer() {
     flow_once_there(&engine, "orders").await;
 
     let second_publish = engine
-        .publish_flow_version("orders", r#"{"v":2}"#)
+        .publish_flow_version("orders", SECOND)
         .await
         .expect("the request is accepted");
     assert_eq!(
@@ -273,7 +278,7 @@ async fn publishing_appends_a_version_and_moves_the_pointer() {
         "a publish answers the version it appended"
     );
     let third_publish = engine
-        .publish_flow_version("orders", r#"{"v":3}"#)
+        .publish_flow_version("orders", THIRD)
         .await
         .expect("the request is accepted");
     let flow = flow_once_at(&engine, "orders", 3).await;
@@ -294,7 +299,7 @@ async fn publishing_appends_a_version_and_moves_the_pointer() {
         second_publish, second,
         "the answer is the version row the projection applied"
     );
-    assert_eq!(second.spec.definition, r#"{"v":2}"#);
+    assert_eq!(second.spec.definition, SECOND);
     assert_eq!(second.meta.name.as_str(), "orders.v2");
     assert_eq!(
         second
@@ -316,7 +321,7 @@ async fn publishing_appends_a_version_and_moves_the_pointer() {
             .iter()
             .map(|v| (v.spec.version, v.spec.definition.as_str()))
             .collect::<Vec<_>>(),
-        [(1, INITIAL), (2, r#"{"v":2}"#), (3, r#"{"v":3}"#)],
+        [(1, INITIAL), (2, SECOND), (3, THIRD)],
         "each definition stays readable under its own version"
     );
     assert!(
@@ -338,9 +343,9 @@ async fn versions_list_in_numeric_order() {
         .expect("the request is accepted");
     flow_once_there(&engine, "orders").await;
 
-    for version in 2..=11 {
+    for _ in 2..=11 {
         engine
-            .publish_flow_version("orders", format!("{{\"version\":{version}}}"))
+            .publish_flow_version("orders", INITIAL)
             .await
             .expect("the request is accepted");
     }
@@ -392,6 +397,86 @@ async fn publishing_to_an_absent_flow_writes_nothing() {
     );
 }
 
+/// An invalid definition is refused at publish time: the command answers an error, appends nothing, and
+/// leaves the flow's latest version where it was.
+#[tokio::test]
+async fn an_invalid_definition_is_refused_at_create_and_publish() {
+    let (engine, logstream) = engine().await;
+    let invalid = r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","Next":"Ghost"}}}"#;
+
+    let error = engine
+        .create_flow("orders", invalid)
+        .await
+        .expect_err("an invalid initial definition refuses the create");
+    assert!(
+        matches!(error, ExecutionError::InvalidRequest(_)),
+        "a bad definition is an invalid request: {error:?}"
+    );
+    assert!(
+        error.to_string().contains("Ghost"),
+        "the refusal carries the compiler's reason: {error}"
+    );
+    assert!(
+        engine
+            .get_flow("orders")
+            .await
+            .expect("the read succeeds")
+            .is_none(),
+        "a refused create leaves no flow"
+    );
+    assert!(
+        logstream
+            .stream_read(1)
+            .await
+            .expect("the read succeeds")
+            .is_none(),
+        "a refused create appends nothing"
+    );
+
+    engine
+        .create_flow("orders", INITIAL)
+        .await
+        .expect("the valid create is accepted");
+    flow_once_there(&engine, "orders").await;
+
+    let error = engine
+        .publish_flow_version("orders", invalid)
+        .await
+        .expect_err("an invalid definition refuses the publish");
+    assert!(matches!(error, ExecutionError::InvalidRequest(_)));
+    assert!(
+        error.to_string().contains("Ghost"),
+        "the refusal carries the compiler's reason: {error}"
+    );
+
+    let flow = engine
+        .get_flow("orders")
+        .await
+        .expect("the read succeeds")
+        .expect("orders is still there");
+    assert_eq!(
+        flow.status.latest_version, 1,
+        "a refused publish does not move the latest version"
+    );
+    assert!(
+        engine
+            .list_flow_versions("orders")
+            .await
+            .expect("the read succeeds")
+            .iter()
+            .all(|version| version.spec.version == 1),
+        "a refused publish creates no version row"
+    );
+    assert!(
+        logstream
+            .stream_read(2)
+            .await
+            .expect("the read succeeds")
+            .is_none(),
+        "a refused publish appends nothing"
+    );
+}
+
 #[tokio::test]
 async fn a_restart_rebuilds_flows_and_versions_from_the_log() {
     let logstream: Arc<dyn LogStream> = Arc::new(InMemoryLogStream::default());
@@ -408,7 +493,7 @@ async fn a_restart_rebuilds_flows_and_versions_from_the_log() {
         .expect("the request is accepted");
     flow_once_there(&engine, "orders").await;
     engine
-        .publish_flow_version("orders", r#"{"v":2}"#)
+        .publish_flow_version("orders", SECOND)
         .await
         .expect("the request is accepted");
     flow_once_at(&engine, "orders", 2).await;
@@ -436,6 +521,6 @@ async fn a_restart_rebuilds_flows_and_versions_from_the_log() {
             .iter()
             .map(|version: &FlowVersion| (version.spec.version, version.spec.definition.as_str()))
             .collect::<Vec<_>>(),
-        [(1, INITIAL), (2, r#"{"v":2}"#)]
+        [(1, INITIAL), (2, SECOND)]
     );
 }

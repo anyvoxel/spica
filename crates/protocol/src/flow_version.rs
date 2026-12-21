@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
+use spica_asl::{CompiledStateMachine, StateMachine};
 
+use crate::error::ExecutionError;
 use crate::object::{ObjectKey, ObjectKind, ObjectMeta, ObjectName};
 
 /// One immutable version of a Flow's definition (§5.2.2).
@@ -13,28 +15,46 @@ pub struct FlowVersion {
     pub spec: FlowVersionSpec,
 }
 
-/// The definition a caller published, as the version records it.
+/// The definition a caller published, as the version records it, together with the compiled state machine
+/// produced when the version was published.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlowVersionSpec {
     pub version: u64,
     pub definition: String,
     pub checksum: u64,
+    pub compiled: CompiledStateMachine,
 }
 
 impl FlowVersion {
     /// A version of a Flow. The checksum is derived here rather than passed in: it names the definition,
     /// so computing it at the point the definition enters keeps the two from ever disagreeing.
-    pub fn new(meta: ObjectMeta, version: u64, definition: impl Into<String>) -> Self {
+    pub fn new(
+        meta: ObjectMeta,
+        version: u64,
+        definition: impl Into<String>,
+    ) -> Result<Self, ExecutionError> {
         let definition = definition.into();
         let checksum = fnv1a_64(&definition);
-        Self {
+        let machine = serde_json::from_str::<StateMachine>(&definition).map_err(|error| {
+            ExecutionError::InvalidRequest(format!(
+                "the definition is not a valid state machine: {error}"
+            ))
+        })?;
+        let compiled = machine.compile().map_err(|error| {
+            ExecutionError::InvalidRequest(format!(
+                "the definition is not a valid state machine at {}: {error}",
+                error.path()
+            ))
+        })?;
+        Ok(Self {
             meta,
             spec: FlowVersionSpec {
                 version,
                 definition,
                 checksum,
+                compiled,
             },
-        }
+        })
     }
 
     /// The name a version of `flow` lives under: `{flow}.v{version}`. The dot is what separates the two
@@ -68,6 +88,8 @@ mod tests {
 
     use crate::object::ObjectUid;
 
+    const PASS: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","End":true}}}"#;
+
     fn version_of(flow: &str, version: u64) -> FlowVersion {
         let name = ObjectName::new(flow).expect("the name is valid");
         let meta = ObjectMeta::new(
@@ -75,7 +97,7 @@ mod tests {
             ObjectUid::new(version),
             100,
         );
-        FlowVersion::new(meta, version, "{}")
+        FlowVersion::new(meta, version, PASS).expect("the fixture definition compiles")
     }
 
     /// The published FNV-1a 64 vectors: a hash that drifted from the algorithm would still look stable
@@ -103,8 +125,47 @@ mod tests {
     fn a_version_fingerprints_its_own_definition() {
         let version = version_of("orders", 1);
 
-        assert_eq!(version.spec.definition, "{}");
-        assert_eq!(version.spec.checksum, 0x08f4_4b07_b590_1a25);
+        assert_eq!(version.spec.definition, PASS);
+        assert_eq!(version.spec.checksum, fnv1a_64(PASS));
         assert_eq!(version.meta.kind, ObjectKind::FlowVersion);
+    }
+
+    /// A definition that cannot be parsed is refused before a version exists.
+    #[test]
+    fn a_version_rejects_a_definition_that_does_not_parse() {
+        let name = ObjectName::new("orders").expect("the name is valid");
+        let meta = ObjectMeta::new(FlowVersion::key(&name, 1), ObjectUid::new(1), 100);
+
+        let error = FlowVersion::new(meta, 1, "{}")
+            .expect_err("a definition without a state machine is refused");
+
+        assert!(
+            matches!(error, ExecutionError::InvalidRequest(_)),
+            "a bad definition is an invalid request: {error:?}"
+        );
+        assert!(
+            error.to_string().contains("not a valid state machine"),
+            "the refusal says what failed: {error}"
+        );
+    }
+
+    /// A definition that parses but fails compilation is refused with the compiler's reason and path.
+    #[test]
+    fn a_version_rejects_a_definition_that_does_not_compile() {
+        let name = ObjectName::new("orders").expect("the name is valid");
+        let meta = ObjectMeta::new(FlowVersion::key(&name, 1), ObjectUid::new(1), 100);
+
+        let error = FlowVersion::new(
+            meta,
+            1,
+            r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","Next":"Ghost"}}}"#,
+        )
+        .expect_err("a definition with an undefined target is refused");
+
+        assert!(matches!(error, ExecutionError::InvalidRequest(_)));
+        assert!(
+            error.to_string().contains("Ghost") && error.to_string().contains("/States/Init"),
+            "the refusal carries the compiler's reason and path: {error}"
+        );
     }
 }

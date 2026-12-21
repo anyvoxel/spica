@@ -1,4 +1,4 @@
-use spica_asl::SucceedState;
+use spica_asl::CompiledSucceedState;
 use spica_protocol::{Activity, Continuation, Ending};
 use tracing::debug;
 
@@ -14,12 +14,12 @@ impl SucceedStateReconciler {
     pub(crate) fn reconcile(
         ctx: &mut ReconcileCtx,
         mut activity: Activity,
-        succeed: &SucceedState,
+        succeed: &CompiledSucceedState,
     ) -> Result<(), ExecutionError> {
         let output = match evaluate_output(
             &activity,
             &succeed.output,
-            format!("the Output of {:?}", activity.spec.state),
+            format!("the Output of {:?}", activity.spec.state.state_name()),
         ) {
             Ok(output) => output,
             Err(cause) => return fail_query_evaluation(ctx, activity, cause),

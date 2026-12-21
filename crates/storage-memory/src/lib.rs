@@ -718,6 +718,23 @@ mod tests {
         storage
     }
 
+    fn compiled_state(state: &str) -> spica_asl::CompiledState {
+        let definition = json!({
+            "StartAt": state,
+            "States": { state: { "Type": "Pass", "End": true } }
+        })
+        .to_string();
+        let machine: spica_asl::StateMachine =
+            serde_json::from_str(&definition).expect("the fixture definition parses");
+        machine
+            .compile()
+            .expect("the fixture definition compiles")
+            .states
+            .get(&spica_asl::StatePath::root().state(state))
+            .cloned()
+            .expect("the fixture state is compiled")
+    }
+
     fn activity(execution: &Execution, state: &str) -> Activity {
         let uid = ObjectUid::new(execution.meta.uid.as_u64() + 1);
         Activity {
@@ -729,7 +746,8 @@ mod tests {
                 },
             ),
             spec: ActivitySpec {
-                state: state.to_string(),
+                state: spica_asl::StatePath::root().state(state),
+                definition: Box::new(compiled_state(state)),
                 input: json!({}),
                 variables: Map::new(),
                 stop: None,

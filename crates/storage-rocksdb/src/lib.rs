@@ -31,11 +31,9 @@ const CURSOR_KEY: &[u8] = b"cursor";
 const LAST_UID_KEY: &[u8] = b"last_uid";
 /// Bumped whenever an existing directory would be misread by the code that opens it.
 ///
-/// Format 2 added the `fibers` column family and moved the run's variables onto its frame. Format 3
-/// replaced `cancel: bool` with a typed `stop`, and folded each status's separate phase, output, reason
-/// and termination fields into one tagged `state`, so a format-2 row would read as never stopped and with
-/// no state at all.
-const FORMAT_VERSION: u64 = 3;
+/// Format 5 stores the compiled state machine on FlowVersion and compiled state paths, definitions, and
+/// scope entry paths on Activity and Fiber rows, which an older row would read without them.
+const FORMAT_VERSION: u64 = 5;
 
 /// A projection kept in one RocksDB directory. It is a cache of the log, so it may be discarded at any
 /// time; what it does have to do is commit its rows and its cursor together.
@@ -800,6 +798,23 @@ mod tests {
         }
     }
 
+    fn compiled_state(state: &str) -> spica_asl::CompiledState {
+        let definition = json!({
+            "StartAt": state,
+            "States": { state: { "Type": "Pass", "End": true } }
+        })
+        .to_string();
+        let machine: spica_asl::StateMachine =
+            serde_json::from_str(&definition).expect("the fixture definition parses");
+        machine
+            .compile()
+            .expect("the fixture definition compiles")
+            .states
+            .get(&spica_asl::StatePath::root().state(state))
+            .cloned()
+            .expect("the fixture state is compiled")
+    }
+
     fn activity(execution: &Execution, state: &str) -> Activity {
         let uid = ObjectUid::new(execution.meta.uid.as_u64() + 1);
         Activity {
@@ -811,7 +826,8 @@ mod tests {
                 },
             ),
             spec: ActivitySpec {
-                state: state.to_string(),
+                state: spica_asl::StatePath::root().state(state),
+                definition: Box::new(compiled_state(state)),
                 input: json!({}),
                 variables: Map::new(),
                 stop: None,

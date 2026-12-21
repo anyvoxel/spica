@@ -93,7 +93,7 @@ impl Task for CreateFlow {
             status: FlowStatus { latest_version: 1 },
         };
         // The version is built from the flow it belongs to, so the owner it names is this incarnation.
-        let version = FlowVersion::new(
+        let version = match FlowVersion::new(
             ObjectMeta::new(FlowVersion::key(&self.key.name, 1), ctx.next_uid(), now).with_owner(
                 ObjectRef {
                     kind: ObjectKind::Flow,
@@ -103,7 +103,15 @@ impl Task for CreateFlow {
             ),
             1,
             self.definition.clone(),
-        );
+        ) {
+            Ok(version) => version,
+            Err(error) => {
+                tracing::warn!(flow = %self.key, %error, "refused to create a flow with an invalid definition");
+                let reply = self.reply.clone();
+                ctx.append_side_effect(move || reply.reject(error));
+                return Ok(());
+            }
+        };
         ctx.txn().create_flow(flow.clone());
         ctx.txn().create_flow_version(version);
         // The answer rides with the batch: only the job that appends it knows the write is durable, so the
@@ -142,7 +150,7 @@ impl Task for PublishFlowVersion {
         let version = flow.status.latest_version + 1;
         // One batch shares one timestamp: the version and the pointer it moves describe one publish.
         let now = ctx.now();
-        let next = FlowVersion::new(
+        let next = match FlowVersion::new(
             ObjectMeta::new(
                 FlowVersion::key(&flow.meta.name, version),
                 ctx.next_uid(),
@@ -155,7 +163,15 @@ impl Task for PublishFlowVersion {
             }),
             version,
             self.definition.clone(),
-        );
+        ) {
+            Ok(next) => next,
+            Err(error) => {
+                tracing::warn!(flow = %self.key, %error, "refused to publish an invalid definition");
+                let reply = self.reply.clone();
+                ctx.append_side_effect(move || reply.reject(error));
+                return Ok(());
+            }
+        };
         flow.status.latest_version = version;
         flow.meta.generation += 1;
         flow.meta.updated_at = now;
@@ -183,6 +199,8 @@ mod tests {
     use spica_storage::Storage;
     use spica_storage_memory::InMemoryStorage;
 
+    const PASS: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","End":true}}}"#;
+
     async fn stage(task: &dyn Task, deps: &Deps) -> (Batch, SideEffects) {
         let mut ctx = ReconcileCtx::new(deps);
         task.reconcile(&mut ctx)
@@ -206,7 +224,7 @@ mod tests {
         let (batch, side_effects) = stage(
             &CreateFlow {
                 key: flow_key("orders"),
-                definition: "{}".to_string(),
+                definition: PASS.to_string(),
                 reply,
             },
             &deps,
@@ -245,8 +263,8 @@ mod tests {
         };
         assert_eq!(version.meta.key(), FlowVersion::key(&flow.meta.name, 1));
         assert_eq!(version.spec.version, 1);
-        assert_eq!(version.spec.definition, "{}");
-        assert_eq!(version.spec.checksum, fnv1a_64("{}"));
+        assert_eq!(version.spec.definition, PASS);
+        assert_eq!(version.spec.checksum, fnv1a_64(PASS));
         let owner = version.meta.owner.as_ref().expect("v1 belongs to its flow");
         assert_eq!(owner.kind, ObjectKind::Flow);
         assert_eq!(owner.name, flow.meta.name);
@@ -316,7 +334,8 @@ mod tests {
         let (batch, side_effects) = stage(
             &PublishFlowVersion {
                 key: flow_key("orders"),
-                definition: "{\"v\":2}".to_string(),
+                definition: r#"{"StartAt":"After","States":{"After":{"Type":"Succeed"}}}"#
+                    .to_string(),
                 reply,
             },
             &deps,
@@ -330,8 +349,14 @@ mod tests {
             panic!("the version comes first");
         };
         assert_eq!(version.spec.version, 2);
-        assert_eq!(version.spec.definition, "{\"v\":2}");
-        assert_eq!(version.spec.checksum, fnv1a_64("{\"v\":2}"));
+        assert_eq!(
+            version.spec.definition,
+            r#"{"StartAt":"After","States":{"After":{"Type":"Succeed"}}}"#
+        );
+        assert_eq!(
+            version.spec.checksum,
+            fnv1a_64(r#"{"StartAt":"After","States":{"After":{"Type":"Succeed"}}}"#)
+        );
         assert_eq!(version.meta.name.as_str(), "orders.v2");
         let owner = version.meta.owner.as_ref().expect("v2 belongs to its flow");
         assert_eq!(owner.kind, ObjectKind::Flow);
@@ -377,7 +402,7 @@ mod tests {
         let (batch, side_effects) = stage(
             &PublishFlowVersion {
                 key: flow_key("orders"),
-                definition: "{}".to_string(),
+                definition: PASS.to_string(),
                 reply,
             },
             &deps,
@@ -394,5 +419,65 @@ mod tests {
             .expect("the task answered")
             .expect_err("the flow does not exist");
         assert!(matches!(error, ExecutionError::NotFound(_)));
+    }
+
+    /// An invalid definition is refused before anything is staged, for creation and publishing alike.
+    #[tokio::test]
+    async fn creating_or_publishing_an_invalid_definition_is_refused() {
+        let storage: Arc<dyn Storage> = Arc::new(InMemoryStorage::default());
+        let mut txn = storage.begin();
+        txn.create_flow(flow("orders", 100));
+        txn.set_cursor(0);
+        txn.commit().await.expect("the write succeeds");
+
+        for invalid in [
+            "{}",
+            r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","Next":"Ghost"}}}"#,
+        ] {
+            let deps = Deps::new(Arc::clone(&storage));
+            let (reply, answer) = Reply::channel();
+            let (batch, side_effects) = stage(
+                &PublishFlowVersion {
+                    key: flow_key("orders"),
+                    definition: invalid.to_string(),
+                    reply,
+                },
+                &deps,
+            )
+            .await;
+
+            assert!(
+                batch.events().is_empty(),
+                "a refused publish writes nothing"
+            );
+            side_effects.flush();
+            let error = answer
+                .await
+                .expect("the task answered")
+                .expect_err("the invalid definition is refused");
+            assert!(matches!(error, ExecutionError::InvalidRequest(_)));
+        }
+
+        let deps = Deps::new(Arc::new(InMemoryStorage::default()));
+        let (reply, answer) = Reply::channel();
+        let (batch, side_effects) = stage(
+            &CreateFlow {
+                key: flow_key("orders"),
+                definition: "{}".to_string(),
+                reply,
+            },
+            &deps,
+        )
+        .await;
+
+        assert!(batch.events().is_empty(), "a refused create writes nothing");
+        side_effects.flush();
+        assert!(
+            matches!(
+                answer.await.expect("the task answered"),
+                Err(ExecutionError::InvalidRequest(_))
+            ),
+            "an invalid definition refuses the create"
+        );
     }
 }

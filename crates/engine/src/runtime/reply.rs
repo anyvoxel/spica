@@ -89,8 +89,9 @@ mod tests {
         FlowVersion::new(
             ObjectMeta::new(FlowVersion::key(&name, 1), ObjectUid::new(1), 100),
             1,
-            "{}".to_string(),
+            r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","End":true}}}"#,
         )
+        .expect("the fixture definition compiles")
     }
 
     /// The success answer arrives carrying the row the write left, which is what the caller reads.

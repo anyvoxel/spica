@@ -5,6 +5,7 @@
 mod assign;
 mod catch;
 mod choice;
+mod compiled;
 mod fail;
 mod map;
 mod parallel;
@@ -24,6 +25,14 @@ use serde::{Deserialize, Serialize};
 pub use assign::AssignObject;
 pub use catch::Catcher;
 pub use choice::{ChoiceCondition, ChoiceRule, ChoiceState};
+pub use compiled::{
+    CompileError, CompiledCatcher, CompiledChoiceCondition, CompiledChoiceRule,
+    CompiledChoiceState, CompiledFailState, CompiledMapState, CompiledParallelState,
+    CompiledPassState, CompiledRetrier, CompiledState, CompiledStateMachine, CompiledSucceedState,
+    CompiledTaskHeartbeatSeconds, CompiledTaskState, CompiledTaskTimeoutSeconds,
+    CompiledTransition, CompiledWaitDelay, CompiledWaitSeconds, CompiledWaitState,
+    CompiledWaitTimestamp, MAX_TASK_SECONDS, MAX_WAIT_SECONDS,
+};
 pub use fail::FailState;
 pub use map::{
     ItemProcessor, MapItems, MapMaxConcurrency, MapState, MapToleratedFailureCount,
@@ -32,7 +41,7 @@ pub use map::{
 pub use parallel::{Branch, ParallelState};
 pub use pass::PassState;
 pub use retry::Retrier;
-pub use state_path::{StatePath, StatePathError};
+pub use state_path::StatePath;
 pub use succeed::SucceedState;
 pub use task::{TaskHeartbeatSeconds, TaskState, TaskTimeoutSeconds};
 pub use transition::Transition;
@@ -53,17 +62,7 @@ pub use wait::{WaitDelay, WaitSeconds, WaitState, WaitTimestamp};
 /// See:
 /// - https://docs.aws.amazon.com/step-functions/latest/dg/statemachine-structure.html
 /// - https://states-language.net/spec.html
-///
-/// TODO: add a submission-time `StateMachine::validate()` for the cross-state/cross-field
-/// constraints that `Deserialize` cannot express, so an invalid definition is rejected when it is
-/// submitted rather than when a state is first activated. At minimum: `StartAt` must name an
-/// existing state and be reachable, and every `Next`/`Default` must name an existing state. Once
-/// this validator exists and callers submit through it, replace the engine's runtime defenses
-/// (e.g. the `Seconds`/`Timestamp` value checks in
-/// `crates/engine/src/behaviors/states/wait.rs`) with the assumption that a definition is
-/// well-formed at activation. Field-pair constraints `Deserialize` can express, like a state's
-/// single `Next`/`End` transition and a `Wait`'s single `Seconds`/`Timestamp`, are already
-/// enforced at parse time.
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "PascalCase")]
 pub struct StateMachine {
