@@ -41,7 +41,13 @@ impl ActivityLookup for Engine {
             .await?
             .into_iter()
             .filter(|activity| activity.spec.state.state_name() == state)
-            .max_by_key(|activity| activity.meta.uid.as_u64()))
+            .max_by_key(|activity| {
+                activity
+                    .meta
+                    .name
+                    .suffix()
+                    .map_or(0, spica_protocol::GeneratedSuffix::value)
+            }))
     }
 }
 
@@ -333,8 +339,8 @@ impl Storage for PausingStorage {
         self.inner.cursor().await
     }
 
-    async fn last_uid(&self) -> Result<u64, ExecutionError> {
-        self.inner.last_uid().await
+    async fn last_generated_sequence(&self) -> Result<u64, ExecutionError> {
+        self.inner.last_generated_sequence().await
     }
 
     fn begin(&self) -> Box<dyn Txn> {
@@ -495,8 +501,10 @@ impl Txn for PausingTxn {
         self.inner.get_mut().set_cursor(position);
     }
 
-    fn set_uid_if_higher(&mut self, uid: u64) {
-        self.inner.get_mut().set_uid_if_higher(uid);
+    fn set_generated_sequence_if_higher(&mut self, sequence: u64) {
+        self.inner
+            .get_mut()
+            .set_generated_sequence_if_higher(sequence);
     }
 
     fn into_batch(self: Box<Self>) -> Batch {

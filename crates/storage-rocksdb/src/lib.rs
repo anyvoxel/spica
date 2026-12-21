@@ -27,13 +27,14 @@ const JOBS: &str = "jobs";
 const META: &str = "meta";
 const FORMAT_VERSION_KEY: &[u8] = b"format_version";
 const CURSOR_KEY: &[u8] = b"cursor";
-/// The highest uid folded, so a restart resumes minting above everything already named.
-const LAST_UID_KEY: &[u8] = b"last_uid";
+/// The highest generated-name sequence folded, so a restart resumes minting suffixes above every derived
+/// name already recorded.
+const LAST_GENERATED_SEQUENCE_KEY: &[u8] = b"last_generated_sequence";
 /// Bumped whenever an existing directory would be misread by the code that opens it.
 ///
-/// Format 5 stores the compiled state machine on FlowVersion and compiled state paths, definitions, and
-/// scope entry paths on Activity and Fiber rows, which an older row would read without them.
-const FORMAT_VERSION: u64 = 5;
+/// Format 6 stores ULID string uids and generated-name sequence high-water; format 5 stored numeric uids
+/// and the compiled state machine, state paths, definitions, and scope entry paths on rows.
+const FORMAT_VERSION: u64 = 6;
 
 /// A projection kept in one RocksDB directory. It is a cache of the log, so it may be discarded at any
 /// time; what it does have to do is commit its rows and its cursor together.
@@ -125,16 +126,18 @@ impl RocksDbStorage {
         )?))
     }
 
-    fn read_last_uid(&self) -> Result<u64, ExecutionError> {
-        let uid = self
+    fn read_last_generated_sequence(&self) -> Result<u64, ExecutionError> {
+        let sequence = self
             .db
-            .get_cf(self.cf(META), LAST_UID_KEY)
-            .map_err(|error| ExecutionError::Storage(format!("reading the last uid: {error}")))?;
-        let Some(bytes) = uid else {
+            .get_cf(self.cf(META), LAST_GENERATED_SEQUENCE_KEY)
+            .map_err(|error| {
+                ExecutionError::Storage(format!("reading the last generated sequence: {error}"))
+            })?;
+        let Some(bytes) = sequence else {
             return Ok(0);
         };
         Ok(u64::from_be_bytes(bytes.as_slice().try_into().map_err(
-            |_| ExecutionError::Storage("the last uid is not a number".to_string()),
+            |_| ExecutionError::Storage("the last generated sequence is not a number".to_string()),
         )?))
     }
 
@@ -242,8 +245,8 @@ impl Storage for RocksDbStorage {
         self.read_cursor()
     }
 
-    async fn last_uid(&self) -> Result<u64, ExecutionError> {
-        self.read_last_uid()
+    async fn last_generated_sequence(&self) -> Result<u64, ExecutionError> {
+        self.read_last_generated_sequence()
     }
 
     fn begin(&self) -> Box<dyn Txn> {
@@ -257,8 +260,8 @@ impl Storage for RocksDbStorage {
                 0
             }
         };
-        let uid = match self.read_last_uid() {
-            Ok(uid) => uid,
+        let sequence = match self.read_last_generated_sequence() {
+            Ok(sequence) => sequence,
             Err(error) => {
                 fault.get_or_insert_with(|| error.to_string());
                 0
@@ -267,7 +270,7 @@ impl Storage for RocksDbStorage {
         Box::new(RocksDbTxn {
             db: Arc::clone(&self.db),
             position,
-            uid,
+            sequence,
             staged_flows: BTreeMap::new(),
             staged_flow_versions: BTreeMap::new(),
             staged_executions: BTreeMap::new(),
@@ -288,7 +291,7 @@ impl Storage for RocksDbStorage {
 struct RocksDbTxn {
     db: Arc<DB>,
     position: u64,
-    uid: u64,
+    sequence: u64,
     /// `Some` is a create or an update, `None` a removal: the log needs to know which of the two a staged
     /// key holds before the session commits.
     staged_flows: BTreeMap<ObjectKey, Option<Flow>>,
@@ -719,8 +722,8 @@ impl Txn for RocksDbTxn {
         self.position = position;
     }
 
-    fn set_uid_if_higher(&mut self, uid: u64) {
-        self.uid = self.uid.max(uid);
+    fn set_generated_sequence_if_higher(&mut self, sequence: u64) {
+        self.sequence = self.sequence.max(sequence);
     }
 
     fn into_batch(self: Box<Self>) -> Batch {
@@ -751,7 +754,11 @@ impl Txn for RocksDbTxn {
         let staged = std::mem::take(&mut txn.staged_jobs);
         txn.fold_into_batch(&mut batch, JOBS, staged)?;
         batch.put_cf(txn.cf(META), CURSOR_KEY, txn.position.to_be_bytes());
-        batch.put_cf(txn.cf(META), LAST_UID_KEY, txn.uid.to_be_bytes());
+        batch.put_cf(
+            txn.cf(META),
+            LAST_GENERATED_SEQUENCE_KEY,
+            txn.sequence.to_be_bytes(),
+        );
         // Deliberately not synced: the log is the truth and an entry that reached disk will be replayed, so a
         // crash that loses this batch loses only the cursor with it — the two can never diverge because they
         // land in one atomic write.
@@ -782,12 +789,12 @@ mod tests {
 
     fn execution(name: &str, uid: u64) -> Execution {
         Execution {
-            meta: ObjectMeta::new(key(name), ObjectUid::new(uid), 100),
+            meta: ObjectMeta::new(key(name), ObjectUid::from(u128::from(uid)), 100),
             spec: ExecutionSpec {
                 flow_version: ObjectRef {
                     kind: ObjectKind::FlowVersion,
                     name: ObjectName::new("f").expect("the fixture name is valid"),
-                    uid: ObjectUid::new(2),
+                    uid: ObjectUid::from(2u128),
                 },
                 input: json!({}),
                 stop: None,
@@ -816,15 +823,21 @@ mod tests {
     }
 
     fn activity(execution: &Execution, state: &str) -> Activity {
-        let uid = ObjectUid::new(execution.meta.uid.as_u64() + 1);
+        let uid = ObjectUid::from(100u128);
         Activity {
-            meta: ObjectMeta::new(Activity::key(&execution.meta.name, &uid), uid, 100).with_owner(
-                ObjectRef {
-                    kind: ObjectKind::Execution,
-                    name: execution.meta.name.clone(),
-                    uid: execution.meta.uid,
-                },
-            ),
+            meta: ObjectMeta::new(
+                ObjectKey::new(
+                    ObjectKind::Activity,
+                    ObjectName::generated_sequence(execution.meta.name.base(), 7),
+                ),
+                uid,
+                100,
+            )
+            .with_owner(ObjectRef {
+                kind: ObjectKind::Execution,
+                name: execution.meta.name.clone(),
+                uid: execution.meta.uid,
+            }),
             spec: ActivitySpec {
                 state: spica_asl::StatePath::root().state(state),
                 definition: Box::new(compiled_state(state)),
@@ -861,14 +874,16 @@ mod tests {
     }
 
     fn job(uid: u64) -> Job {
-        let uid = ObjectUid::new(uid);
         Job {
             meta: ObjectMeta::new(
-                Job::key(
-                    &ObjectName::new("run-1").expect("the fixture name is valid"),
-                    &uid,
-                ),
-                uid,
+                {
+                    let execution = ObjectName::new("run-1").expect("the fixture name is valid");
+                    ObjectKey::new(
+                        ObjectKind::Job,
+                        ObjectName::generated_sequence(execution.base(), uid),
+                    )
+                },
+                ObjectUid::from(u128::from(uid)),
                 100,
             ),
             spec: JobSpec {
@@ -970,7 +985,7 @@ mod tests {
         );
         assert_eq!(
             read(&storage, "run-1").await.map(|row| row.meta.uid),
-            Some(ObjectUid::new(1)),
+            Some(ObjectUid::from(1u128)),
             "the row that is there is untouched"
         );
     }
@@ -1054,5 +1069,36 @@ mod tests {
             "the row is there"
         );
         assert_eq!(storage.cursor().await.expect("the read succeeds"), 7);
+    }
+    /// The sequence high-water is what keeps generated names unique across a restart, so it must survive
+    /// reopening with the rows it was folded alongside.
+    #[tokio::test]
+    async fn the_generated_sequence_high_water_survives_a_reopen() {
+        let dir = tempfile::tempdir().expect("a temporary directory is available");
+        let storage = RocksDbStorage::open(dir.path()).expect("the projection opens");
+        let mut txn = storage.begin();
+        txn.set_generated_sequence_if_higher(7);
+        txn.commit().await.expect("the write succeeds");
+        drop(storage);
+
+        let storage = RocksDbStorage::open(dir.path()).expect("the projection reopens");
+        assert_eq!(
+            storage
+                .last_generated_sequence()
+                .await
+                .expect("the read succeeds"),
+            7
+        );
+        let mut txn = storage.begin();
+        txn.set_generated_sequence_if_higher(3);
+        txn.commit().await.expect("the write succeeds");
+        assert_eq!(
+            storage
+                .last_generated_sequence()
+                .await
+                .expect("the read succeeds"),
+            7,
+            "a lower sequence never lowers the high-water"
+        );
     }
 }

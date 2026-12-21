@@ -6,7 +6,8 @@ use tracing::info;
 
 use spica_logstream::LogStream;
 use spica_protocol::{
-    Activity, Execution, Fiber, Flow, FlowVersion, Job, JobState, ObjectKey, ObjectKind, ObjectName,
+    Activity, Execution, Fiber, Flow, FlowVersion, GeneratedSuffix, Job, JobState, ObjectKey,
+    ObjectKind, ObjectName, PlainName,
 };
 use spica_storage::Storage;
 
@@ -256,39 +257,39 @@ impl Engine {
         let Ok(execution) = ObjectName::new(execution) else {
             return Ok(None);
         };
-        self.storage.get_fiber(&Fiber::key(&execution)).await
+        self.storage
+            .get_fiber(&ObjectKey::new(ObjectKind::Fiber, execution.clone()))
+            .await
     }
 
-    /// Every Activity of one Execution, in address order. An Execution name is a label, so `{execution}.`
-    /// prefixes exactly its activities.
+    /// Every Activity of one Execution, in address order.
     pub async fn list_activities(&self, execution: &str) -> Result<Vec<Activity>, ExecutionError> {
-        let Ok(execution) = ObjectName::new(execution) else {
+        let Ok(execution) = PlainName::new(execution) else {
             return Ok(Vec::new());
         };
-        let prefix = format!("{execution}.");
         let activities = self
             .storage
             .list_activities()
             .await?
             .into_iter()
-            .filter(|activity| activity.meta.name.as_str().starts_with(&prefix))
+            .filter(|activity| {
+                activity.meta.name.is_generated() && activity.meta.name.base() == &execution
+            })
             .collect();
         Ok(activities)
     }
 
-    /// Every Job of one Execution, in address order. A Job's name starts with its run's name, like an
-    /// Activity's, so `{execution}.` prefixes exactly its jobs.
+    /// Every Job of one Execution, in address order.
     pub async fn list_jobs(&self, execution: &str) -> Result<Vec<Job>, ExecutionError> {
-        let Ok(execution) = ObjectName::new(execution) else {
+        let Ok(execution) = PlainName::new(execution) else {
             return Ok(Vec::new());
         };
-        let prefix = format!("{execution}.");
         let jobs = self
             .storage
             .list_jobs()
             .await?
             .into_iter()
-            .filter(|job| job.meta.name.as_str().starts_with(&prefix))
+            .filter(|job| job.meta.name.is_generated() && job.meta.name.base() == &execution)
             .collect();
         Ok(jobs)
     }
@@ -430,24 +431,31 @@ impl Engine {
             return Ok(None);
         };
         self.storage
-            .get_flow_version(&FlowVersion::key(&flow, version))
+            .get_flow_version(&ObjectKey::new(
+                ObjectKind::FlowVersion,
+                ObjectName::generated_version(flow.base(), version),
+            ))
             .await
     }
 
     /// Every version of one Flow, oldest first. The order comes from the version number each row carries,
     /// not from the address: a version's name sorts lexically, which would put `v10` next to `v1`.
     pub async fn list_flow_versions(&self, flow: &str) -> Result<Vec<FlowVersion>, ExecutionError> {
-        let Ok(flow) = ObjectName::new(flow) else {
+        let Ok(flow) = PlainName::new(flow) else {
             return Ok(Vec::new());
         };
-        // Flow names cannot contain a dot, so `{flow}.v` prefixes exactly that flow's versions.
-        let prefix = format!("{flow}.v");
         let mut versions = self
             .storage
             .list_flow_versions()
             .await?
             .into_iter()
-            .filter(|version| version.meta.name.as_str().starts_with(&prefix))
+            .filter(|version| {
+                version.meta.name.base() == &flow
+                    && matches!(
+                        version.meta.name.suffix(),
+                        Some(GeneratedSuffix::Version(_))
+                    )
+            })
             .collect::<Vec<_>>();
         versions.sort_by_key(|version| version.spec.version);
         Ok(versions)

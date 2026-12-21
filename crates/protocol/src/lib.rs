@@ -26,7 +26,8 @@ pub use self::flow::{Flow, FlowSpec, FlowStatus};
 pub use self::flow_version::{FlowVersion, FlowVersionSpec};
 pub use self::job::{Job, JobClaim, JobSpec, JobState, JobStatus};
 pub use self::object::{
-    Object, ObjectKey, ObjectKind, ObjectMeta, ObjectName, ObjectRef, ObjectUid,
+    GeneratedName, GeneratedSuffix, Object, ObjectKey, ObjectKind, ObjectMeta, ObjectName,
+    ObjectRef, ObjectUid, PlainName,
 };
 pub use self::stop::{StopCause, Termination, TerminationCode};
 pub use self::types::{Batch, ChangeKind, Event};

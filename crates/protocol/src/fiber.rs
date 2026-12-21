@@ -3,7 +3,7 @@ use serde_json::{Map, Value};
 use spica_asl::StatePath;
 
 use crate::execution::ExecutionState;
-use crate::object::{ObjectKey, ObjectKind, ObjectMeta, ObjectName, ObjectRef, ObjectUid};
+use crate::object::{ObjectMeta, ObjectRef};
 use crate::stop::StopCause;
 
 /// One control-flow frame of one Execution (§5.2).
@@ -76,31 +76,13 @@ pub struct FiberStatus {
     pub variables: Map<String, Value>,
 }
 
-impl Fiber {
-    /// The root frame of a run is named after it, so its address is derived rather than chosen.
-    pub fn key(execution: &ObjectName) -> ObjectKey {
-        ObjectKey::new(ObjectKind::Fiber, execution.clone())
-    }
-
-    /// A frame opened inside `execution` by a Map or Parallel state: `{execution}.{uid}`.
-    ///
-    /// The frame's place in the tree lives in its owner reference, not in its name: nesting depth cannot
-    /// make the address longer, and a parent is free to be recreated without invalidating the name.
-    pub fn child_key(execution: &ObjectName, uid: &ObjectUid) -> ObjectKey {
-        ObjectKey::new(
-            ObjectKind::Fiber,
-            ObjectName::derived(format!("{execution}.{uid}")),
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::*;
     use crate::execution::Completion;
-    use crate::object::ObjectUid;
+    use crate::object::{ObjectKey, ObjectKind, ObjectName, ObjectUid};
 
     /// The root frame is addressed by the run's name: a run has one root, so no second name has to be
     /// chosen or kept in sync.
@@ -108,7 +90,7 @@ mod tests {
     fn a_root_fiber_is_addressed_by_the_run_it_frames() {
         let execution = ObjectName::new("run-1").expect("the fixture name is valid");
 
-        let key = Fiber::key(&execution);
+        let key = ObjectKey::new(ObjectKind::Fiber, execution.clone());
 
         assert_eq!(key.kind, ObjectKind::Fiber);
         assert_eq!(key.name, execution);
@@ -120,7 +102,7 @@ mod tests {
         let spec = FiberSpec::root(ObjectRef {
             kind: ObjectKind::Execution,
             name: ObjectName::new("run-1").expect("the fixture name is valid"),
-            uid: ObjectUid::new(1),
+            uid: ObjectUid::from(1u128),
         });
 
         assert_eq!(spec.execution.kind, ObjectKind::Execution);

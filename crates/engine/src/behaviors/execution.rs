@@ -4,8 +4,7 @@ use tracing::{debug, info};
 
 use spica_protocol::{
     ChangeKind, Event, Execution, ExecutionSpec, ExecutionState, ExecutionStatus, Fiber, FiberSpec,
-    FiberStatus, FlowVersion, Object, ObjectKey, ObjectKind, ObjectMeta, ObjectName, ObjectRef,
-    StopCause,
+    FiberStatus, Object, ObjectKey, ObjectKind, ObjectMeta, ObjectName, ObjectRef, StopCause,
 };
 
 use crate::error::ExecutionError;
@@ -40,7 +39,7 @@ impl TaskDispatcher for ExecutionTaskDispatcher {
                     && owner.kind == ObjectKind::Execution
                 {
                     queue.enqueue(Box::new(ExecutionReconciler {
-                        key: ObjectKey::new(ObjectKind::Execution, owner.name.clone()),
+                        key: ObjectKey::from(owner),
                     }));
                 }
             }
@@ -137,7 +136,10 @@ impl Task for CreateExecution {
                 flow.status.latest_version
             }
         };
-        let version_key = FlowVersion::key(&self.flow, version);
+        let version_key = ObjectKey::new(
+            ObjectKind::FlowVersion,
+            ObjectName::generated_version(self.flow.base(), version),
+        );
         let Some(flow_version) = ctx.txn().get_flow_version(&version_key).await? else {
             // A run needs a definition to execute; a version that was never published cannot be one.
             let error = ExecutionError::NotFound(version_key.to_string());
@@ -286,7 +288,7 @@ impl Task for ExecutionReconciler {
         let Some(execution) = ctx.txn().get_execution(&self.key).await? else {
             return Ok(());
         };
-        let fiber_key = Fiber::key(&execution.meta.name);
+        let fiber_key = ObjectKey::new(ObjectKind::Fiber, execution.meta.name.clone());
         let fiber = ctx.txn().get_fiber(&fiber_key).await?;
         // TODO(execution): the frame is adopted on its name alone, so one whose `spec.execution.uid` belongs
         // to an earlier incarnation would be followed and its outcome copied. A name can only be reused after
@@ -350,8 +352,12 @@ impl ExecutionReconciler {
         info!(execution = %self.key, "opened the root fiber");
         let (uid, now) = (ctx.next_uid(), ctx.now());
         ctx.txn().create_fiber(Fiber {
-            meta: ObjectMeta::new(Fiber::key(&execution.meta.name), uid, now)
-                .with_owner(execution_ref.clone()),
+            meta: ObjectMeta::new(
+                ObjectKey::new(ObjectKind::Fiber, execution.meta.name.clone()),
+                uid,
+                now,
+            )
+            .with_owner(execution_ref.clone()),
             spec: FiberSpec::root(execution_ref),
             status: FiberStatus {
                 state: ExecutionState::Running,
@@ -456,11 +462,11 @@ mod tests {
 
     use crate::runtime::SideEffects;
     use crate::runtime::deps::Deps;
-    use crate::runtime::job::Job;
+    use crate::runtime::runnable_task::RunnableTask;
     use crate::runtime::scheduler::Scheduler;
     use crate::testing::flow;
     use spica_logstream_memory::InMemoryLogStream;
-    use spica_protocol::{Batch, Completion, Flow, ObjectUid, Termination};
+    use spica_protocol::{Batch, Completion, Flow, FlowVersion, ObjectUid, Termination};
     use spica_storage::Storage;
     use spica_storage_memory::InMemoryStorage;
 
@@ -505,10 +511,14 @@ mod tests {
 
     /// A stable uid for a fixture name: distinct fixtures need distinct incarnations, and the tests never
     /// care what the number is.
-    fn uid(value: &str) -> ObjectUid {
-        ObjectUid::new(value.bytes().fold(0, |hash: u64, byte| {
+    fn sequence(value: &str) -> u64 {
+        value.bytes().fold(0, |hash: u64, byte| {
             hash.wrapping_mul(31).wrapping_add(u64::from(byte))
-        }))
+        })
+    }
+
+    fn uid(value: &str) -> ObjectUid {
+        ObjectUid::from(u128::from(sequence(value)))
     }
 
     fn execution_key(name: &str) -> ObjectKey {
@@ -520,7 +530,10 @@ mod tests {
         let flow = flow_name(flow);
         FlowVersion::new(
             ObjectMeta::new(
-                FlowVersion::key(&flow, number),
+                ObjectKey::new(
+                    ObjectKind::FlowVersion,
+                    ObjectName::generated_version(flow.base(), number),
+                ),
                 uid(&format!("uid-{flow}.v{number}")),
                 now,
             )
@@ -571,7 +584,7 @@ mod tests {
         };
         Fiber {
             meta: ObjectMeta::new(
-                Fiber::key(&run.meta.name),
+                ObjectKey::new(ObjectKind::Fiber, run.meta.name.clone()),
                 uid(&format!("uid-fiber-{}", run.meta.name)),
                 run.meta.created_at,
             )
@@ -603,16 +616,19 @@ mod tests {
     }
 
     /// An enqueuer over seams nothing here reaches through, plus the queue the work it raises lands in.
-    fn queue() -> (Enqueuer, async_channel::Receiver<Job>) {
-        let (scheduler, jobs) = Scheduler::new(
+    fn queue() -> (Enqueuer, async_channel::Receiver<RunnableTask>) {
+        let (scheduler, runnable_tasks) = Scheduler::new(
             Deps::new(Arc::new(InMemoryStorage::default())),
             Arc::new(InMemoryLogStream::default()),
         );
-        (Enqueuer::new(scheduler), jobs)
+        (Enqueuer::new(scheduler), runnable_tasks)
     }
 
-    fn queued(jobs: &async_channel::Receiver<Job>) -> Option<ObjectKey> {
-        jobs.try_recv().ok().map(|job| job.key().clone())
+    fn queued(runnable_tasks: &async_channel::Receiver<RunnableTask>) -> Option<ObjectKey> {
+        runnable_tasks
+            .try_recv()
+            .ok()
+            .map(|runnable| runnable.key().clone())
     }
 
     /// §5.3 supplementary constraint 1: the task reads what is there and stages exactly one row — the
@@ -809,7 +825,10 @@ mod tests {
         let Object::Fiber(fiber) = &events[0].object else {
             panic!("the entry carries the Fiber");
         };
-        assert_eq!(fiber.meta.key(), Fiber::key(&run.meta.name));
+        assert_eq!(
+            fiber.meta.key(),
+            ObjectKey::new(ObjectKind::Fiber, run.meta.name.clone())
+        );
         assert_eq!(fiber.spec.execution.name, run.meta.name);
         assert_eq!(fiber.spec.execution.uid, run.meta.uid);
         assert_eq!(
@@ -1195,7 +1214,7 @@ mod tests {
     /// left, and removing the run is still work.
     #[test]
     fn a_marked_terminal_execution_raises_its_reconciler() {
-        let (queue, jobs) = queue();
+        let (queue, runnable_tasks) = queue();
         let version = version("orders", 1, 100);
         let mut run = execution("run-1", &version, json!({}), 100);
         run.status.state = ExecutionState::Completed(Completion::Succeeded { output: json!({}) });
@@ -1203,32 +1222,32 @@ mod tests {
 
         ExecutionTaskDispatcher.changed(&Event::modified(run.clone()), &queue);
 
-        assert_eq!(queued(&jobs), Some(execution_key("run-1")));
+        assert_eq!(queued(&runnable_tasks), Some(execution_key("run-1")));
     }
 
     /// The run's own removal raises nothing: it can no longer be read, and it owns nothing that could be.
     #[test]
     fn a_removed_execution_raises_nothing() {
-        let (queue, jobs) = queue();
+        let (queue, runnable_tasks) = queue();
         let version = version("orders", 1, 100);
         let run = execution("run-1", &version, json!({}), 100);
 
         ExecutionTaskDispatcher.changed(&Event::deleted(run), &queue);
 
-        assert!(queued(&jobs).is_none());
+        assert!(queued(&runnable_tasks).is_none());
     }
 
     /// A frame's change wakes the run that owns it, and a frame's removal does too — that event is how a
     /// marked run learns its frame is gone.
     #[test]
     fn a_fiber_event_wakes_its_execution() {
-        let (enqueuer, jobs) = queue();
+        let (enqueuer, runnable_tasks) = queue();
         let version = version("orders", 1, 100);
         let run = execution("run-1", &version, json!({}), 100);
         let frame = fiber(&run);
 
         ExecutionTaskDispatcher.changed(&Event::modified(frame.clone()), &enqueuer);
-        assert_eq!(queued(&jobs), Some(execution_key("run-1")));
+        assert_eq!(queued(&runnable_tasks), Some(execution_key("run-1")));
 
         // The first job still holds the run, so the removal is asked of a scheduler that has nothing else
         // waiting on this object.
@@ -1244,7 +1263,7 @@ mod tests {
             Activity, ActivitySpec, ActivityState, ActivityStatus, Continuation, Ending,
         };
 
-        let (queue, jobs) = queue();
+        let (queue, runnable_tasks) = queue();
         let version = version_with(
             "orders",
             1,
@@ -1263,7 +1282,13 @@ mod tests {
         let activity_uid = uid("uid-run-1-Init");
         let activity = Activity {
             meta: ObjectMeta::new(
-                Activity::key(&run.meta.name, &activity_uid),
+                ObjectKey::new(
+                    ObjectKind::Activity,
+                    ObjectName::generated_sequence(
+                        run.meta.name.base(),
+                        sequence("sequence-run-1-Init"),
+                    ),
+                ),
                 activity_uid,
                 100,
             )
@@ -1291,19 +1316,22 @@ mod tests {
 
         ExecutionTaskDispatcher.changed(&Event::modified(activity), &queue);
 
-        assert!(queued(&jobs).is_none(), "the run does not own the step");
+        assert!(
+            queued(&runnable_tasks).is_none(),
+            "the run does not own the step"
+        );
     }
 
     #[test]
     fn a_cancelling_execution_raises_its_reconciler() {
-        let (queue, jobs) = queue();
+        let (queue, runnable_tasks) = queue();
         let version = version("orders", 1, 100);
         let mut run = execution("run-1", &version, json!({}), 100);
         run.status.state = ExecutionState::Cancelling;
 
         ExecutionTaskDispatcher.changed(&Event::modified(run), &queue);
 
-        assert_eq!(queued(&jobs), Some(execution_key("run-1")));
+        assert_eq!(queued(&runnable_tasks), Some(execution_key("run-1")));
     }
 
     /// Deleting marks the run and answers with the marked row; the rows disappear later.

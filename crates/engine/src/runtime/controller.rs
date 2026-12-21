@@ -6,14 +6,14 @@ use async_channel::Receiver;
 use tokio::sync::{mpsc, watch};
 use tracing::info;
 
-use spica_protocol::{Batch, Event, ObjectUid};
+use spica_protocol::{Batch, Event, GeneratedSuffix};
 
 use crate::error::ExecutionError;
 use crate::request::Request;
 use crate::runtime::applier::EventApplier;
 use crate::runtime::deps::Deps;
 use crate::runtime::informer::Informer;
-use crate::runtime::job::Job;
+use crate::runtime::runnable_task::RunnableTask;
 use crate::runtime::worker::Worker;
 
 /// How long the applier waits before reading the log again.
@@ -24,8 +24,8 @@ const READ_INTERVAL: Duration = Duration::from_millis(1);
 
 /// Owns the chain and keeps it running.
 ///
-/// Two kinds of loop share the runtime and neither waits for the other: the pool takes the jobs the
-/// scheduler hands out, and the applier catches the projection up with the log. Appending is what writes the
+/// Two kinds of loop share the runtime and neither waits for the other: the pool takes the runnable tasks
+/// the scheduler hands out, and the applier catches the projection up with the log. Appending is what writes the
 /// projection — so a live change and a restart travel one route — and it is also where an object is given
 /// back, once the entry its task wrote is visible.
 pub(crate) struct Controller {
@@ -54,8 +54,7 @@ impl Controller {
     /// every object it holds.
     ///
     /// The synthetic events are never written back — those objects are already durable — so all this does
-    /// is give each dispatcher a look at what the log left behind: a counter that never reached its max
-    /// carries on from where it stopped.
+    /// is give each dispatcher a look at what the log left behind.
     ///
     /// Flows are scanned before versions, and each kind before the one that points at it, so the round keeps
     /// the order a replay produced: a kind sorts by its position in `ObjectKind`, which is what the
@@ -69,23 +68,25 @@ impl Controller {
         let fibers = self.deps.storage.list_fibers().await?;
         let activities = self.deps.storage.list_activities().await?;
         let jobs = self.deps.storage.list_jobs().await?;
-        // The generator must not mint a uid the log already used, and it has to be raised before any worker
-        // runs — the synthetic round below is what starts them looking, and replay has already folded the
-        // high-water into the projection. The rows are scanned as well so a projection rebuilt without its
-        // metadata still resumes above everything it holds.
-        let mut last_uid = self.deps.storage.last_uid().await?;
-        for uid in flows
+        // The generator must not mint a sequence suffix the log already used, and it has to be raised before
+        // any worker runs — the synthetic round below is what starts them looking, and replay has already
+        // folded the high-water into the projection. The rows are scanned as well so a projection rebuilt
+        // without its metadata still resumes above everything it holds.
+        let mut last_sequence = self.deps.storage.last_generated_sequence().await?;
+        for name in flows
             .iter()
-            .map(|flow| flow.meta.uid)
-            .chain(versions.iter().map(|version| version.meta.uid))
-            .chain(executions.iter().map(|execution| execution.meta.uid))
-            .chain(fibers.iter().map(|fiber| fiber.meta.uid))
-            .chain(activities.iter().map(|activity| activity.meta.uid))
-            .chain(jobs.iter().map(|job| job.meta.uid))
+            .map(|flow| &flow.meta.name)
+            .chain(versions.iter().map(|version| &version.meta.name))
+            .chain(executions.iter().map(|execution| &execution.meta.name))
+            .chain(fibers.iter().map(|fiber| &fiber.meta.name))
+            .chain(activities.iter().map(|activity| &activity.meta.name))
+            .chain(jobs.iter().map(|job| &job.meta.name))
         {
-            last_uid = last_uid.max(uid.as_u64());
+            if let Some(GeneratedSuffix::Sequence(sequence)) = name.suffix() {
+                last_sequence = last_sequence.max(sequence);
+            }
         }
-        self.deps.ids.set_if_higher(ObjectUid::new(last_uid));
+        self.deps.sequences.set_if_higher(last_sequence);
         if flows.is_empty()
             && versions.is_empty()
             && executions.is_empty()
@@ -123,7 +124,7 @@ impl Controller {
         mut self,
         requests: mpsc::UnboundedReceiver<Request>,
         mut shutdown: mpsc::UnboundedReceiver<()>,
-        jobs: Receiver<Job>,
+        runnable_tasks: Receiver<RunnableTask>,
     ) {
         let (stop, mut stopping) = watch::channel(false);
         let intake = tokio::spawn(self.receive_requests(requests, stop.clone(), stopping.clone()));
@@ -131,7 +132,7 @@ impl Controller {
         let timer_stopping = stopping.clone();
         let timer = tokio::spawn(async move { timer.run(timer_stopping).await });
         let workers: Vec<_> = (0..self.workers)
-            .map(|_| tokio::spawn(Worker::new(jobs.clone()).run(stopping.clone())))
+            .map(|_| tokio::spawn(Worker::new(runnable_tasks.clone()).run(stopping.clone())))
             .collect();
 
         loop {
@@ -196,19 +197,44 @@ mod tests {
     use crate::runtime::Enqueuer;
     use crate::runtime::scheduler::Scheduler;
     use crate::testing::{RaisesTasks, flow, flow_key};
+    use serde_json::json;
     use spica_logstream::LogStream;
     use spica_logstream_memory::InMemoryLogStream;
+    use spica_protocol::{
+        Job, JobSpec, JobState, JobStatus, ObjectKey, ObjectKind, ObjectMeta, ObjectName, ObjectUid,
+    };
     use spica_storage::Storage;
     use spica_storage_memory::InMemoryStorage;
 
-    /// A controller over seams the test can watch, plus the queue its jobs land in: raising work hands it to
-    /// the pool, so what a restart raised is what turns up there.
+    fn generated_job(sequence: u64) -> Job {
+        let base = ObjectName::new("run-1").expect("the fixture name is valid");
+        Job {
+            meta: ObjectMeta::new(
+                ObjectKey::new(
+                    ObjectKind::Job,
+                    ObjectName::generated_sequence(base.base(), sequence),
+                ),
+                ObjectUid::from(9u128),
+                100,
+            ),
+            spec: JobSpec {
+                resource: "pool".to_string(),
+                arguments: json!({}),
+            },
+            status: JobStatus {
+                state: JobState::Pending,
+            },
+        }
+    }
+
+    /// A controller over seams the test can watch, plus the queue its runnable tasks land in: raising work
+    /// hands it to the pool, so what a restart raised is what turns up there.
     fn controller(
         logstream: &Arc<dyn LogStream>,
         storage: &Arc<dyn Storage>,
-    ) -> (Controller, Receiver<Job>) {
+    ) -> (Controller, Receiver<RunnableTask>) {
         let deps = Deps::new(Arc::clone(storage));
-        let (scheduler, jobs) = Scheduler::new(deps.clone(), Arc::clone(logstream));
+        let (scheduler, runnable_tasks) = Scheduler::new(deps.clone(), Arc::clone(logstream));
         let informer = Arc::new(Informer::new(
             vec![Arc::new(RaisesTasks)],
             Enqueuer::new(Arc::clone(&scheduler)),
@@ -219,7 +245,7 @@ mod tests {
             Arc::clone(&informer),
             scheduler,
         );
-        (Controller::new(deps, informer, applier, 1), jobs)
+        (Controller::new(deps, informer, applier, 1), runnable_tasks)
     }
 
     /// §5.3 item 3: a restart replays history for the projection's sake, and the work it owes comes from the
@@ -228,7 +254,7 @@ mod tests {
     async fn a_restart_raises_its_work_from_the_synthetic_round_alone() {
         let logstream: Arc<dyn LogStream> = Arc::new(InMemoryLogStream::default());
         let storage: Arc<dyn Storage> = Arc::new(InMemoryStorage::default());
-        let (mut controller, jobs) = controller(&logstream, &storage);
+        let (mut controller, runnable_tasks) = controller(&logstream, &storage);
         for now in 0..3 {
             // The first entry brings the flow into existence; the rest update it.
             let event = if now == 0 {
@@ -252,11 +278,32 @@ mod tests {
             Some(flow("c", 2)),
             "the projection is caught up with the log"
         );
-        let raised = jobs.try_recv().expect("the synthetic round raised a task");
+        let raised = runnable_tasks
+            .try_recv()
+            .expect("the synthetic round raised a task");
         assert_eq!(raised.key(), &flow_key("c"));
         assert!(
-            jobs.try_recv().is_err(),
+            runnable_tasks.try_recv().is_err(),
             "three replayed changes raise one task, not one each"
+        );
+    }
+    /// A projection that lost its high-water metadata still holds the generated names themselves, so the
+    /// resync scans them and raises the sequence generator above the highest suffix it finds.
+    #[tokio::test]
+    async fn a_restart_raises_the_sequence_generator_above_scanned_rows() {
+        let logstream: Arc<dyn LogStream> = Arc::new(InMemoryLogStream::default());
+        let storage: Arc<dyn Storage> = Arc::new(InMemoryStorage::default());
+        let mut txn = storage.begin();
+        txn.create_job(generated_job(7));
+        txn.commit().await.expect("the write succeeds");
+        let (mut controller, _jobs) = controller(&logstream, &storage);
+
+        controller.resync().await.expect("the resync succeeds");
+
+        assert_eq!(
+            controller.deps.sequences.next_sequence(),
+            8,
+            "the next generated name resumes above the scanned sequence"
         );
     }
 }

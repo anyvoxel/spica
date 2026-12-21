@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use spica_engine::{
     Engine, EngineBuilder, ExecutionError, Flow, FlowVersion, InMemoryLogStream, InMemoryStorage,
-    LogStream, Object, ObjectKey, ObjectKind, ObjectName, Storage,
+    LogStream, Object, ObjectKey, ObjectKind, ObjectName, ObjectUid, Storage,
 };
 
 /// The definition every flow starts with.
@@ -84,7 +84,7 @@ async fn a_created_flow_is_readable_with_its_first_version() {
         .expect("the request is accepted");
 
     let flows = flows_once_there_are(&engine, 2).await;
-    let names: Vec<&str> = flows.iter().map(|flow| flow.meta.name.as_str()).collect();
+    let names: Vec<String> = flows.iter().map(|flow| flow.meta.name.as_str()).collect();
     assert_eq!(names, ["orders", "payments"], "listed in address order");
 
     let orders = engine
@@ -104,7 +104,7 @@ async fn a_created_flow_is_readable_with_its_first_version() {
         orders.status.latest_version, 1,
         "a flow always names a version"
     );
-    assert!(orders.meta.uid.as_u64() > 0, "a uid was minted");
+    assert_ne!(orders.meta.uid, ObjectUid::from(0u128), "a uid was minted");
     assert_eq!(
         created, orders,
         "the answer is the row the projection applied"

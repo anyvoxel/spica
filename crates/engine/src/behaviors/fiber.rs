@@ -4,8 +4,8 @@ use tracing::{debug, info};
 
 use spica_protocol::{
     Activity, ActivitySpec, ActivityState, ActivityStatus, ChangeKind, Completion, Continuation,
-    Ending, Event, ExecutionState, Fiber, Object, ObjectKey, ObjectKind, ObjectMeta, ObjectRef,
-    StopCause, Termination,
+    Ending, Event, ExecutionState, Fiber, Object, ObjectKey, ObjectKind, ObjectMeta, ObjectName,
+    ObjectRef, StopCause, Termination,
 };
 
 use super::machine::{self, MachineError};
@@ -40,7 +40,7 @@ impl TaskDispatcher for FiberTaskDispatcher {
                     && owner.kind == ObjectKind::Fiber
                 {
                     queue.enqueue(Box::new(FiberReconciler {
-                        key: ObjectKey::new(ObjectKind::Fiber, owner.name.clone()),
+                        key: ObjectKey::from(owner),
                     }));
                 }
             }
@@ -114,7 +114,7 @@ impl FiberReconciler {
         let Some(current) = fiber.status.current_activity.clone() else {
             return self.activate_start(ctx, fiber).await;
         };
-        let activity_key = ObjectKey::new(current.kind, current.name.clone());
+        let activity_key = ObjectKey::from(&current);
         let Some(activity) = ctx.txn().get_activity(&activity_key).await? else {
             return self
                 .terminate_fiber(
@@ -169,8 +169,7 @@ impl FiberReconciler {
         ctx: &mut ReconcileCtx,
         mut fiber: Fiber,
     ) -> Result<(), ExecutionError> {
-        let execution_key =
-            ObjectKey::new(fiber.spec.execution.kind, fiber.spec.execution.name.clone());
+        let execution_key = ObjectKey::from(&fiber.spec.execution);
         let Some(execution) = ctx.txn().get_execution(&execution_key).await? else {
             return self
                 .terminate_fiber(
@@ -225,7 +224,10 @@ impl FiberReconciler {
         };
         let now = ctx.now();
         let uid = ctx.next_uid();
-        let activity_key = Activity::key(&fiber.spec.execution.name, &uid);
+        let activity_key = ObjectKey::new(
+            ObjectKind::Activity,
+            ObjectName::generated_sequence(fiber.spec.execution.name.base(), ctx.next_sequence()),
+        );
         let activity_ref = ObjectRef {
             kind: ObjectKind::Activity,
             name: activity_key.name.clone(),
@@ -327,7 +329,10 @@ impl FiberReconciler {
         // the frame never looks for a step that already exists at the successor's address.
         let now = ctx.now();
         let uid = ctx.next_uid();
-        let successor_key = Activity::key(&fiber.spec.execution.name, &uid);
+        let successor_key = ObjectKey::new(
+            ObjectKind::Activity,
+            ObjectName::generated_sequence(fiber.spec.execution.name.base(), ctx.next_sequence()),
+        );
         let activity_ref = ObjectRef {
             kind: ObjectKind::Activity,
             name: successor_key.name.clone(),
@@ -523,12 +528,13 @@ mod tests {
     use super::*;
 
     use crate::runtime::deps::Deps;
-    use crate::runtime::job::Job;
+    use crate::runtime::runnable_task::RunnableTask;
     use crate::runtime::scheduler::Scheduler;
     use spica_logstream_memory::InMemoryLogStream;
     use spica_protocol::{
         ActivityState, Batch, Completion, Continuation, Execution, ExecutionSpec, ExecutionState,
-        ExecutionStatus, FiberSpec, FiberStatus, FlowVersion, ObjectName, ObjectUid,
+        ExecutionStatus, FiberSpec, FiberStatus, FlowVersion, GeneratedSuffix, ObjectName,
+        ObjectUid,
     };
     use spica_storage::Storage;
     use spica_storage_memory::InMemoryStorage;
@@ -550,10 +556,14 @@ mod tests {
 
     /// A stable uid for a fixture name: distinct fixtures need distinct incarnations, and the tests never
     /// care what the number is.
-    fn uid(value: &str) -> ObjectUid {
-        ObjectUid::new(value.bytes().fold(0, |hash: u64, byte| {
+    fn sequence(value: &str) -> u64 {
+        value.bytes().fold(0, |hash: u64, byte| {
             hash.wrapping_mul(31).wrapping_add(u64::from(byte))
-        }))
+        })
+    }
+
+    fn uid(value: &str) -> ObjectUid {
+        ObjectUid::from(u128::from(sequence(value)))
     }
 
     fn path(state: &str) -> spica_asl::StatePath {
@@ -583,7 +593,10 @@ mod tests {
         let flow = name(flow);
         FlowVersion::new(
             ObjectMeta::new(
-                FlowVersion::key(&flow, 1),
+                ObjectKey::new(
+                    ObjectKind::FlowVersion,
+                    ObjectName::generated_version(flow.base(), 1),
+                ),
                 uid(&format!("uid-{flow}.v1")),
                 100,
             )
@@ -623,13 +636,16 @@ mod tests {
     /// The root frame of `run`, the shape the run's own reconcile opens.
     fn fiber(run: &Execution) -> Fiber {
         Fiber {
-            meta: ObjectMeta::new(Fiber::key(&run.meta.name), ObjectUid::new(4), 100).with_owner(
-                ObjectRef {
-                    kind: ObjectKind::Execution,
-                    name: run.meta.name.clone(),
-                    uid: run.meta.uid,
-                },
-            ),
+            meta: ObjectMeta::new(
+                ObjectKey::new(ObjectKind::Fiber, run.meta.name.clone()),
+                ObjectUid::from(4u128),
+                100,
+            )
+            .with_owner(ObjectRef {
+                kind: ObjectKind::Execution,
+                name: run.meta.name.clone(),
+                uid: run.meta.uid,
+            }),
             spec: FiberSpec::root(ObjectRef {
                 kind: ObjectKind::Execution,
                 name: run.meta.name.clone(),
@@ -646,9 +662,17 @@ mod tests {
     /// A step of `frame` in `state`, with the input the run started with.
     fn step(frame: &Fiber, state: &str, status: ActivityState) -> Activity {
         let uid = uid(&format!("uid-{}-{state}", frame.meta.uid));
+        let sequence = sequence(&format!("sequence-{}-{state}", frame.meta.uid));
         Activity {
-            meta: ObjectMeta::new(Activity::key(&frame.spec.execution.name, &uid), uid, 100)
-                .with_owner(fiber_ref(frame)),
+            meta: ObjectMeta::new(
+                ObjectKey::new(
+                    ObjectKind::Activity,
+                    ObjectName::generated_sequence(frame.spec.execution.name.base(), sequence),
+                ),
+                uid,
+                100,
+            )
+            .with_owner(fiber_ref(frame)),
             spec: ActivitySpec {
                 state: path(state),
                 definition: Box::new(compiled_state(state)),
@@ -736,16 +760,19 @@ mod tests {
     }
 
     /// An enqueuer over seams nothing here reaches through, plus the queue the work it raises lands in.
-    fn queue() -> (Enqueuer, async_channel::Receiver<Job>) {
-        let (scheduler, jobs) = Scheduler::new(
+    fn queue() -> (Enqueuer, async_channel::Receiver<RunnableTask>) {
+        let (scheduler, runnable_tasks) = Scheduler::new(
             Deps::new(Arc::new(InMemoryStorage::default())),
             Arc::new(InMemoryLogStream::default()),
         );
-        (Enqueuer::new(scheduler), jobs)
+        (Enqueuer::new(scheduler), runnable_tasks)
     }
 
-    fn queued(jobs: &async_channel::Receiver<Job>) -> Option<ObjectKey> {
-        jobs.try_recv().ok().map(|job| job.key().clone())
+    fn queued(runnable_tasks: &async_channel::Receiver<RunnableTask>) -> Option<ObjectKey> {
+        runnable_tasks
+            .try_recv()
+            .ok()
+            .map(|runnable| runnable.key().clone())
     }
 
     /// A frame that has not started activates its `StartAt` step, owned by this frame's incarnation and
@@ -778,11 +805,13 @@ mod tests {
             "the frame waits on the step it created"
         );
         assert_eq!(updated.meta.generation, 2, "the activation moved it once");
+        assert_eq!(activity.meta.name.base(), run.meta.name.base());
         assert_eq!(
-            activity.meta.key(),
-            Activity::key(&run.meta.name, &activity.meta.uid),
-            "the start state is the one activated"
+            activity.meta.name.suffix(),
+            Some(GeneratedSuffix::Sequence(1)),
+            "the generated-name sequence allocates the suffix independently"
         );
+        assert_eq!(activity.meta.uid.to_string().len(), 26, "the uid is a ULID");
         assert_eq!(activity.spec.state, path("Init"));
         assert_eq!(activity.status.state, ActivityState::Running);
         assert_eq!(activity.spec.input, json!({"order": "a"}));
@@ -871,10 +900,11 @@ mod tests {
             }),
             "the frame waits on the next step"
         );
-        assert_eq!(
-            activity.meta.key(),
-            Activity::key(&run.meta.name, &activity.meta.uid)
-        );
+        assert_eq!(activity.meta.name.base(), run.meta.name.base());
+        assert!(matches!(
+            activity.meta.name.suffix(),
+            Some(GeneratedSuffix::Sequence(_))
+        ));
         assert_eq!(activity.spec.state, path("After"));
         assert_eq!(
             activity.spec.input,
@@ -1012,10 +1042,13 @@ mod tests {
             init.meta.key(),
             "a revisit is a new activation, not the one that already ran"
         );
-        assert_eq!(
-            revisit.meta.key(),
-            Activity::key(&run.meta.name, &revisit.meta.uid),
-            "the address is derived from the activation's own uid"
+        assert_eq!(revisit.meta.name.base(), run.meta.name.base());
+        assert!(
+            matches!(
+                revisit.meta.name.suffix(),
+                Some(GeneratedSuffix::Sequence(_))
+            ),
+            "the address comes from the generated-name sequence"
         );
         assert_eq!(
             updated.status.current_activity,
@@ -1455,7 +1488,7 @@ mod tests {
     /// left, and removing the frame is still work.
     #[test]
     fn a_marked_terminal_fiber_raises_its_reconciler() {
-        let (queue, jobs) = queue();
+        let (queue, runnable_tasks) = queue();
         let version = version("orders", PASS_END);
         let run = execution(&version, json!({}));
         let mut frame = fiber(&run);
@@ -1464,26 +1497,26 @@ mod tests {
 
         FiberTaskDispatcher.changed(&Event::modified(frame.clone()), &queue);
 
-        assert_eq!(queued(&jobs), Some(frame.meta.key()));
+        assert_eq!(queued(&runnable_tasks), Some(frame.meta.key()));
     }
 
     /// The frame's own removal raises nothing: it can no longer be read, and it owns nothing that could be.
     #[test]
     fn a_removed_fiber_raises_nothing() {
-        let (queue, jobs) = queue();
+        let (queue, runnable_tasks) = queue();
         let version = version("orders", PASS_END);
         let run = execution(&version, json!({}));
 
         FiberTaskDispatcher.changed(&Event::deleted(fiber(&run)), &queue);
 
-        assert!(queued(&jobs).is_none());
+        assert!(queued(&runnable_tasks).is_none());
     }
 
     /// A step's change wakes the frame that owns it, and a step's removal does too — that event is how a
     /// marked frame learns its last child is gone.
     #[test]
     fn a_step_event_wakes_its_fiber() {
-        let (enqueuer, jobs) = queue();
+        let (enqueuer, runnable_tasks) = queue();
         let version = version("orders", PASS_END);
         let run = execution(&version, json!({}));
         let frame = fiber(&run);
@@ -1496,7 +1529,7 @@ mod tests {
         );
 
         FiberTaskDispatcher.changed(&Event::modified(done.clone()), &enqueuer);
-        assert_eq!(queued(&jobs), Some(frame.meta.key()));
+        assert_eq!(queued(&runnable_tasks), Some(frame.meta.key()));
 
         // The first job still holds the frame, so the removal is asked of a scheduler that has nothing else
         // waiting on this object.
@@ -1518,14 +1551,21 @@ mod tests {
         let run = execution(&version, json!({"order": "a"}));
         let root = fiber(&run);
         let each = running_step(&root, "Each");
-        let child_uid = ObjectUid::new(9);
+        let child_uid = ObjectUid::from(9u128);
         let child = Fiber {
-            meta: ObjectMeta::new(Fiber::child_key(&run.meta.name, &child_uid), child_uid, 100)
-                .with_owner(ObjectRef {
-                    kind: ObjectKind::Activity,
-                    name: each.meta.name.clone(),
-                    uid: each.meta.uid,
-                }),
+            meta: ObjectMeta::new(
+                ObjectKey::new(
+                    ObjectKind::Fiber,
+                    ObjectName::generated_sequence(run.meta.name.base(), 9),
+                ),
+                child_uid,
+                100,
+            )
+            .with_owner(ObjectRef {
+                kind: ObjectKind::Activity,
+                name: each.meta.name.clone(),
+                uid: each.meta.uid,
+            }),
             spec: FiberSpec {
                 execution: ObjectRef {
                     kind: ObjectKind::Execution,
@@ -1691,15 +1731,21 @@ mod tests {
         input: Value,
         start_at: Option<spica_asl::StatePath>,
     ) -> Fiber {
-        let uid = ObjectUid::new(9 + slot);
+        let uid = ObjectUid::from(u128::from(9 + slot));
         Fiber {
-            meta: ObjectMeta::new(Fiber::child_key(&run.meta.name, &uid), uid, 100).with_owner(
-                ObjectRef {
-                    kind: ObjectKind::Activity,
-                    name: step.meta.name.clone(),
-                    uid: step.meta.uid,
-                },
-            ),
+            meta: ObjectMeta::new(
+                ObjectKey::new(
+                    ObjectKind::Fiber,
+                    ObjectName::generated_sequence(run.meta.name.base(), 9 + slot),
+                ),
+                uid,
+                100,
+            )
+            .with_owner(ObjectRef {
+                kind: ObjectKind::Activity,
+                name: step.meta.name.clone(),
+                uid: step.meta.uid,
+            }),
             spec: FiberSpec {
                 execution: ObjectRef {
                     kind: ObjectKind::Execution,

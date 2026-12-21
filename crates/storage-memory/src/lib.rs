@@ -28,7 +28,7 @@ pub struct InMemoryStorage {
     activities: Arc<Mutex<BTreeMap<ObjectKey, Activity>>>,
     jobs: Arc<Mutex<BTreeMap<ObjectKey, Job>>>,
     cursor: Arc<Mutex<u64>>,
-    last_uid: Arc<Mutex<u64>>,
+    last_generated_sequence: Arc<Mutex<u64>>,
 }
 
 #[async_trait]
@@ -157,11 +157,11 @@ impl Storage for InMemoryStorage {
             .expect("the cursor lock is never poisoned"))
     }
 
-    async fn last_uid(&self) -> Result<u64, ExecutionError> {
+    async fn last_generated_sequence(&self) -> Result<u64, ExecutionError> {
         Ok(*self
-            .last_uid
+            .last_generated_sequence
             .lock()
-            .expect("the uid lock is never poisoned"))
+            .expect("the sequence lock is never poisoned"))
     }
 
     fn begin(&self) -> Box<dyn Txn> {
@@ -173,15 +173,15 @@ impl Storage for InMemoryStorage {
             activities: Arc::clone(&self.activities),
             jobs: Arc::clone(&self.jobs),
             cursor: Arc::clone(&self.cursor),
-            last_uid: Arc::clone(&self.last_uid),
+            last_generated_sequence: Arc::clone(&self.last_generated_sequence),
             position: *self
                 .cursor
                 .lock()
                 .expect("the cursor lock is never poisoned"),
-            uid: *self
-                .last_uid
+            sequence: *self
+                .last_generated_sequence
                 .lock()
-                .expect("the uid lock is never poisoned"),
+                .expect("the sequence lock is never poisoned"),
             staged_flows: BTreeMap::new(),
             staged_flow_versions: BTreeMap::new(),
             staged_executions: BTreeMap::new(),
@@ -230,9 +230,9 @@ struct InMemoryTxn {
     activities: Arc<Mutex<BTreeMap<ObjectKey, Activity>>>,
     jobs: Arc<Mutex<BTreeMap<ObjectKey, Job>>>,
     cursor: Arc<Mutex<u64>>,
-    last_uid: Arc<Mutex<u64>>,
+    last_generated_sequence: Arc<Mutex<u64>>,
     position: u64,
-    uid: u64,
+    sequence: u64,
     /// `Some` is a create or an update, `None` a removal: the log needs to know which of the two a staged
     /// key holds before the session commits.
     staged_flows: BTreeMap<ObjectKey, Option<Flow>>,
@@ -598,8 +598,8 @@ impl Txn for InMemoryTxn {
         self.position = position;
     }
 
-    fn set_uid_if_higher(&mut self, uid: u64) {
-        self.uid = self.uid.max(uid);
+    fn set_generated_sequence_if_higher(&mut self, sequence: u64) {
+        self.sequence = self.sequence.max(sequence);
     }
 
     fn into_batch(self: Box<Self>) -> Batch {
@@ -615,9 +615,9 @@ impl Txn for InMemoryTxn {
             activities,
             jobs,
             cursor,
-            last_uid,
+            last_generated_sequence,
             position,
-            uid,
+            sequence,
             staged_flows,
             staged_flow_versions,
             staged_executions,
@@ -649,8 +649,10 @@ impl Txn for InMemoryTxn {
         fold(&mut activities, staged_activities);
         fold(&mut jobs, staged_jobs);
         *cursor.lock().expect("the cursor lock is never poisoned") = position;
-        let mut last_uid = last_uid.lock().expect("the uid lock is never poisoned");
-        *last_uid = (*last_uid).max(uid);
+        let mut last_generated_sequence = last_generated_sequence
+            .lock()
+            .expect("the sequence lock is never poisoned");
+        *last_generated_sequence = (*last_generated_sequence).max(sequence);
         Ok(())
     }
 }
@@ -690,12 +692,12 @@ mod tests {
 
     fn execution(name: &str, uid: u64) -> Execution {
         Execution {
-            meta: ObjectMeta::new(key(name), ObjectUid::new(uid), 100),
+            meta: ObjectMeta::new(key(name), ObjectUid::from(u128::from(uid)), 100),
             spec: ExecutionSpec {
                 flow_version: ObjectRef {
                     kind: ObjectKind::FlowVersion,
                     name: ObjectName::new("f").expect("the fixture name is valid"),
-                    uid: ObjectUid::new(2),
+                    uid: ObjectUid::from(2u128),
                 },
                 input: json!({}),
                 stop: None,
@@ -736,15 +738,21 @@ mod tests {
     }
 
     fn activity(execution: &Execution, state: &str) -> Activity {
-        let uid = ObjectUid::new(execution.meta.uid.as_u64() + 1);
+        let uid = ObjectUid::from(100u128);
         Activity {
-            meta: ObjectMeta::new(Activity::key(&execution.meta.name, &uid), uid, 100).with_owner(
-                ObjectRef {
-                    kind: ObjectKind::Execution,
-                    name: execution.meta.name.clone(),
-                    uid: execution.meta.uid,
-                },
-            ),
+            meta: ObjectMeta::new(
+                ObjectKey::new(
+                    ObjectKind::Activity,
+                    ObjectName::generated_sequence(execution.meta.name.base(), 7),
+                ),
+                uid,
+                100,
+            )
+            .with_owner(ObjectRef {
+                kind: ObjectKind::Execution,
+                name: execution.meta.name.clone(),
+                uid: execution.meta.uid,
+            }),
             spec: ActivitySpec {
                 state: spica_asl::StatePath::root().state(state),
                 definition: Box::new(compiled_state(state)),
@@ -767,14 +775,16 @@ mod tests {
     }
 
     fn job(uid: u64) -> Job {
-        let uid = ObjectUid::new(uid);
         Job {
             meta: ObjectMeta::new(
-                Job::key(
-                    &ObjectName::new("run-1").expect("the fixture name is valid"),
-                    &uid,
-                ),
-                uid,
+                {
+                    let execution = ObjectName::new("run-1").expect("the fixture name is valid");
+                    ObjectKey::new(
+                        ObjectKind::Job,
+                        ObjectName::generated_sequence(execution.base(), uid),
+                    )
+                },
+                ObjectUid::from(u128::from(uid)),
                 100,
             ),
             spec: JobSpec {
@@ -879,7 +889,7 @@ mod tests {
         );
         assert_eq!(
             read(&storage, "run-1").await.map(|row| row.meta.uid),
-            Some(ObjectUid::new(1)),
+            Some(ObjectUid::from(1u128)),
             "the row that is there is untouched"
         );
     }
@@ -942,6 +952,32 @@ mod tests {
                 .expect("the read succeeds")
                 .is_empty(),
             "a staged removal hides the committed row"
+        );
+    }
+    #[tokio::test]
+    async fn the_generated_sequence_high_water_never_lowers() {
+        let storage = InMemoryStorage::default();
+        let mut txn = storage.begin();
+        txn.set_generated_sequence_if_higher(7);
+        txn.commit().await.expect("the write succeeds");
+        assert_eq!(
+            storage
+                .last_generated_sequence()
+                .await
+                .expect("the read succeeds"),
+            7
+        );
+
+        let mut txn = storage.begin();
+        txn.set_generated_sequence_if_higher(3);
+        txn.commit().await.expect("the write succeeds");
+        assert_eq!(
+            storage
+                .last_generated_sequence()
+                .await
+                .expect("the read succeeds"),
+            7,
+            "a lower sequence never lowers the high-water"
         );
     }
 }

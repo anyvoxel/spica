@@ -9,8 +9,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use spica_engine::{
-    Activity, ActivityState, Execution, ExecutionError, ExecutionState, FlowVersion, ObjectKey,
-    ObjectKind, ObjectName, StopCause,
+    Activity, ActivityState, Execution, ExecutionError, ExecutionState, ObjectKey, ObjectKind,
+    ObjectName, StopCause,
 };
 
 use support::{ActivityLookup, Gate, Point, Server};
@@ -28,7 +28,10 @@ fn execution_key(execution: &str) -> ObjectKey {
 }
 
 fn version_key(flow: &str, version: u64) -> ObjectKey {
-    FlowVersion::key(&name(flow), version)
+    ObjectKey::new(
+        ObjectKind::FlowVersion,
+        ObjectName::generated_version(name(flow).base(), version),
+    )
 }
 
 /// Wait until the named Flow reads back at all: a request answers once its entry is durable, but the
