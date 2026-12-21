@@ -5,7 +5,8 @@
 //! stringified one. So a field is evaluated by walking it, not by special-casing the field.
 //!
 //! `$states.input` is the state's input, as in Step Functions' JSONata mode, and a workflow variable is
-//! referenced by its own name (`$order`), not through `$states`. The input is also handed to the evaluator
+//! referenced by its own name (`$order`), not through `$states`. A `Task` state's result is
+//! `$states.result`. The input is also handed to the evaluator
 //! as its data root, so plain paths (`order.total`) resolve the same way, which is what a JSONata author
 //! expects from `$`.
 
@@ -16,11 +17,13 @@ use jsonata_core::parser;
 use jsonata_core::value::JValue;
 use serde_json::{Map, Value};
 
-/// The data a state's expressions can read: its input and the variables in scope when it entered.
+/// The data a state's expressions can read: its input, the variables in scope when it entered, and — for
+/// the fields a `Task` state evaluates after its work settled — the result it settled with.
 #[derive(Clone, Copy)]
 pub struct EvaluationContext<'a> {
     pub input: &'a Value,
     pub variables: &'a Map<String, Value>,
+    pub result: Option<&'a Value>,
 }
 
 /// An expression inside a value that could not be parsed or evaluated.
@@ -95,10 +98,12 @@ fn evaluate_expression(
         jsonata.bind(name.clone(), JValue::from(value.clone()));
     }
     // `$states` is reserved by ASL, so binding it last keeps a variable of that name from shadowing it.
-    jsonata.bind(
-        "states".to_string(),
-        JValue::from(serde_json::json!({ "input": context.input })),
-    );
+    let mut states = serde_json::Map::new();
+    states.insert("input".to_string(), context.input.clone());
+    if let Some(result) = context.result {
+        states.insert("result".to_string(), result.clone());
+    }
+    jsonata.bind("states".to_string(), JValue::from(Value::Object(states)));
     let result = Evaluator::with_context(jsonata)
         .evaluate(&ast, &JValue::from(context.input.clone()))
         .map_err(|error| JsonataError::new(expression, error.to_string()))?;
@@ -127,6 +132,7 @@ mod tests {
             EvaluationContext {
                 input,
                 variables: &variables,
+                result: None,
             },
         )
     }
@@ -204,6 +210,7 @@ mod tests {
                 EvaluationContext {
                     input: &input,
                     variables: &variables,
+                    result: None,
                 },
             )
             .expect("the expression evaluates"),
@@ -227,6 +234,7 @@ mod tests {
                 EvaluationContext {
                     input: &input,
                     variables: &variables,
+                    result: None,
                 },
             )
             .expect("the expression evaluates"),

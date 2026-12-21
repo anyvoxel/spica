@@ -68,6 +68,7 @@ impl Controller {
         let executions = self.deps.storage.list_executions().await?;
         let fibers = self.deps.storage.list_fibers().await?;
         let activities = self.deps.storage.list_activities().await?;
+        let jobs = self.deps.storage.list_jobs().await?;
         // The generator must not mint a uid the log already used, and it has to be raised before any worker
         // runs — the synthetic round below is what starts them looking, and replay has already folded the
         // high-water into the projection. The rows are scanned as well so a projection rebuilt without its
@@ -80,6 +81,7 @@ impl Controller {
             .chain(executions.iter().map(|execution| execution.meta.uid))
             .chain(fibers.iter().map(|fiber| fiber.meta.uid))
             .chain(activities.iter().map(|activity| activity.meta.uid))
+            .chain(jobs.iter().map(|job| job.meta.uid))
         {
             last_uid = last_uid.max(uid.as_u64());
         }
@@ -89,6 +91,7 @@ impl Controller {
             && executions.is_empty()
             && fibers.is_empty()
             && activities.is_empty()
+            && jobs.is_empty()
         {
             return Ok(());
         }
@@ -100,6 +103,7 @@ impl Controller {
                 .chain(executions.into_iter().map(Event::created))
                 .chain(fibers.into_iter().map(Event::created))
                 .chain(activities.into_iter().map(Event::created))
+                .chain(jobs.into_iter().map(Event::created))
                 .collect(),
         );
         info!(

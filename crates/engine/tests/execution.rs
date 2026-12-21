@@ -9,8 +9,8 @@ use std::time::Duration;
 use serde_json::json;
 use spica_engine::{
     Activity, ActivityState, ChangeKind, Completion, Continuation, Ending, Engine, EngineBuilder,
-    Execution, ExecutionError, ExecutionState, InMemoryLogStream, InMemoryStorage, LogStream,
-    Object, ObjectKind, Storage,
+    Execution, ExecutionError, ExecutionState, InMemoryLogStream, InMemoryStorage, Job, JobState,
+    LogStream, Object, ObjectKind, Storage,
 };
 
 use support::ActivityLookup;
@@ -26,10 +26,13 @@ const LITERAL: &str =
 /// A definition whose `Output` projects a field from the run's input with JSONata.
 const JSONATA: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","Output":{"total":"{% $states.input.order %}"},"End":true}}}"#;
 
-/// A definition this stage cannot run: the `Task` state has no runner yet, and only the Pass, Wait, Choice,
-/// Succeed and Fail states have one.
+/// A definition the engine cannot run: the start state goes to a state the machine does not define.
+const UNDEFINED_NEXT: &str =
+    r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","Next":"Ghost"}}}"#;
+
+/// A Task that hands its request to the worker pool and ends the run with what the worker reports.
 const TASK_STATE: &str =
-    r#"{"StartAt":"Init","States":{"Init":{"Type":"Task","Resource":"arn","End":true}}}"#;
+    r#"{"StartAt":"Init","States":{"Init":{"Type":"Task","Resource":"take-orders","End":true}}}"#;
 
 /// A Wait that suspends for one second before continuing to an After state that reads both its output and
 /// the variable it assigned.
@@ -215,6 +218,23 @@ async fn activity_until(
     panic!(
         "the engine did not move the activity {execution}.{state} to the expected state in time"
     );
+}
+
+/// Wait until the named Execution owns a Job in the state the test is looking for.
+async fn job_until(engine: &Engine, execution: &str, done: impl Fn(&Job) -> bool) -> Job {
+    for _ in 0..500 {
+        for job in engine
+            .list_jobs(execution)
+            .await
+            .expect("the read succeeds")
+        {
+            if done(&job) {
+                return job;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the engine did not create the job for {execution:?} in time");
 }
 
 /// Wait until the named Flow reads back at `latest_version`. A create answers once durable, but the
@@ -808,7 +828,7 @@ async fn an_assignment_is_in_scope_for_the_states_that_follow() {
 async fn a_definition_the_engine_cannot_run_terminates_the_run() {
     let (engine, _) = engine().await;
     engine
-        .create_flow("orders", TASK_STATE)
+        .create_flow("orders", UNDEFINED_NEXT)
         .await
         .expect("the request is accepted");
     flow_once_at(&engine, "orders", 1).await;
@@ -831,10 +851,8 @@ async fn a_definition_the_engine_cannot_run_terminates_the_run() {
         panic!("the run was terminated");
     };
     assert!(
-        termination
-            .reason
-            .contains("only Pass, Wait, Choice, Map, Parallel, Succeed and Fail"),
-        "the reason names what the engine can run: {}",
+        termination.reason.contains("Ghost"),
+        "the reason names what the definition asked for: {}",
         termination.reason
     );
 
@@ -852,6 +870,55 @@ async fn a_definition_the_engine_cannot_run_terminates_the_run() {
     assert_eq!(
         activity_termination, termination,
         "the run carries the activity's termination"
+    );
+}
+
+/// A Task hands its work to a Job: the run waits until a worker claims it and reports its end, and the
+/// result is what the run ends with.
+#[tokio::test]
+async fn a_task_state_runs_through_a_job() {
+    let (engine, _) = engine().await;
+    engine
+        .create_flow("orders", TASK_STATE)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+    engine
+        .create_execution("run-1", "orders", None, Some(json!({"order": "a"})))
+        .await
+        .expect("the request is accepted");
+
+    let job = job_until(&engine, "run-1", |job| {
+        job.status.state == JobState::Pending
+    })
+    .await;
+    assert_eq!(job.spec.resource, "take-orders");
+    assert_eq!(job.spec.arguments, json!({"order": "a"}));
+
+    let claimed = engine
+        .claim_job(job.meta.key(), "workers-a", 30)
+        .await
+        .expect("the job is claimed");
+    assert!(
+        matches!(claimed.status.state, JobState::Running { .. }),
+        "the worker holds the job under its lease"
+    );
+
+    engine
+        .complete_job(claimed.meta.key(), "workers-a", json!({"total": 3}))
+        .await
+        .expect("the completion is accepted");
+
+    let completed = execution_until(&engine, "run-1", |execution| {
+        matches!(execution.status.state, ExecutionState::Completed(_))
+    })
+    .await;
+    assert_eq!(
+        completed.status.state,
+        ExecutionState::Completed(Completion::Succeeded {
+            output: json!({"total": 3})
+        }),
+        "the worker's result is the run's output"
     );
 }
 

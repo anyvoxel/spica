@@ -19,9 +19,11 @@
 //! Activity of each state from `StartAt`, merges the variables that Activity assigned into its scope, and
 //! follows the transition to the next state's Activity, completing once a state ends the run. The Activity
 //! runs one state and records its output, the variables it assigned, and the state that follows. The run
-//! itself never reads the definition: it copies the outcome its frame reached. Only the Pass, Wait,
-//! Choice, Succeed and Fail states run so far. A Wait state is suspended until the runtime timer returns a
-//! wake-up request at its deadline. A restart replays the log from the projection's cursor before synthesizing a Created
+//! itself never reads the definition: it copies the outcome its frame reached. The Pass, Wait,
+//! Choice, Map, Parallel, Task, Succeed and Fail states run so far. A Wait state is suspended until the
+//! runtime timer returns a wake-up request at its deadline. A Job is one Task state's unit of work: the
+//! state creates it, a worker claims it under a lease, and the state reads its outcome. A restart replays
+//! the log from the projection's cursor before synthesizing a Created
 //! event per object. Both seams are injected rather than built in: a caller supplies a [`LogStream`] and a
 //! [`Storage`], and the in-memory and RocksDB implementations live in their own crates.
 
@@ -37,6 +39,7 @@ pub use self::behaviors::ActivityTaskDispatcher;
 pub use self::behaviors::ExecutionTaskDispatcher;
 pub use self::behaviors::FiberTaskDispatcher;
 pub use self::behaviors::FlowTaskDispatcher;
+pub use self::behaviors::JobTaskDispatcher;
 pub use self::engine::{Engine, EngineBuilder};
 pub use self::error::ExecutionError;
 pub use self::request::Request;
@@ -49,8 +52,9 @@ pub use spica_logstream_memory::InMemoryLogStream;
 pub use spica_protocol::{
     Activity, ActivityState, ActivityStatus, Batch, ChangeKind, Completion, Continuation, Ending,
     Event, Execution, ExecutionState, ExecutionStatus, Fiber, FiberSpec, FiberState, FiberStatus,
-    Flow, FlowSpec, FlowStatus, FlowVersion, Object, ObjectKey, ObjectKind, ObjectMeta, ObjectName,
-    ObjectRef, ObjectUid, StopCause, Termination, TerminationCode,
+    Flow, FlowSpec, FlowStatus, FlowVersion, Job, JobClaim, JobSpec, JobState, JobStatus, Object,
+    ObjectKey, ObjectKind, ObjectMeta, ObjectName, ObjectRef, ObjectUid, StopCause, Termination,
+    TerminationCode,
 };
 pub use spica_storage::{Storage, Txn};
 pub use spica_storage_memory::InMemoryStorage;

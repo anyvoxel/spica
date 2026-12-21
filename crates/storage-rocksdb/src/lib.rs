@@ -12,7 +12,7 @@ use serde::de::DeserializeOwned;
 use tracing::debug;
 
 use spica_protocol::{
-    Activity, Batch, Event, Execution, ExecutionError, Fiber, Flow, FlowVersion, ObjectKey,
+    Activity, Batch, Event, Execution, ExecutionError, Fiber, Flow, FlowVersion, Job, ObjectKey,
     ObjectMeta,
 };
 use spica_storage::{Storage, Txn};
@@ -22,6 +22,7 @@ const FLOW_VERSIONS: &str = "flow_versions";
 const EXECUTIONS: &str = "executions";
 const FIBERS: &str = "fibers";
 const ACTIVITIES: &str = "activities";
+const JOBS: &str = "jobs";
 /// The projection's own bookkeeping: the format marker and the cursor.
 const META: &str = "meta";
 const FORMAT_VERSION_KEY: &[u8] = b"format_version";
@@ -51,7 +52,15 @@ impl RocksDbStorage {
         let db = DB::open_cf(
             &options,
             path,
-            [FLOWS, FLOW_VERSIONS, EXECUTIONS, FIBERS, ACTIVITIES, META],
+            [
+                FLOWS,
+                FLOW_VERSIONS,
+                EXECUTIONS,
+                FIBERS,
+                ACTIVITIES,
+                JOBS,
+                META,
+            ],
         )
         .map_err(|error| {
             ExecutionError::Storage(format!(
@@ -221,6 +230,16 @@ impl Storage for RocksDbStorage {
         Ok(activities)
     }
 
+    async fn get_job(&self, key: &ObjectKey) -> Result<Option<Job>, ExecutionError> {
+        self.read_row(JOBS, key)
+    }
+
+    async fn list_jobs(&self) -> Result<Vec<Job>, ExecutionError> {
+        let mut jobs: Vec<Job> = self.list_rows(JOBS)?;
+        jobs.sort_by_key(|job| job.meta.key());
+        Ok(jobs)
+    }
+
     async fn cursor(&self) -> Result<u64, ExecutionError> {
         self.read_cursor()
     }
@@ -256,6 +275,7 @@ impl Storage for RocksDbStorage {
             staged_executions: BTreeMap::new(),
             staged_fibers: BTreeMap::new(),
             staged_activities: BTreeMap::new(),
+            staged_jobs: BTreeMap::new(),
             events: Vec::new(),
             fault: Mutex::new(fault),
         })
@@ -278,6 +298,7 @@ struct RocksDbTxn {
     staged_executions: BTreeMap<ObjectKey, Option<Execution>>,
     staged_fibers: BTreeMap<ObjectKey, Option<Fiber>>,
     staged_activities: BTreeMap<ObjectKey, Option<Activity>>,
+    staged_jobs: BTreeMap<ObjectKey, Option<Job>>,
     events: Vec<Event>,
     /// The first failure of a guard's read. A write that could not be guarded must not be staged, and a batch
     /// missing a write it was asked for must not commit silently, so the fault fails the whole transaction.
@@ -558,6 +579,41 @@ impl Txn for RocksDbTxn {
         self.events.push(Event::deleted(activity));
     }
 
+    fn create_job(&mut self, job: Job) {
+        self.staged_jobs.insert(job.meta.key(), Some(job.clone()));
+        self.events.push(Event::created(job));
+    }
+
+    fn update_job(&mut self, job: Job) {
+        let key = job.meta.key();
+        let Some(committed) = self.current(&self.staged_jobs, JOBS, &key) else {
+            debug!(key = %key, "dropped an update: the row no longer exists");
+            return;
+        };
+        if committed.meta.uid != job.meta.uid {
+            debug!(key = %key, "dropped an update: the row belongs to another incarnation");
+            return;
+        }
+        let mut job = job;
+        self.keep_deletion_timestamp(&mut job.meta, committed.meta.deletion_timestamp);
+        self.staged_jobs.insert(key, Some(job.clone()));
+        self.events.push(Event::modified(job));
+    }
+
+    fn delete_job(&mut self, job: Job) {
+        let key = job.meta.key();
+        let Some(committed) = self.current(&self.staged_jobs, JOBS, &key) else {
+            debug!(key = %key, "dropped a delete: the row no longer exists");
+            return;
+        };
+        if committed.meta.uid != job.meta.uid {
+            debug!(key = %key, "dropped a delete: the row belongs to another incarnation");
+            return;
+        }
+        self.staged_jobs.insert(key, None);
+        self.events.push(Event::deleted(job));
+    }
+
     async fn get_flow(&self, key: &ObjectKey) -> Result<Option<Flow>, ExecutionError> {
         // Last staged write wins, so a row this transaction wrote twice reads back as it will be.
         if let Some(staged) = self.staged_flows.get(key) {
@@ -595,6 +651,32 @@ impl Txn for RocksDbTxn {
             return Ok(staged.clone());
         }
         self.read_row(ACTIVITIES, key)
+    }
+
+    async fn get_job(&self, key: &ObjectKey) -> Result<Option<Job>, ExecutionError> {
+        if let Some(staged) = self.staged_jobs.get(key) {
+            return Ok(staged.clone());
+        }
+        self.read_row(JOBS, key)
+    }
+
+    async fn list_jobs(&self) -> Result<Vec<Job>, ExecutionError> {
+        let mut jobs: BTreeMap<ObjectKey, Job> = self
+            .list_rows::<Job>(JOBS)?
+            .into_iter()
+            .map(|job| (job.meta.key(), job))
+            .collect();
+        for (key, staged) in &self.staged_jobs {
+            match staged {
+                Some(job) => {
+                    jobs.insert(key.clone(), job.clone());
+                }
+                None => {
+                    jobs.remove(key);
+                }
+            }
+        }
+        Ok(jobs.into_values().collect())
     }
 
     async fn list_activities(&self) -> Result<Vec<Activity>, ExecutionError> {
@@ -668,6 +750,8 @@ impl Txn for RocksDbTxn {
         txn.fold_into_batch(&mut batch, FIBERS, staged)?;
         let staged = std::mem::take(&mut txn.staged_activities);
         txn.fold_into_batch(&mut batch, ACTIVITIES, staged)?;
+        let staged = std::mem::take(&mut txn.staged_jobs);
+        txn.fold_into_batch(&mut batch, JOBS, staged)?;
         batch.put_cf(txn.cf(META), CURSOR_KEY, txn.position.to_be_bytes());
         batch.put_cf(txn.cf(META), LAST_UID_KEY, txn.uid.to_be_bytes());
         // Deliberately not synced: the log is the truth and an entry that reached disk will be replayed, so a
@@ -687,7 +771,8 @@ mod tests {
 
     use spica_protocol::{
         ActivitySpec, ActivityState, ActivityStatus, ExecutionSpec, ExecutionState,
-        ExecutionStatus, ObjectKind, ObjectName, ObjectRef, ObjectUid,
+        ExecutionStatus, JobClaim, JobSpec, JobState, JobStatus, ObjectKind, ObjectName, ObjectRef,
+        ObjectUid,
     };
 
     fn key(name: &str) -> ObjectKey {
@@ -757,6 +842,66 @@ mod tests {
             .get_execution(&key(name))
             .await
             .expect("the read succeeds")
+    }
+
+    fn job(uid: u64) -> Job {
+        let uid = ObjectUid::new(uid);
+        Job {
+            meta: ObjectMeta::new(
+                Job::key(
+                    &ObjectName::new("run-1").expect("the fixture name is valid"),
+                    &uid,
+                ),
+                uid,
+                100,
+            ),
+            spec: JobSpec {
+                resource: "pool".to_string(),
+                arguments: json!({}),
+            },
+            status: JobStatus {
+                state: JobState::Pending,
+            },
+        }
+    }
+
+    /// A Job is a row like any other kind: it lands, it is listed, and a removal takes it away.
+    #[tokio::test]
+    async fn a_job_lands_is_listed_and_is_removed() {
+        let dir = tempfile::tempdir().expect("a temporary directory is available");
+        let storage = RocksDbStorage::open(dir.path()).expect("the projection opens");
+        let mut txn = storage.begin();
+        txn.create_job(job(7));
+        txn.commit().await.expect("the write succeeds");
+
+        let mut running = job(7);
+        running.enter_running(
+            JobClaim {
+                worker: "workers-a".to_string(),
+                lease_until: 160,
+            },
+            101,
+        );
+        let mut txn = storage.begin();
+        txn.update_job(running.clone());
+        txn.commit().await.expect("the write succeeds");
+        assert_eq!(
+            storage.list_jobs().await.expect("the read succeeds"),
+            vec![running.clone()],
+            "the update landed and the row is listed"
+        );
+
+        let mut txn = storage.begin();
+        txn.delete_job(running);
+        txn.commit().await.expect("the write succeeds");
+        assert!(
+            storage
+                .list_jobs()
+                .await
+                .expect("the read succeeds")
+                .is_empty(),
+            "the removal took the row away"
+        );
     }
 
     /// A deletion is one entry and one removal: the log records what left, and the row is gone.

@@ -116,6 +116,9 @@ impl EventApplier {
                 (Object::Activity(activity), ChangeKind::Deleted) => {
                     txn.delete_activity(activity.clone())
                 }
+                (Object::Job(job), ChangeKind::Created) => txn.create_job(job.clone()),
+                (Object::Job(job), ChangeKind::Modified) => txn.update_job(job.clone()),
+                (Object::Job(job), ChangeKind::Deleted) => txn.delete_job(job.clone()),
             }
         }
         if let Some(uid) = batch

@@ -15,7 +15,7 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
 use spica_engine::{
     Activity, Batch, Engine, EngineBuilder, Execution, ExecutionError, Fiber, Flow, FlowVersion,
-    LogStream, ObjectKey, ObjectKind, Storage, Txn,
+    Job, LogStream, ObjectKey, ObjectKind, Storage, Txn,
 };
 use spica_logstream_rocksdb::RocksDbLogStream;
 use spica_storage_rocksdb::RocksDbStorage;
@@ -321,6 +321,14 @@ impl Storage for PausingStorage {
         self.inner.list_activities().await
     }
 
+    async fn get_job(&self, key: &ObjectKey) -> Result<Option<Job>, ExecutionError> {
+        self.inner.get_job(key).await
+    }
+
+    async fn list_jobs(&self) -> Result<Vec<Job>, ExecutionError> {
+        self.inner.list_jobs().await
+    }
+
     async fn cursor(&self) -> Result<u64, ExecutionError> {
         self.inner.cursor().await
     }
@@ -426,6 +434,29 @@ impl Txn for PausingTxn {
     fn delete_activity(&mut self, activity: Activity) {
         self.keys.push(activity.meta.key());
         self.inner.get_mut().delete_activity(activity);
+    }
+
+    fn create_job(&mut self, job: Job) {
+        self.keys.push(job.meta.key());
+        self.inner.get_mut().create_job(job);
+    }
+
+    fn update_job(&mut self, job: Job) {
+        self.keys.push(job.meta.key());
+        self.inner.get_mut().update_job(job);
+    }
+
+    fn delete_job(&mut self, job: Job) {
+        self.keys.push(job.meta.key());
+        self.inner.get_mut().delete_job(job);
+    }
+
+    async fn get_job(&self, key: &ObjectKey) -> Result<Option<Job>, ExecutionError> {
+        self.inner.lock().await.get_job(key).await
+    }
+
+    async fn list_jobs(&self) -> Result<Vec<Job>, ExecutionError> {
+        self.inner.lock().await.list_jobs().await
     }
 
     async fn get_flow(&self, key: &ObjectKey) -> Result<Option<Flow>, ExecutionError> {
@@ -603,6 +634,7 @@ pub fn reset_cursor(storage: &Path) {
                 "executions",
                 "fibers",
                 "activities",
+                "jobs",
                 "meta",
             ],
         );
