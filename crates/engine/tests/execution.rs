@@ -145,6 +145,25 @@ const MAP_ITEM_FAILS: &str = r#"{"StartAt":"Each","States":{
         "End":true}
 }}"#;
 
+/// A `Parallel` whose two branches each transform their input: the run ends with both results in branch
+/// order.
+const PARALLEL_BRANCHES: &str = r#"{"StartAt":"Fan","States":{
+    "Fan":{"Type":"Parallel","Branches":[
+        {"StartAt":"A","States":{"A":{"Type":"Pass",
+            "Output":{"branch":"a","order":"{% $states.input.order %}"},"End":true}}},
+        {"StartAt":"B","States":{"B":{"Type":"Pass",
+            "Output":{"branch":"b","order":"{% $states.input.order %}"},"End":true}}}
+    ],"End":true}
+}}"#;
+
+/// A `Parallel` whose second branch always fails: any branch's failure is the run's failure.
+const PARALLEL_BRANCH_FAILS: &str = r#"{"StartAt":"Fan","States":{
+    "Fan":{"Type":"Parallel","Branches":[
+        {"StartAt":"A","States":{"A":{"Type":"Pass","End":true}}},
+        {"StartAt":"B","States":{"B":{"Type":"Fail","Error":"Boom","Cause":"the branch was rejected"}}}
+    ],"End":true}
+}}"#;
+
 /// An engine over fresh in-memory seams, with the log it was built on.
 async fn engine() -> (Engine, Arc<dyn LogStream>) {
     let logstream: Arc<dyn LogStream> = Arc::new(InMemoryLogStream::default());
@@ -814,7 +833,7 @@ async fn a_definition_the_engine_cannot_run_terminates_the_run() {
     assert!(
         termination
             .reason
-            .contains("only Pass, Wait, Choice, Map, Succeed and Fail"),
+            .contains("only Pass, Wait, Choice, Map, Parallel, Succeed and Fail"),
         "the reason names what the engine can run: {}",
         termination.reason
     );
@@ -1424,6 +1443,63 @@ async fn a_map_fails_the_run_when_an_item_fails() {
     };
     assert_eq!(error.as_deref(), Some("Boom"));
     assert_eq!(cause.as_deref(), Some("the item was rejected"));
+}
+
+/// A `Parallel` runs every branch and the run ends with their results in branch order.
+#[tokio::test]
+async fn a_parallel_runs_every_branch_and_returns_the_results() {
+    let (engine, _) = engine().await;
+    engine
+        .create_flow("orders", PARALLEL_BRANCHES)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+
+    engine
+        .create_execution("run-1", "orders", None, Some(json!({"order": "o"})))
+        .await
+        .expect("the request is accepted");
+
+    let done = execution_until(&engine, "run-1", |execution| {
+        execution.status.state.is_terminal()
+    })
+    .await;
+    let ExecutionState::Completed(Completion::Succeeded { output }) = &done.status.state else {
+        panic!("the run completed: {:?}", done.status.state);
+    };
+    assert_eq!(
+        *output,
+        json!([
+            {"branch": "a", "order": "o"},
+            {"branch": "b", "order": "o"}
+        ])
+    );
+}
+
+/// A branch that fails fails the run with that branch's error and cause.
+#[tokio::test]
+async fn a_parallel_fails_the_run_when_a_branch_fails() {
+    let (engine, _) = engine().await;
+    engine
+        .create_flow("orders", PARALLEL_BRANCH_FAILS)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+
+    engine
+        .create_execution("run-1", "orders", None, Some(json!({"order": "o"})))
+        .await
+        .expect("the request is accepted");
+
+    let done = execution_until(&engine, "run-1", |execution| {
+        execution.status.state.is_terminal()
+    })
+    .await;
+    let ExecutionState::Completed(Completion::Failed { error, cause }) = &done.status.state else {
+        panic!("the run failed: {:?}", done.status.state);
+    };
+    assert_eq!(error.as_deref(), Some("Boom"));
+    assert_eq!(cause.as_deref(), Some("the branch was rejected"));
 }
 
 #[tokio::test]

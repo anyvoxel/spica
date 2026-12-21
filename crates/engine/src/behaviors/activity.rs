@@ -364,6 +364,37 @@ mod tests {
             "End":true}
     }}"#;
 
+    /// A Parallel whose two branches each pass their input through: each branch's result keeps its
+    /// position.
+    const PARALLEL_BRANCHES: &str = r#"{"StartAt":"Fan","States":{
+        "Fan":{"Type":"Parallel","Branches":[
+            {"StartAt":"A","States":{"A":{"Type":"Pass","Output":{"branch":"a"},"End":true}}},
+            {"StartAt":"B","States":{"B":{"Type":"Pass","Output":{"branch":"b"},"End":true}}}
+        ],"End":true}
+    }}"#;
+
+    /// A Parallel whose `Arguments` transform the branch input with JSONata.
+    const PARALLEL_ARGUMENTS: &str = r#"{"StartAt":"Fan","States":{
+        "Fan":{"Type":"Parallel",
+            "Arguments":{"order":"{% $states.input.order & \"-arg\" %}"},
+            "Branches":[
+                {"StartAt":"A","States":{"A":{"Type":"Pass","End":true}}},
+                {"StartAt":"B","States":{"B":{"Type":"Pass","End":true}}}
+            ],
+            "End":true}
+    }}"#;
+
+    /// A Parallel that reads the branches' results in its `Output` and `Assign`.
+    const PARALLEL_OUTPUT_ASSIGN: &str = r#"{"StartAt":"Fan","States":{
+        "Fan":{"Type":"Parallel",
+            "Output":{"saw":"{% $states.input.order %}"},
+            "Assign":{"memo":"{% $states.input.order & \"-memo\" %}"},
+            "Branches":[
+                {"StartAt":"A","States":{"A":{"Type":"Pass","End":true}}}
+            ],
+            "End":true}
+    }}"#;
+
     async fn stage(task: &dyn Task, deps: &Deps) -> Batch {
         stage_with_effects(task, deps).await.0
     }
@@ -496,6 +527,42 @@ mod tests {
                 },
                 scope_path: format!("/root/{slot}"),
                 input: Some(json!({ "n": slot })),
+                slot: Some(slot),
+                stop: None,
+            },
+            status: FiberStatus {
+                state,
+                current_activity: None,
+                variables: Map::new(),
+            },
+        }
+    }
+
+    /// A branch frame the step opened: owned by the step, carrying its branch index and the branches'
+    /// shared input.
+    fn branch(
+        execution: &Execution,
+        activity: &Activity,
+        slot: u64,
+        input: Value,
+        state: ExecutionState,
+    ) -> Fiber {
+        let uid = ObjectUid::new(200 + slot);
+        Fiber {
+            meta: ObjectMeta::new(Fiber::child_key(&execution.meta.name, &uid), uid, 100)
+                .with_owner(ObjectRef {
+                    kind: ObjectKind::Activity,
+                    name: activity.meta.name.clone(),
+                    uid: activity.meta.uid,
+                }),
+            spec: FiberSpec {
+                execution: ObjectRef {
+                    kind: ObjectKind::Execution,
+                    name: execution.meta.name.clone(),
+                    uid: execution.meta.uid,
+                },
+                scope_path: format!("/root/{slot}"),
+                input: Some(input),
                 slot: Some(slot),
                 stop: None,
             },
@@ -1934,5 +2001,296 @@ mod tests {
         let (second, second_jobs) = queue();
         ActivityTaskDispatcher.changed(&Event::deleted(child), &second);
         assert_eq!(queued(&second_jobs), Some(activity.meta.key()));
+    }
+
+    /// A Parallel opens one frame per branch, each owned by the step and carrying its branch index and the
+    /// state's input — not the run's, which earlier states may have transformed.
+    #[tokio::test]
+    async fn a_parallel_opens_one_frame_per_branch() {
+        let version = version("orders", PARALLEL_BRANCHES);
+        let (run, frame, mut activity) = started(&version, json!({"order": "run"}), "Fan");
+        activity.spec.input = json!({"order": "state"});
+        let deps = seeded(&version, &run, &frame, &activity).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 2, "one frame per branch");
+        for (slot, event) in events.iter().enumerate() {
+            assert_eq!(event.kind, ChangeKind::Created);
+            let Object::Fiber(child) = &event.object else {
+                panic!("the entry carries a branch frame");
+            };
+            assert_eq!(child.spec.slot, Some(slot as u64));
+            assert_eq!(
+                child.spec.input,
+                Some(json!({"order": "state"})),
+                "every branch starts from the state's input"
+            );
+            assert_eq!(child.spec.scope_path, format!("/root/{slot}"));
+            assert_eq!(
+                child.meta.owner.as_ref(),
+                Some(&ObjectRef {
+                    kind: ObjectKind::Activity,
+                    name: activity.meta.name.clone(),
+                    uid: activity.meta.uid,
+                }),
+                "the step owns the frame it opened"
+            );
+        }
+    }
+
+    /// A Parallel's `Arguments` are evaluated once and handed to every branch as its input.
+    #[tokio::test]
+    async fn a_parallel_arguments_are_evaluated_into_every_branch_input() {
+        let version = version("orders", PARALLEL_ARGUMENTS);
+        let (run, frame, activity) = started(&version, json!({"order": "a"}), "Fan");
+        let deps = seeded(&version, &run, &frame, &activity).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 2, "one frame per branch");
+        for event in events {
+            let Object::Fiber(child) = &event.object else {
+                panic!("the entry carries a branch frame");
+            };
+            assert_eq!(child.spec.input, Some(json!({"order": "a-arg"})));
+        }
+    }
+
+    /// An `Arguments` that cannot be evaluated ends the step as ASL's query evaluation error before any
+    /// branch frame is opened.
+    #[tokio::test]
+    async fn a_parallel_arguments_that_do_not_evaluate_fail_the_step() {
+        let definition = r#"{"StartAt":"Fan","States":{
+            "Fan":{"Type":"Parallel",
+                "Arguments":"{% $missingFunction() %}",
+                "Branches":[
+                    {"StartAt":"A","States":{"A":{"Type":"Pass","End":true}}}
+                ],
+                "End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, activity) = started(&version, json!({}), "Fan");
+        let deps = seeded(&version, &run, &frame, &activity).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        assert_eq!(batch.events().len(), 1, "a failed step opens nothing");
+        let Object::Activity(activity) = &batch.events()[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        let (error, cause) = failing_end(activity);
+        assert_eq!(error.as_deref(), Some("States.QueryEvaluationError"));
+        let cause = cause.as_deref().expect("the failure explains itself");
+        assert!(
+            cause.contains("Arguments"),
+            "the cause names the field: {cause}"
+        );
+    }
+
+    /// Once every branch settled, the step completes with their results in branch order — the slot, not
+    /// the order the rows are read back in, is what keeps them in place.
+    #[tokio::test]
+    async fn a_parallel_completes_with_its_branch_results_in_slot_order() {
+        let version = version("orders", PARALLEL_BRANCHES);
+        let (run, frame, activity) = started(&version, json!({"order": "a"}), "Fan");
+        let input = json!({"order": "a"});
+        let second = branch(&run, &activity, 1, input.clone(), succeeded(json!("b")));
+        let first = branch(&run, &activity, 0, input, succeeded(json!("a")));
+        let deps = seeded_with_fibers(&version, &run, &frame, &activity, vec![second, first]).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let Object::Activity(activity) = &batch.events()[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(completed(activity).0, &json!(["a", "b"]));
+        assert_eq!(completed(activity).1, &Continuation::End(Ending::Succeed));
+    }
+
+    /// A Parallel's `Output` and `Assign` are evaluated once its branches settled, and the output
+    /// replaces the result array.
+    #[tokio::test]
+    async fn a_parallel_output_and_assign_are_evaluated_after_its_branches() {
+        let version = version("orders", PARALLEL_OUTPUT_ASSIGN);
+        let (run, frame, activity) = started(&version, json!({"order": "a"}), "Fan");
+        let child = branch(
+            &run,
+            &activity,
+            0,
+            json!({"order": "a"}),
+            succeeded(json!({"x": 1})),
+        );
+        let deps = seeded_with_fibers(&version, &run, &frame, &activity, vec![child]).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let Object::Activity(activity) = &batch.events()[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(completed(activity).0, &json!({"saw": "a"}));
+        let assigned = completed(activity).2.as_ref().expect("the state assigned");
+        assert_eq!(assigned.get("memo"), Some(&json!("a-memo")));
+    }
+
+    /// A Parallel without branches has nothing to run, so the step is terminated rather than completed.
+    #[tokio::test]
+    async fn a_parallel_with_no_branches_terminates() {
+        let definition = r#"{"StartAt":"Fan","States":{
+            "Fan":{"Type":"Parallel","Branches":[],"End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, activity) = started(&version, json!({}), "Fan");
+        let deps = seeded(&version, &run, &frame, &activity).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let Object::Activity(activity) = &batch.events()[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert!(
+            terminated(activity).reason.contains("branch"),
+            "the reason names the missing branches: {}",
+            terminated(activity).reason
+        );
+    }
+
+    /// A branch whose `StartAt` is not one of its own states cannot run, so the step is terminated with a
+    /// reason naming the branch.
+    #[tokio::test]
+    async fn a_parallel_branch_that_starts_at_an_undefined_state_terminates() {
+        let definition = r#"{"StartAt":"Fan","States":{
+            "Fan":{"Type":"Parallel","Branches":[
+                {"StartAt":"Ghost","States":{"A":{"Type":"Pass","End":true}}}
+            ],"End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, activity) = started(&version, json!({}), "Fan");
+        let deps = seeded(&version, &run, &frame, &activity).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let Object::Activity(activity) = &batch.events()[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert!(
+            terminated(activity).reason.contains("Ghost"),
+            "the reason names the missing state: {}",
+            terminated(activity).reason
+        );
+    }
+
+    /// A branch's failure fails the state with that branch's verdict, and the branches still running are
+    /// asked to stop: the work they would do can no longer be read.
+    #[tokio::test]
+    async fn a_failed_branch_fails_the_parallel_and_stops_its_siblings() {
+        let definition = r#"{"StartAt":"Fan","States":{
+            "Fan":{"Type":"Parallel","Branches":[
+                {"StartAt":"A","States":{"A":{"Type":"Pass","End":true}}},
+                {"StartAt":"B","States":{"B":{"Type":"Pass","End":true}}},
+                {"StartAt":"C","States":{"C":{"Type":"Pass","End":true}}}
+            ],"End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, activity) = started(&version, json!({}), "Fan");
+        let input = json!({});
+        let first = branch(&run, &activity, 0, input.clone(), succeeded(json!("a")));
+        let second = branch(
+            &run,
+            &activity,
+            1,
+            input.clone(),
+            ExecutionState::Completed(Completion::Failed {
+                error: Some("Boom".to_string()),
+                cause: Some("b was rejected".to_string()),
+            }),
+        );
+        let third = branch(&run, &activity, 2, input, ExecutionState::Running);
+        let deps = seeded_with_fibers(
+            &version,
+            &run,
+            &frame,
+            &activity,
+            vec![first, second, third],
+        )
+        .await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 2, "the sibling's stop and the state's end");
+        let Object::Fiber(sibling) = &events[0].object else {
+            panic!("the running sibling comes first");
+        };
+        assert_eq!(sibling.spec.stop, Some(StopCause::Cancel));
+        let Object::Activity(activity) = &events[1].object else {
+            panic!("the state's end follows");
+        };
+        let (error, cause) = failing_end(activity);
+        assert_eq!(error.as_deref(), Some("Boom"));
+        assert_eq!(cause.as_deref(), Some("b was rejected"));
+    }
+
+    /// A branch the engine had to terminate terminates the state with the same verdict.
+    #[tokio::test]
+    async fn a_terminated_branch_terminates_the_parallel() {
+        let version = version("orders", PARALLEL_BRANCHES);
+        let (run, frame, activity) = started(&version, json!({}), "Fan");
+        let input = json!({});
+        let first = branch(
+            &run,
+            &activity,
+            0,
+            input.clone(),
+            ExecutionState::Terminated {
+                termination: Termination::inconsistent("the branch could not run"),
+            },
+        );
+        let second = branch(&run, &activity, 1, input, succeeded(json!("b")));
+        let deps = seeded_with_fibers(&version, &run, &frame, &activity, vec![first, second]).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let Object::Activity(activity) = &batch.events()[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(
+            terminated(activity),
+            &Termination::inconsistent("the branch could not run")
+        );
+    }
+
+    /// A stop on a Parallel reaches its branch frames first and holds the step in `Cancelling` until they
+    /// settle.
+    #[tokio::test]
+    async fn cancelling_a_parallel_asks_its_branch_frames_to_stop_first() {
+        let version = version("orders", PARALLEL_BRANCHES);
+        let (run, frame, mut activity) = started(&version, json!({}), "Fan");
+        let input = json!({});
+        let first = branch(&run, &activity, 0, input.clone(), ExecutionState::Running);
+        let second = branch(&run, &activity, 1, input, ExecutionState::Running);
+        activity.spec.stop = Some(StopCause::Cancel);
+        let deps = seeded_with_fibers(&version, &run, &frame, &activity, vec![first, second]).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            3,
+            "both marks and the step's state, one batch"
+        );
+        for event in &events[..2] {
+            let Object::Fiber(child) = &event.object else {
+                panic!("the marks come first");
+            };
+            assert_eq!(child.spec.stop, Some(StopCause::Cancel));
+        }
+        let Object::Activity(cancelling) = &events[2].object else {
+            panic!("the step's state follows");
+        };
+        assert_eq!(cancelling.status.state, ActivityState::Cancelling);
     }
 }

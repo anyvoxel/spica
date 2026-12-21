@@ -1530,4 +1530,125 @@ mod tests {
             "the step belongs to the child frame"
         );
     }
+
+    /// A child frame opened by a Parallel runs the branch its slot names, starting from the input the
+    /// state opened it with.
+    #[tokio::test]
+    async fn a_child_frame_activates_the_parallel_branch_its_slot_names() {
+        let definition = r#"{"StartAt":"Fan","States":{
+            "Fan":{"Type":"Parallel","Branches":[
+                {"StartAt":"A","States":{"A":{"Type":"Pass","End":true}}},
+                {"StartAt":"B","States":{"B":{"Type":"Pass","End":true}}}
+            ],"End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let run = execution(&version, json!({"order": "a"}));
+        let root = fiber(&run);
+        let fan = running_step(&root, "Fan");
+        let child = child_frame(&run, &fan, 1, json!({"order": "a"}));
+        let storage = Arc::new(InMemoryStorage::default());
+        let mut txn = storage.begin();
+        txn.create_flow_version(version.clone());
+        txn.create_execution(run.clone());
+        txn.create_fiber(root.clone());
+        txn.create_activity(fan.clone());
+        txn.create_fiber(child.clone());
+        txn.set_cursor(0);
+        txn.commit().await.expect("the write succeeds");
+        let deps = Deps::new(storage);
+
+        let batch = stage(&reconcile(&child), &deps).await;
+
+        let Object::Activity(activity) = &batch.events()[1].object else {
+            panic!("the step follows its pointer");
+        };
+        assert_eq!(
+            activity.spec.state, "B",
+            "the slot names the second branch's StartAt"
+        );
+        assert_eq!(
+            activity.spec.input,
+            json!({"order": "a"}),
+            "the branch starts from the input the state opened it with"
+        );
+        assert_eq!(
+            activity.meta.owner.as_ref(),
+            Some(&ObjectRef {
+                kind: ObjectKind::Fiber,
+                name: child.meta.name.clone(),
+                uid: child.meta.uid,
+            }),
+            "the step belongs to the child frame"
+        );
+    }
+
+    /// A branch frame whose slot is past the Parallel's branches cannot be resolved, so the frame is
+    /// terminated rather than run as some other branch.
+    #[tokio::test]
+    async fn a_child_frame_outside_the_parallel_branches_terminates_the_fiber() {
+        let definition = r#"{"StartAt":"Fan","States":{
+            "Fan":{"Type":"Parallel","Branches":[
+                {"StartAt":"A","States":{"A":{"Type":"Pass","End":true}}}
+            ],"End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let run = execution(&version, json!({}));
+        let root = fiber(&run);
+        let fan = running_step(&root, "Fan");
+        let child = child_frame(&run, &fan, 2, json!({}));
+        let storage = Arc::new(InMemoryStorage::default());
+        let mut txn = storage.begin();
+        txn.create_flow_version(version.clone());
+        txn.create_execution(run.clone());
+        txn.create_fiber(root.clone());
+        txn.create_activity(fan.clone());
+        txn.create_fiber(child.clone());
+        txn.set_cursor(0);
+        txn.commit().await.expect("the write succeeds");
+        let deps = Deps::new(storage);
+
+        let batch = stage(&reconcile(&child), &deps).await;
+
+        let Object::Fiber(updated) = &batch.events()[0].object else {
+            panic!("the entry carries the Fiber");
+        };
+        let ExecutionState::Terminated { termination } = &updated.status.state else {
+            panic!("the frame was terminated: {:?}", updated.status.state);
+        };
+        assert!(
+            termination.reason.contains("branch 2"),
+            "the reason names the slot: {}",
+            termination.reason
+        );
+    }
+
+    /// The frame a Map-or-Parallel step opened: owned by the step, carrying its slot.
+    fn child_frame(run: &Execution, step: &Activity, slot: u64, input: Value) -> Fiber {
+        let uid = ObjectUid::new(9 + slot);
+        Fiber {
+            meta: ObjectMeta::new(Fiber::child_key(&run.meta.name, &uid), uid, 100).with_owner(
+                ObjectRef {
+                    kind: ObjectKind::Activity,
+                    name: step.meta.name.clone(),
+                    uid: step.meta.uid,
+                },
+            ),
+            spec: FiberSpec {
+                execution: ObjectRef {
+                    kind: ObjectKind::Execution,
+                    name: run.meta.name.clone(),
+                    uid: run.meta.uid,
+                },
+                scope_path: format!("/root/{slot}"),
+                input: Some(input),
+                slot: Some(slot),
+                stop: None,
+            },
+            status: FiberStatus {
+                state: ExecutionState::Running,
+                current_activity: None,
+                variables: Map::new(),
+            },
+        }
+    }
 }

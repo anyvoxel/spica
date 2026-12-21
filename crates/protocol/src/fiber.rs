@@ -9,7 +9,6 @@ use crate::stop::StopCause;
 ///
 /// A run is not re-derived from its definition each time it wakes: the frame records which step it waits
 /// on (`current_activity`) and the scope that step reads (`variables`), so a wake-up reads only that step.
-// TODO(fiber): `Parallel` will open child frames the way `Map` does, one per branch.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fiber {
     pub meta: ObjectMeta,
