@@ -1,0 +1,273 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::object::{ObjectKey, ObjectKind, ObjectMeta, ObjectName, ObjectUid};
+use crate::stop::Termination;
+
+/// One unit of work a Task state handed to an external worker.
+///
+/// The row is the state's outbox: `spec` is the request, frozen when the state evaluated it, and `status`
+/// is what the worker and the engine have done with it. The state owns the row but never writes it; only
+/// the job's own reconciler moves the status, which is what keeps claims, settlements and stops
+/// serialized by one key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Job {
+    pub meta: ObjectMeta,
+    pub spec: JobSpec,
+    pub status: JobStatus,
+}
+
+/// What the Task state asked for: which pool serves the work, and with what payload.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobSpec {
+    /// The resource workers poll for — the ASL `Resource`, taken literally. It is part of the request,
+    /// not of the job's identity: a worker serves a pool of jobs, and any of them may claim this one.
+    pub resource: String,
+    /// The evaluated `Arguments`: the payload the worker receives. Frozen at creation so every claim
+    /// reads the same request, however late it happens.
+    pub arguments: Value,
+}
+
+/// Where the job has got to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobStatus {
+    pub state: JobState,
+}
+
+/// The job's lifecycle: claimable, claimed, and the outcomes a claim can settle as.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum JobState {
+    /// Created and waiting for a worker to claim it.
+    Pending,
+    /// Claimed by a worker, which may settle it until the lease runs out. The claim is the fence: only
+    /// the worker holding it, before its lease ends, can report an outcome.
+    Running { claim: JobClaim },
+    /// The worker handed back `output`.
+    Completed { output: Value },
+    /// The worker reported the job as failed; the Task state reads the error and cause.
+    Failed {
+        error: String,
+        cause: Option<String>,
+    },
+    /// The owning Activity's stop reached the job before a worker settled it.
+    Cancelled,
+    /// The engine stopped the job; the termination is what the state's owner reads.
+    Terminated { termination: Termination },
+}
+
+/// One worker's hold on a job.
+///
+/// The holder and the lease's end are the whole fence: a settlement is accepted only while the job is
+/// `Running` under the same worker and before `lease_until`. An expired claim is released rather than
+/// settled, so a worker that stopped reporting does not leave the work claimed forever.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobClaim {
+    /// The worker that claimed the job — a pool label, not an engine identity.
+    pub worker: String,
+    /// The Unix second the hold ends. The job becomes claimable again once it passes unsettled.
+    pub lease_until: i64,
+}
+
+impl JobState {
+    /// A terminal job records an outcome and never moves again.
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Completed { .. }
+                | Self::Failed { .. }
+                | Self::Cancelled
+                | Self::Terminated { .. }
+        )
+    }
+}
+
+impl Job {
+    /// The address of one job a Task state created for `execution`: `{execution}.{uid}`.
+    ///
+    /// The same derivation as an Activity's, so every object of a run stays contiguous in address order,
+    /// and the uid keeps two jobs of one run distinct.
+    pub fn key(execution: &ObjectName, uid: &ObjectUid) -> ObjectKey {
+        ObjectKey::new(
+            ObjectKind::Job,
+            ObjectName::derived(format!("{execution}.{uid}")),
+        )
+    }
+
+    /// A worker took the job until `lease_until`.
+    pub fn enter_running(&mut self, claim: JobClaim, now: i64) {
+        self.enter(JobState::Running { claim }, now);
+    }
+
+    /// The job is claimable again: its lease ran out unsettled, or — once retry exists — a failed
+    /// attempt is re-armed on the same row.
+    pub fn enter_pending(&mut self, now: i64) {
+        self.enter(JobState::Pending, now);
+    }
+
+    /// The worker handed `output` back.
+    pub fn enter_completed(&mut self, output: Value, now: i64) {
+        self.enter(JobState::Completed { output }, now);
+    }
+
+    /// The worker reported the job as failed.
+    pub fn enter_failed(&mut self, error: String, cause: Option<String>, now: i64) {
+        self.enter(JobState::Failed { error, cause }, now);
+    }
+
+    /// The owning Activity's stop reached the job before it was settled.
+    pub fn enter_cancelled(&mut self, now: i64) {
+        self.enter(JobState::Cancelled, now);
+    }
+
+    /// The engine stopped the job and the termination is its outcome.
+    pub fn enter_terminated(&mut self, termination: Termination, now: i64) {
+        self.enter(JobState::Terminated { termination }, now);
+    }
+
+    /// The one place a job moves: generation and updated_at travel with the status, so no reader is
+    /// left seeing a changed state on a revision that did not move.
+    fn enter(&mut self, state: JobState, now: i64) {
+        self.status.state = state;
+        self.meta.generation += 1;
+        self.meta.updated_at = now;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::stop::Termination;
+
+    fn pending_job() -> Job {
+        let uid = ObjectUid::new(7);
+        Job {
+            meta: ObjectMeta::new(
+                Job::key(
+                    &ObjectName::new("run-1").expect("the fixture name is valid"),
+                    &uid,
+                ),
+                uid,
+                100,
+            ),
+            spec: JobSpec {
+                resource: "arn:aws:states:::lambda:invoke".to_string(),
+                arguments: json!({"order": "a"}),
+            },
+            status: JobStatus {
+                state: JobState::Pending,
+            },
+        }
+    }
+
+    /// A claim is the fence and it round-trips with the lease that ends it.
+    #[test]
+    fn a_running_job_round_trips_with_its_claim() {
+        let status = JobStatus {
+            state: JobState::Running {
+                claim: JobClaim {
+                    worker: "workers-a".to_string(),
+                    lease_until: 160,
+                },
+            },
+        };
+
+        let encoded = serde_json::to_value(&status).expect("the status encodes");
+        assert_eq!(
+            encoded,
+            json!({
+                "state": {
+                    "state": "running",
+                    "claim": {"worker": "workers-a", "lease_until": 160},
+                }
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<JobStatus>(encoded).expect("the status decodes"),
+            status
+        );
+    }
+
+    /// A failure carries both the error a catcher would match and the cause it would report.
+    #[test]
+    fn a_failed_job_round_trips_with_its_cause() {
+        let status = JobStatus {
+            state: JobState::Failed {
+                error: "States.TaskFailed".to_string(),
+                cause: Some("the lambda timed out".to_string()),
+            },
+        };
+
+        let encoded = serde_json::to_value(&status).expect("the status encodes");
+        assert_eq!(
+            encoded,
+            json!({
+                "state": {
+                    "state": "failed",
+                    "error": "States.TaskFailed",
+                    "cause": "the lambda timed out",
+                }
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<JobStatus>(encoded).expect("the status decodes"),
+            status
+        );
+    }
+
+    /// Only the outcomes are terminal; a pending or claimed job still has work.
+    #[test]
+    fn only_settled_jobs_are_terminal() {
+        let pending = JobState::Pending;
+        let running = JobState::Running {
+            claim: JobClaim {
+                worker: "workers-a".to_string(),
+                lease_until: 160,
+            },
+        };
+        let completed = JobState::Completed {
+            output: json!(null),
+        };
+        let cancelled = JobState::Cancelled;
+
+        assert!(!pending.is_terminal());
+        assert!(!running.is_terminal());
+        assert!(completed.is_terminal());
+        assert!(cancelled.is_terminal());
+        assert!(
+            JobState::Terminated {
+                termination: Termination::inconsistent("the definition is not runnable")
+            }
+            .is_terminal()
+        );
+    }
+
+    /// A job's address starts with its run's name, and a moving status moves the revision with it.
+    #[test]
+    fn transitions_move_the_generation_and_keep_the_address() {
+        let mut job = pending_job();
+        let key = job.meta.key();
+        assert_eq!(
+            key.to_string(),
+            "default/default/Job/run-1.7",
+            "the name is the run's name plus the uid"
+        );
+
+        job.enter_running(
+            JobClaim {
+                worker: "workers-a".to_string(),
+                lease_until: 120,
+            },
+            101,
+        );
+        assert_eq!(job.meta.generation, 2);
+        assert_eq!(job.meta.updated_at, 101);
+        assert_eq!(job.meta.key(), key, "a transition moves no address");
+
+        job.enter_pending(102);
+        assert_eq!(job.meta.generation, 3);
+        assert_eq!(job.status.state, JobState::Pending);
+    }
+}

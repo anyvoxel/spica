@@ -45,7 +45,7 @@ impl TaskDispatcher for ExecutionTaskDispatcher {
                 }
             }
             // A step belongs to the frame that activated it, not to the run.
-            Object::Activity(_) | Object::Flow(_) | Object::FlowVersion(_) => {}
+            Object::Activity(_) | Object::Job(_) | Object::Flow(_) | Object::FlowVersion(_) => {}
         }
     }
 
@@ -84,7 +84,13 @@ impl TaskDispatcher for ExecutionTaskDispatcher {
             // Another kind's request is not this dispatcher's to answer.
             Request::CreateFlow { .. }
             | Request::PublishFlowVersion { .. }
-            | Request::WakeActivity { .. } => false,
+            | Request::WakeActivity { .. }
+            | Request::ClaimJob { .. }
+            | Request::CompleteJob { .. }
+            | Request::FailJob { .. }
+            | Request::WakeJob { .. }
+            | Request::StopObject { .. }
+            | Request::DeleteObject { .. } => false,
         }
     }
 }

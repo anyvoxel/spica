@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use spica_protocol::{Execution, Flow, FlowVersion, ObjectKey, ObjectName};
+use spica_protocol::{Execution, Flow, FlowVersion, Job, ObjectKey, ObjectName, StopCause};
 
 use crate::error::ExecutionError;
 use crate::runtime::Reply;
@@ -64,6 +64,48 @@ pub enum Request {
     /// A waiting Activity's deadline has passed; the timer asks for it to be reconciled again. The timer is
     /// the only sender, so there is no caller to answer.
     WakeActivity { activity: ObjectKey },
+
+    /// Ask for the Job at `job` to be claimed by `worker` for `lease_seconds`. The answer is the row carrying
+    /// the claim: a claim only names a holder and a deadline, and settling the job afterwards is what says it
+    /// ran-only-once. A job already held under a live lease, or already settled, is refused.
+    ClaimJob {
+        job: ObjectKey,
+        worker: String,
+        lease_seconds: i64,
+        reply: Reply<Job>,
+    },
+
+    /// Report the outcome of a claimed Job. The answer is the settled row: a completion only lands while the
+    /// claim still holds — same worker, lease not run out — so a worker that lost its lease cannot overwrite
+    /// the outcome of the one that took the work over.
+    CompleteJob {
+        job: ObjectKey,
+        worker: String,
+        output: Value,
+        reply: Reply<Job>,
+    },
+
+    /// Report the Job at `job` as failed by `worker`, under the same claim fence as a completion.
+    FailJob {
+        job: ObjectKey,
+        worker: String,
+        error: String,
+        cause: Option<String>,
+        reply: Reply<Job>,
+    },
+
+    /// A claimed Job's lease has run out; the timer asks for it to be reconciled again so the job can be
+    /// released back to `Pending`. The timer is the only sender, so there is no caller to answer.
+    WakeJob { job: ObjectKey },
+
+    /// A frame or step asks for the object at `key` to stop. The intent is not durable by itself: the object's
+    /// own reconciler records the stop, so a crash before it does is replayed by the parent looking again and
+    /// asking again.
+    StopObject { key: ObjectKey, cause: StopCause },
+
+    /// A parent asks for the object at `key` to be deleted. Like [`StopObject`](Request::StopObject), the
+    /// mark is written by the object's own reconciler, from an intent the parent re-derives on every look.
+    DeleteObject { key: ObjectKey },
 }
 
 impl Request {
@@ -76,7 +118,13 @@ impl Request {
             Self::CreateExecution { reply, .. } => reply.reject(error),
             Self::DeleteExecution { reply, .. } => reply.reject(error),
             Self::CancelExecution { reply, .. } => reply.reject(error),
-            Self::WakeActivity { .. } => {}
+            Self::ClaimJob { reply, .. } => reply.reject(error),
+            Self::CompleteJob { reply, .. } => reply.reject(error),
+            Self::FailJob { reply, .. } => reply.reject(error),
+            Self::WakeActivity { .. }
+            | Self::WakeJob { .. }
+            | Self::StopObject { .. }
+            | Self::DeleteObject { .. } => {}
         }
     }
 }

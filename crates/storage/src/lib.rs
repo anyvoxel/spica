@@ -7,7 +7,7 @@
 use async_trait::async_trait;
 
 use spica_protocol::{
-    Activity, Batch, Execution, ExecutionError, Fiber, Flow, FlowVersion, ObjectKey,
+    Activity, Batch, Execution, ExecutionError, Fiber, Flow, FlowVersion, Job, ObjectKey,
 };
 
 /// The projection: object rows folded from the log. It is a cache and never the authority (§5.1), so
@@ -41,6 +41,11 @@ pub trait Storage: Send + Sync {
 
     /// Every Activity row.
     async fn list_activities(&self) -> Result<Vec<Activity>, ExecutionError>;
+
+    async fn get_job(&self, key: &ObjectKey) -> Result<Option<Job>, ExecutionError>;
+
+    /// Every Job row.
+    async fn list_jobs(&self) -> Result<Vec<Job>, ExecutionError>;
 
     /// The last log position folded into these rows. Positions count from 1, so 0 means nothing has been
     /// folded yet.
@@ -130,6 +135,15 @@ pub trait Txn: Send {
     /// Stage the removal of an Activity.
     fn delete_activity(&mut self, activity: Activity);
 
+    /// Stage a Job that did not exist.
+    fn create_job(&mut self, job: Job);
+
+    /// Stage a change to a Job that exists.
+    fn update_job(&mut self, job: Job);
+
+    /// Stage the removal of a Job.
+    fn delete_job(&mut self, job: Job);
+
     /// Read a Flow: what this transaction has staged, or else what is already committed. Seeing its own
     /// writes is what lets a reconcile decide a step, stage it, and keep deciding on top of it.
     async fn get_flow(&self, key: &ObjectKey) -> Result<Option<Flow>, ExecutionError>;
@@ -150,6 +164,9 @@ pub trait Txn: Send {
     /// Read an Activity the same way.
     async fn get_activity(&self, key: &ObjectKey) -> Result<Option<Activity>, ExecutionError>;
 
+    /// Read a Job the same way.
+    async fn get_job(&self, key: &ObjectKey) -> Result<Option<Job>, ExecutionError>;
+
     /// Every Activity this transaction can see: what is committed, with its staged writes applied — a staged
     /// removal hides a row, a staged create or update replaces one. Listing by an attribute of the row (its
     /// owner, say) is how a reconcile finds the objects it owns, since objects are addressed by their own
@@ -160,6 +177,10 @@ pub trait Txn: Send {
     /// to find the item frames it owns, since a child frame is addressed by its own name rather than by its
     /// owner's.
     async fn list_fibers(&self) -> Result<Vec<Fiber>, ExecutionError>;
+
+    /// Every Job this transaction can see, with its staged writes applied like the Activities': the Task
+    /// state lists them to find the one job it owns.
+    async fn list_jobs(&self) -> Result<Vec<Job>, ExecutionError>;
 
     /// Leave the projection at `position` when this batch commits: the counterpart of [`Storage::cursor`],
     /// since the cursor has to move with the rows it describes. Committing the rows without it would leave

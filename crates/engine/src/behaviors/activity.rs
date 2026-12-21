@@ -2,8 +2,8 @@ use async_trait::async_trait;
 use tracing::{debug, info};
 
 use spica_protocol::{
-    Activity, ActivityState, ChangeKind, Event, Fiber, Object, ObjectKey, ObjectKind, ObjectRef,
-    StopCause, Termination,
+    Activity, ActivityState, ChangeKind, Event, Fiber, Job, Object, ObjectKey, ObjectKind,
+    ObjectRef, StopCause, Termination,
 };
 
 use super::machine::{self, MachineError};
@@ -45,6 +45,17 @@ impl TaskDispatcher for ActivityTaskDispatcher {
                 }
             }
             Object::Flow(_) | Object::FlowVersion(_) | Object::Execution(_) => {}
+            // A step that handed work to a worker reads the Job's outcome from there, so the Job's changes
+            // are what wake it — a settlement, a release, and its removal alike.
+            Object::Job(job) => {
+                if let Some(owner) = &job.meta.owner
+                    && owner.kind == ObjectKind::Activity
+                {
+                    queue.enqueue(Box::new(ActivityReconciler {
+                        key: ObjectKey::new(ObjectKind::Activity, owner.name.clone()),
+                    }));
+                }
+            }
         }
     }
 
@@ -60,7 +71,13 @@ impl TaskDispatcher for ActivityTaskDispatcher {
             | Request::PublishFlowVersion { .. }
             | Request::CreateExecution { .. }
             | Request::DeleteExecution { .. }
-            | Request::CancelExecution { .. } => false,
+            | Request::CancelExecution { .. }
+            | Request::ClaimJob { .. }
+            | Request::CompleteJob { .. }
+            | Request::FailJob { .. }
+            | Request::WakeJob { .. }
+            | Request::StopObject { .. }
+            | Request::DeleteObject { .. } => false,
         }
     }
 }
@@ -161,15 +178,17 @@ impl Task for ActivityReconciler {
 }
 
 impl ActivityReconciler {
-    /// Converge a marked step towards deletion: mark every frame it owns, and remove the step itself once
-    /// none are left. A child's own reconcile removes it, and its removal wakes this step to look again.
+    /// Converge a marked step towards deletion: mark every frame it owns and ask every job it owns to be
+    /// removed, then remove the step itself once none are left. A child's own reconcile removes it, and its
+    /// removal wakes this step to look again.
     async fn reconcile_deletion(
         &self,
         ctx: &mut ReconcileCtx,
         activity: Activity,
     ) -> Result<(), ExecutionError> {
         let children = owned_fibers(ctx, &activity).await?;
-        if children.is_empty() {
+        let jobs = owned_jobs(ctx, &activity).await?;
+        if children.is_empty() && jobs.is_empty() {
             info!(activity = %self.key, "an activity was removed");
             ctx.txn().delete_activity(activity);
             return Ok(());
@@ -185,6 +204,14 @@ impl ActivityReconciler {
             child.meta.updated_at = now;
             info!(activity = %self.key, fiber = %child.meta.key(), "marked an owned frame for deletion");
             ctx.txn().update_fiber(child);
+        }
+        // A job is a leaf, so it removes itself in one entry rather than waiting on a mark of its own; asking
+        // again on the next look is how this step learns the removal has not landed yet.
+        for job in jobs {
+            info!(activity = %self.key, job = %job.meta.key(), "asked a job to be removed");
+            ctx.send_request(Request::DeleteObject {
+                key: job.meta.key(),
+            });
         }
         Ok(())
     }
@@ -211,9 +238,10 @@ fn stop_cause(activity: &Activity) -> Option<StopCause> {
 /// settles it. The two are separate entries so a crash between them replays the half that is missing, and
 /// so a step with work of its own has somewhere to wait for that work to stop.
 ///
-/// The work a step has in flight is the frames it opened, one per Map item. Like a frame's own stop, the
-/// step never writes a child's end: it records the cause on the child's `spec`, the child's reconcile
-/// settles it, and the child's change wakes this task to look again.
+/// The work a step has in flight is the frames it opened, one per Map item, and the Job a Task state handed
+/// to a worker. Like a frame's own stop, the step never writes a child's end: it records the cause on a
+/// frame's `spec`, and asks a job's own reconciler to stop it with `StopObject` — the job's key is the only
+/// place its row is written. The child's reconcile settles it, and the child's change wakes this task.
 async fn reconcile_stop(
     ctx: &mut ReconcileCtx,
     mut activity: Activity,
@@ -239,6 +267,17 @@ async fn reconcile_stop(
         child.meta.updated_at = now;
         info!(activity = %activity.meta.key(), fiber = %child.meta.key(), "asked an item frame to stop");
         ctx.txn().update_fiber(child);
+    }
+    for job in owned_jobs(ctx, &activity).await? {
+        if job.status.state.is_terminal() {
+            continue;
+        }
+        moving = true;
+        info!(activity = %activity.meta.key(), job = %job.meta.key(), ?cause, "asked a job to stop");
+        ctx.send_request(Request::StopObject {
+            key: job.meta.key(),
+            cause: cause.clone(),
+        });
     }
     // A child that settled under the cause is the event that wakes this task, so the step keeps its
     // stopping state until none is left.
@@ -272,9 +311,10 @@ async fn reconcile_stop(
 
 /// Decide the step cannot go on and record its end.
 ///
-/// A step with no frames of its own — every state but a Map, and a Map that failed before opening any —
-/// settles in one entry. A step that owns frames records the verdict in `Terminating` first: the stop it
-/// implies is carried out by the next look, which marks every frame still moving and settles once none is.
+/// A step with no children of its own — every state but a Map, and a Map that failed before opening any —
+/// settles in one entry. A step that owns frames or a job records the verdict in `Terminating` first: the
+/// stop it implies is carried out by the next look, which stops every child still moving and settles once
+/// none is.
 pub(super) async fn terminate_activity(
     ctx: &mut ReconcileCtx,
     mut activity: Activity,
@@ -284,7 +324,11 @@ pub(super) async fn terminate_activity(
     let moving = owned_fibers(ctx, &activity)
         .await?
         .iter()
-        .any(|child| !child.status.state.is_terminal());
+        .any(|child| !child.status.state.is_terminal())
+        || owned_jobs(ctx, &activity)
+            .await?
+            .iter()
+            .any(|job| !job.status.state.is_terminal());
     if moving {
         activity.enter_terminating(termination, ctx.now());
     } else {
@@ -314,6 +358,26 @@ pub(super) async fn owned_fibers(
         .collect())
 }
 
+/// Every Job this step created, addressed by the step's own reference so a recreated step's jobs are not
+/// taken for this one's.
+pub(super) async fn owned_jobs(
+    ctx: &mut ReconcileCtx,
+    activity: &Activity,
+) -> Result<Vec<Job>, ExecutionError> {
+    let owner = ObjectRef {
+        kind: ObjectKind::Activity,
+        name: activity.meta.name.clone(),
+        uid: activity.meta.uid,
+    };
+    Ok(ctx
+        .txn()
+        .list_jobs()
+        .await?
+        .into_iter()
+        .filter(|job| job.meta.owner.as_ref() == Some(&owner))
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -334,8 +398,8 @@ mod tests {
     use spica_protocol::{
         Activity, ActivitySpec, ActivityState, ActivityStatus, Batch, ChangeKind, Completion,
         Continuation, Ending, Execution, ExecutionSpec, ExecutionState, ExecutionStatus, Fiber,
-        FiberSpec, FiberStatus, FlowVersion, ObjectKind, ObjectMeta, ObjectName, ObjectRef,
-        ObjectUid, Termination,
+        FiberSpec, FiberStatus, FlowVersion, Job as JobRow, JobSpec, JobState, JobStatus,
+        ObjectKind, ObjectMeta, ObjectName, ObjectRef, ObjectUid, Termination, TerminationCode,
     };
     use spica_storage::Storage;
     use spica_storage_memory::InMemoryStorage;
@@ -394,6 +458,12 @@ mod tests {
             ],
             "End":true}
     }}"#;
+
+    /// A Task that hands its request to the worker pool and ends the run once the job settles.
+    const TASK_END: &str = r#"{"StartAt":"Work","States":{"Work":{"Type":"Task","Resource":"take-orders","End":true}}}"#;
+
+    /// A Task that must settle within 30 seconds of being activated.
+    const TASK_TIMEOUT: &str = r#"{"StartAt":"Work","States":{"Work":{"Type":"Task","Resource":"take-orders","TimeoutSeconds":30,"End":true}}}"#;
 
     async fn stage(task: &dyn Task, deps: &Deps) -> Batch {
         stage_with_effects(task, deps).await.0
@@ -627,6 +697,63 @@ mod tests {
         (deps, fixed)
     }
 
+    /// A job the step created, owned by it and offering a worker pool.
+    fn job(activity: &Activity, uid: u64, state: JobState) -> JobRow {
+        let uid = ObjectUid::new(uid);
+        JobRow {
+            meta: ObjectMeta::new(JobRow::key(&name("run-1"), &uid), uid, 100).with_owner(
+                ObjectRef {
+                    kind: ObjectKind::Activity,
+                    name: activity.meta.name.clone(),
+                    uid: activity.meta.uid,
+                },
+            ),
+            spec: JobSpec {
+                resource: "take-orders".to_string(),
+                arguments: json!({"order": "a"}),
+            },
+            status: JobStatus { state },
+        }
+    }
+
+    /// A projection holding the version, the run, its frame, the Activity to advance and the jobs it owns.
+    async fn seeded_with_jobs(
+        version: &FlowVersion,
+        execution: &Execution,
+        frame: &Fiber,
+        activity: &Activity,
+        jobs: Vec<JobRow>,
+    ) -> Deps {
+        let storage = Arc::new(InMemoryStorage::default());
+        let mut txn = storage.begin();
+        txn.create_flow_version(version.clone());
+        txn.create_execution(execution.clone());
+        txn.create_fiber(frame.clone());
+        txn.create_activity(activity.clone());
+        for job in jobs {
+            txn.create_job(job);
+        }
+        txn.set_cursor(0);
+        txn.commit().await.expect("the write succeeds");
+        Deps::new(storage)
+    }
+
+    async fn seeded_with_jobs_at(
+        version: &FlowVersion,
+        execution: &Execution,
+        frame: &Fiber,
+        activity: &Activity,
+        jobs: Vec<JobRow>,
+        now: i64,
+    ) -> (Deps, Arc<FixedClock>) {
+        let mut deps = seeded_with_jobs(version, execution, frame, activity, jobs).await;
+        let fixed = Arc::new(FixedClock(AtomicI64::new(now)));
+        let clock: Arc<dyn Clock> = fixed.clone();
+        deps.clock = Arc::clone(&clock);
+        deps.timer = Arc::new(Timer::new(clock));
+        (deps, fixed)
+    }
+
     fn reconcile(key: ObjectKey) -> ActivityReconciler {
         ActivityReconciler { key }
     }
@@ -711,28 +838,6 @@ mod tests {
             panic!("the entry carries the Activity");
         };
         assert_eq!(completed(activity).0, &json!({"order": "a"}));
-    }
-
-    /// A state the engine cannot run terminates the Activity with a reason naming it, so the failure reaches
-    /// the caller through the run rather than through a hung activity.
-    #[tokio::test]
-    async fn a_state_that_is_not_a_pass_terminates_the_activity() {
-        let definition =
-            r#"{"StartAt":"Work","States":{"Work":{"Type":"Task","Resource":"arn","End":true}}}"#;
-        let version = version("orders", definition);
-        let (run, frame, activity) = started(&version, json!({}), "Work");
-        let deps = seeded(&version, &run, &frame, &activity).await;
-
-        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
-
-        let Object::Activity(activity) = &batch.events()[0].object else {
-            panic!("the entry carries the Activity");
-        };
-        let reason = &terminated(activity).reason;
-        assert!(
-            reason.contains("Task"),
-            "the reason names the type: {reason}"
-        );
     }
 
     /// A Wait whose deadline is still ahead records when it can continue, and writes nothing else until
@@ -2292,5 +2397,323 @@ mod tests {
             panic!("the step's state follows");
         };
         assert_eq!(cancelling.status.state, ActivityState::Cancelling);
+    }
+
+    /// A Task state freezes its request into a Job, owned by the step, that a worker can find.
+    #[tokio::test]
+    async fn a_task_state_hands_its_work_to_a_job() {
+        let version = version("orders", TASK_END);
+        let (run, frame, activity) = started(&version, json!({"order": "a"}), "Work");
+        let (deps, _clock) = seeded_at(&version, &run, &frame, &activity, 100).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "creating the job is one entry");
+        assert_eq!(events[0].kind, ChangeKind::Created);
+        let Object::Job(job) = &events[0].object else {
+            panic!("the entry carries the Job");
+        };
+        assert_eq!(job.status.state, JobState::Pending);
+        assert_eq!(job.spec.resource, "take-orders");
+        assert_eq!(job.spec.arguments, json!({"order": "a"}));
+        let owner = job.meta.owner.as_ref().expect("the job names its step");
+        assert_eq!(owner.kind, ObjectKind::Activity);
+        assert_eq!(owner.name, activity.meta.name);
+        assert_eq!(owner.uid, activity.meta.uid);
+    }
+
+    /// `Arguments` are evaluated when the job is created, so a worker receives the request already shaped.
+    #[tokio::test]
+    async fn task_arguments_shape_the_job() {
+        let definition = r#"{"StartAt":"Work","States":{"Work":{"Type":"Task",
+            "Resource":"take-orders",
+            "Arguments":{"order":"{% $states.input.order & \"-arg\" %}"},
+            "End":true}}}"#;
+        let version = version("orders", definition);
+        let (run, frame, activity) = started(&version, json!({"order": "a"}), "Work");
+        let deps = seeded(&version, &run, &frame, &activity).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let Object::Job(job) = &batch.events()[0].object else {
+            panic!("the entry carries the Job");
+        };
+        assert_eq!(job.spec.arguments, json!({"order": "a-arg"}));
+    }
+
+    /// A `TimeoutSeconds` records when the step must settle, so a job no worker claims still ends it.
+    #[tokio::test]
+    async fn a_task_with_a_timeout_records_when_it_must_settle() {
+        let version = version("orders", TASK_TIMEOUT);
+        let (run, frame, activity) = started(&version, json!({}), "Work");
+        let (deps, _clock) = seeded_at(&version, &run, &frame, &activity, 100).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            2,
+            "the job and the step's deadline, one batch"
+        );
+        assert_eq!(events[1].kind, ChangeKind::Modified);
+        let Object::Activity(activity) = &events[1].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(activity.status.wait_until, Some(130));
+        assert_eq!(activity.status.state, ActivityState::Running);
+    }
+
+    /// A Task whose job is still with a worker writes nothing and hands its deadline to the timer.
+    #[tokio::test]
+    async fn a_task_waits_for_its_job() {
+        let version = version("orders", TASK_TIMEOUT);
+        let (run, frame, mut activity) = started(&version, json!({}), "Work");
+        activity.status.wait_until = Some(130);
+        let job = job(&activity, 6, JobState::Pending);
+        let (mut deps, clock) =
+            seeded_with_jobs_at(&version, &run, &frame, &activity, vec![job], 100).await;
+        let (sender, mut requests) = mpsc::unbounded_channel();
+        deps.request_sender = Some(sender);
+        let (stop, stopping) = watch::channel(false);
+        let timer = Arc::clone(&deps.timer);
+        let running = tokio::spawn(timer.run(stopping));
+
+        let (batch, side_effects) =
+            stage_with_effects(&reconcile(activity.meta.key()), &deps).await;
+        assert!(batch.events().is_empty(), "a waiting step writes nothing");
+        side_effects.flush();
+
+        let key = activity.meta.key();
+        clock.0.store(130, Ordering::SeqCst);
+        let request = tokio::time::timeout(Duration::from_secs(1), requests.recv())
+            .await
+            .expect("the timer wakes in time")
+            .expect("the request channel stays open");
+        assert!(
+            matches!(request, Request::WakeActivity { activity } if activity == key),
+            "the due wake names the waiting step"
+        );
+
+        let _ = stop.send(true);
+        running.await.expect("the timer loop stops cleanly");
+    }
+
+    /// A completed job's result is the step's output when the state declares no `Output`.
+    #[tokio::test]
+    async fn a_completed_job_ends_the_step_with_its_result() {
+        let version = version("orders", TASK_END);
+        let (run, frame, activity) = started(&version, json!({}), "Work");
+        let job = job(
+            &activity,
+            6,
+            JobState::Completed {
+                output: json!({"total": 3}),
+            },
+        );
+        let deps = seeded_with_jobs(&version, &run, &frame, &activity, vec![job]).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "settling the step is one entry");
+        let Object::Activity(activity) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(completed(activity).0, &json!({"total": 3}));
+        assert_eq!(completed(activity).1, &Continuation::End(Ending::Succeed));
+    }
+
+    /// A Task's `Output` and `Assign` read the job's result as `$states.result`.
+    #[tokio::test]
+    async fn task_output_and_assign_read_the_result() {
+        let definition = r#"{"StartAt":"Work","States":{"Work":{"Type":"Task",
+            "Resource":"take-orders",
+            "Output":{"total":"{% $states.result.total %}"},
+            "Assign":{"receipt":"{% $states.result.total & \"-receipt\" %}"},
+            "End":true}}}"#;
+        let version = version("orders", definition);
+        let (run, frame, activity) = started(&version, json!({"order": "a"}), "Work");
+        let job = job(
+            &activity,
+            6,
+            JobState::Completed {
+                output: json!({"total": 3}),
+            },
+        );
+        let deps = seeded_with_jobs(&version, &run, &frame, &activity, vec![job]).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let Object::Activity(activity) = &batch.events()[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(completed(activity).0, &json!({"total": 3.0}));
+        let assigned = completed(activity).2.as_ref().expect("the assign recorded");
+        assert_eq!(assigned["receipt"], json!("3-receipt"));
+    }
+
+    /// A failed job ends the step as a failure carrying the worker's verdict.
+    #[tokio::test]
+    async fn a_failed_job_ends_the_step_as_a_failure() {
+        let version = version("orders", TASK_END);
+        let (run, frame, activity) = started(&version, json!({}), "Work");
+        let job = job(
+            &activity,
+            6,
+            JobState::Failed {
+                error: "States.TaskFailed".to_string(),
+                cause: Some("the order was rejected".to_string()),
+            },
+        );
+        let deps = seeded_with_jobs(&version, &run, &frame, &activity, vec![job]).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let Object::Activity(activity) = &batch.events()[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        let (error, cause) = failing_end(activity);
+        assert_eq!(error.as_deref(), Some("States.TaskFailed"));
+        assert_eq!(cause.as_deref(), Some("the order was rejected"));
+    }
+
+    /// A task that ran past its deadline ends as `States.Timeout` and asks the job to stop: a worker may
+    /// still be running it.
+    #[tokio::test]
+    async fn a_task_that_ran_past_its_deadline_times_out() {
+        let version = version("orders", TASK_TIMEOUT);
+        let (run, frame, mut activity) = started(&version, json!({}), "Work");
+        activity.status.wait_until = Some(100);
+        let job = job(&activity, 6, JobState::Pending);
+        let (mut deps, _clock) =
+            seeded_with_jobs_at(&version, &run, &frame, &activity, vec![job.clone()], 100).await;
+        let (sender, mut requests) = mpsc::unbounded_channel();
+        deps.request_sender = Some(sender);
+
+        let (batch, side_effects) =
+            stage_with_effects(&reconcile(activity.meta.key()), &deps).await;
+        side_effects.flush();
+
+        let Object::Activity(activity) = &batch.events()[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        let (error, cause) = failing_end(activity);
+        assert_eq!(error.as_deref(), Some("States.Timeout"));
+        assert!(
+            cause.as_deref().is_some_and(|cause| cause.contains("100")),
+            "the cause names the deadline"
+        );
+        let request = requests.try_recv().expect("the job is asked to stop");
+        let Request::StopObject { key, cause } = request else {
+            panic!("the request stops the job: {request:?}");
+        };
+        assert_eq!(key, job.meta.key());
+        let StopCause::Terminate(termination) = cause else {
+            panic!("the stop terminates the job");
+        };
+        assert_eq!(termination.code, TerminationCode::Timeout);
+    }
+
+    /// A job cancelled without the step being stopped is an inconsistency: the step cannot read an outcome
+    /// nobody asked for.
+    #[tokio::test]
+    async fn a_job_cancelled_under_a_running_task_terminates_the_step() {
+        let version = version("orders", TASK_END);
+        let (run, frame, activity) = started(&version, json!({}), "Work");
+        let job = job(&activity, 6, JobState::Cancelled);
+        let deps = seeded_with_jobs(&version, &run, &frame, &activity, vec![job]).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let Object::Activity(activity) = &batch.events()[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        let reason = &terminated(activity).reason;
+        assert!(
+            reason.contains("cancelled"),
+            "the reason says what happened: {reason}"
+        );
+    }
+
+    /// A terminated job terminates the step with the same verdict.
+    #[tokio::test]
+    async fn a_terminated_job_terminates_the_step() {
+        let version = version("orders", TASK_END);
+        let (run, frame, activity) = started(&version, json!({}), "Work");
+        let termination = Termination::inconsistent("the job could not run");
+        let job = job(
+            &activity,
+            6,
+            JobState::Terminated {
+                termination: termination.clone(),
+            },
+        );
+        let deps = seeded_with_jobs(&version, &run, &frame, &activity, vec![job]).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let Object::Activity(activity) = &batch.events()[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(terminated(activity), &termination);
+    }
+
+    /// A stop on a Task reaches the Job it handed work to and holds the step in `Cancelling` until the job
+    /// settles.
+    #[tokio::test]
+    async fn cancelling_a_task_asks_its_job_to_stop() {
+        let version = version("orders", TASK_END);
+        let (run, frame, mut activity) = started(&version, json!({}), "Work");
+        activity.spec.stop = Some(StopCause::Cancel);
+        let job = job(&activity, 6, JobState::Pending);
+        let (mut deps, _clock) =
+            seeded_with_jobs_at(&version, &run, &frame, &activity, vec![job.clone()], 100).await;
+        let (sender, mut requests) = mpsc::unbounded_channel();
+        deps.request_sender = Some(sender);
+
+        let (batch, side_effects) =
+            stage_with_effects(&reconcile(activity.meta.key()), &deps).await;
+        side_effects.flush();
+
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "the step's own state is the only entry");
+        let Object::Activity(activity) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(activity.status.state, ActivityState::Cancelling);
+        let request = requests.try_recv().expect("the job is asked to stop");
+        assert!(
+            matches!(request, Request::StopObject { key, cause: StopCause::Cancel } if key == job.meta.key()),
+            "the stop names the job"
+        );
+    }
+
+    /// A marked Task waits for the Job it created to be removed before removing itself.
+    #[tokio::test]
+    async fn a_marked_task_asks_its_job_to_be_removed() {
+        let version = version("orders", TASK_END);
+        let (run, frame, mut activity) = started(&version, json!({}), "Work");
+        activity.meta.deletion_timestamp = Some(100);
+        let job = job(&activity, 6, JobState::Pending);
+        let (mut deps, _clock) =
+            seeded_with_jobs_at(&version, &run, &frame, &activity, vec![job.clone()], 100).await;
+        let (sender, mut requests) = mpsc::unbounded_channel();
+        deps.request_sender = Some(sender);
+
+        let (batch, side_effects) =
+            stage_with_effects(&reconcile(activity.meta.key()), &deps).await;
+        side_effects.flush();
+
+        assert!(
+            batch.events().is_empty(),
+            "the step stays until its job is gone"
+        );
+        let request = requests.try_recv().expect("the job is asked to leave");
+        assert!(
+            matches!(request, Request::DeleteObject { key } if key == job.meta.key()),
+            "the request names the job"
+        );
     }
 }

@@ -48,7 +48,13 @@ impl TaskDispatcher for FlowTaskDispatcher {
             Request::CreateExecution { .. }
             | Request::DeleteExecution { .. }
             | Request::CancelExecution { .. }
-            | Request::WakeActivity { .. } => false,
+            | Request::WakeActivity { .. }
+            | Request::ClaimJob { .. }
+            | Request::CompleteJob { .. }
+            | Request::FailJob { .. }
+            | Request::WakeJob { .. }
+            | Request::StopObject { .. }
+            | Request::DeleteObject { .. } => false,
         }
     }
 }

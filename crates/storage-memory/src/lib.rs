@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use tracing::debug;
 
 use spica_protocol::{
-    Activity, Batch, Event, Execution, ExecutionError, Fiber, Flow, FlowVersion, ObjectKey,
+    Activity, Batch, Event, Execution, ExecutionError, Fiber, Flow, FlowVersion, Job, ObjectKey,
     ObjectMeta,
 };
 use spica_storage::{Storage, Txn};
@@ -18,7 +18,7 @@ use spica_storage::{Storage, Txn};
 /// Each map is ordered by address, so its list yields the same sequence on every run without a sort: a
 /// restart's synthetic round must raise work in the order the replay left behind, and a kind sorts by its
 /// position in [`ObjectKind`](spica_protocol::ObjectKind) — flows, then versions, then executions, then
-/// fibers, then activities.
+/// fibers, then activities, then jobs.
 #[derive(Default)]
 pub struct InMemoryStorage {
     flows: Arc<Mutex<BTreeMap<ObjectKey, Flow>>>,
@@ -26,6 +26,7 @@ pub struct InMemoryStorage {
     executions: Arc<Mutex<BTreeMap<ObjectKey, Execution>>>,
     fibers: Arc<Mutex<BTreeMap<ObjectKey, Fiber>>>,
     activities: Arc<Mutex<BTreeMap<ObjectKey, Activity>>>,
+    jobs: Arc<Mutex<BTreeMap<ObjectKey, Job>>>,
     cursor: Arc<Mutex<u64>>,
     last_uid: Arc<Mutex<u64>>,
 }
@@ -130,6 +131,25 @@ impl Storage for InMemoryStorage {
             .collect())
     }
 
+    async fn get_job(&self, key: &ObjectKey) -> Result<Option<Job>, ExecutionError> {
+        Ok(self
+            .jobs
+            .lock()
+            .expect("the projection lock is never poisoned")
+            .get(key)
+            .cloned())
+    }
+
+    async fn list_jobs(&self) -> Result<Vec<Job>, ExecutionError> {
+        Ok(self
+            .jobs
+            .lock()
+            .expect("the projection lock is never poisoned")
+            .values()
+            .cloned()
+            .collect())
+    }
+
     async fn cursor(&self) -> Result<u64, ExecutionError> {
         Ok(*self
             .cursor
@@ -151,6 +171,7 @@ impl Storage for InMemoryStorage {
             executions: Arc::clone(&self.executions),
             fibers: Arc::clone(&self.fibers),
             activities: Arc::clone(&self.activities),
+            jobs: Arc::clone(&self.jobs),
             cursor: Arc::clone(&self.cursor),
             last_uid: Arc::clone(&self.last_uid),
             position: *self
@@ -166,6 +187,7 @@ impl Storage for InMemoryStorage {
             staged_executions: BTreeMap::new(),
             staged_fibers: BTreeMap::new(),
             staged_activities: BTreeMap::new(),
+            staged_jobs: BTreeMap::new(),
             events: Vec::new(),
         })
     }
@@ -206,6 +228,7 @@ struct InMemoryTxn {
     executions: Arc<Mutex<BTreeMap<ObjectKey, Execution>>>,
     fibers: Arc<Mutex<BTreeMap<ObjectKey, Fiber>>>,
     activities: Arc<Mutex<BTreeMap<ObjectKey, Activity>>>,
+    jobs: Arc<Mutex<BTreeMap<ObjectKey, Job>>>,
     cursor: Arc<Mutex<u64>>,
     last_uid: Arc<Mutex<u64>>,
     position: u64,
@@ -217,6 +240,7 @@ struct InMemoryTxn {
     staged_executions: BTreeMap<ObjectKey, Option<Execution>>,
     staged_fibers: BTreeMap<ObjectKey, Option<Fiber>>,
     staged_activities: BTreeMap<ObjectKey, Option<Activity>>,
+    staged_jobs: BTreeMap<ObjectKey, Option<Job>>,
     events: Vec<Event>,
 }
 
@@ -402,6 +426,41 @@ impl Txn for InMemoryTxn {
         self.events.push(Event::deleted(activity));
     }
 
+    fn create_job(&mut self, job: Job) {
+        self.staged_jobs.insert(job.meta.key(), Some(job.clone()));
+        self.events.push(Event::created(job));
+    }
+
+    fn update_job(&mut self, job: Job) {
+        let key = job.meta.key();
+        let Some(committed) = current(&self.staged_jobs, &self.jobs, &key) else {
+            debug!(key = %key, "dropped an update: the row no longer exists");
+            return;
+        };
+        if committed.meta.uid != job.meta.uid {
+            debug!(key = %key, "dropped an update: the row belongs to another incarnation");
+            return;
+        }
+        let mut job = job;
+        keep_deletion_timestamp(&mut job.meta, committed.meta.deletion_timestamp);
+        self.staged_jobs.insert(key, Some(job.clone()));
+        self.events.push(Event::modified(job));
+    }
+
+    fn delete_job(&mut self, job: Job) {
+        let key = job.meta.key();
+        let Some(committed) = current(&self.staged_jobs, &self.jobs, &key) else {
+            debug!(key = %key, "dropped a delete: the row no longer exists");
+            return;
+        };
+        if committed.meta.uid != job.meta.uid {
+            debug!(key = %key, "dropped a delete: the row belongs to another incarnation");
+            return;
+        }
+        self.staged_jobs.insert(key, None);
+        self.events.push(Event::deleted(job));
+    }
+
     async fn get_flow(&self, key: &ObjectKey) -> Result<Option<Flow>, ExecutionError> {
         // Last staged write wins, so a row this transaction wrote twice reads back as it will be.
         if let Some(staged) = self.staged_flows.get(key) {
@@ -466,6 +525,18 @@ impl Txn for InMemoryTxn {
             .cloned())
     }
 
+    async fn get_job(&self, key: &ObjectKey) -> Result<Option<Job>, ExecutionError> {
+        if let Some(staged) = self.staged_jobs.get(key) {
+            return Ok(staged.clone());
+        }
+        Ok(self
+            .jobs
+            .lock()
+            .expect("the projection lock is never poisoned")
+            .get(key)
+            .cloned())
+    }
+
     async fn list_activities(&self) -> Result<Vec<Activity>, ExecutionError> {
         let mut activities = self
             .activities
@@ -483,6 +554,25 @@ impl Txn for InMemoryTxn {
             }
         }
         Ok(activities.into_values().collect())
+    }
+
+    async fn list_jobs(&self) -> Result<Vec<Job>, ExecutionError> {
+        let mut jobs = self
+            .jobs
+            .lock()
+            .expect("the projection lock is never poisoned")
+            .clone();
+        for (key, staged) in &self.staged_jobs {
+            match staged {
+                Some(job) => {
+                    jobs.insert(key.clone(), job.clone());
+                }
+                None => {
+                    jobs.remove(key);
+                }
+            }
+        }
+        Ok(jobs.into_values().collect())
     }
 
     async fn list_fibers(&self) -> Result<Vec<Fiber>, ExecutionError> {
@@ -523,6 +613,7 @@ impl Txn for InMemoryTxn {
             executions,
             fibers,
             activities,
+            jobs,
             cursor,
             last_uid,
             position,
@@ -532,6 +623,7 @@ impl Txn for InMemoryTxn {
             staged_executions,
             staged_fibers,
             staged_activities,
+            staged_jobs,
             ..
         } = *self;
         // Every map and the position land before any guard is dropped, so no reader finds the rows without
@@ -549,11 +641,13 @@ impl Txn for InMemoryTxn {
         let mut activities = activities
             .lock()
             .expect("the projection lock is never poisoned");
+        let mut jobs = jobs.lock().expect("the projection lock is never poisoned");
         fold(&mut flows, staged_flows);
         fold(&mut flow_versions, staged_flow_versions);
         fold(&mut executions, staged_executions);
         fold(&mut fibers, staged_fibers);
         fold(&mut activities, staged_activities);
+        fold(&mut jobs, staged_jobs);
         *cursor.lock().expect("the cursor lock is never poisoned") = position;
         let mut last_uid = last_uid.lock().expect("the uid lock is never poisoned");
         *last_uid = (*last_uid).max(uid);
@@ -583,7 +677,8 @@ mod tests {
 
     use spica_protocol::{
         ActivitySpec, ActivityState, ActivityStatus, ExecutionSpec, ExecutionState,
-        ExecutionStatus, ObjectKind, ObjectName, ObjectRef, ObjectUid,
+        ExecutionStatus, JobClaim, JobSpec, JobState, JobStatus, ObjectKind, ObjectName, ObjectRef,
+        ObjectUid,
     };
 
     fn key(name: &str) -> ObjectKey {
@@ -651,6 +746,65 @@ mod tests {
             .get_execution(&key(name))
             .await
             .expect("the read succeeds")
+    }
+
+    fn job(uid: u64) -> Job {
+        let uid = ObjectUid::new(uid);
+        Job {
+            meta: ObjectMeta::new(
+                Job::key(
+                    &ObjectName::new("run-1").expect("the fixture name is valid"),
+                    &uid,
+                ),
+                uid,
+                100,
+            ),
+            spec: JobSpec {
+                resource: "pool".to_string(),
+                arguments: json!({}),
+            },
+            status: JobStatus {
+                state: JobState::Pending,
+            },
+        }
+    }
+
+    /// A Job is a row like any other kind: it lands, it is listed, and a removal takes it away.
+    #[tokio::test]
+    async fn a_job_lands_is_listed_and_is_removed() {
+        let storage = InMemoryStorage::default();
+        let mut txn = storage.begin();
+        txn.create_job(job(7));
+        txn.commit().await.expect("the write succeeds");
+
+        let mut running = job(7);
+        running.enter_running(
+            JobClaim {
+                worker: "workers-a".to_string(),
+                lease_until: 160,
+            },
+            101,
+        );
+        let mut txn = storage.begin();
+        txn.update_job(running.clone());
+        txn.commit().await.expect("the write succeeds");
+        assert_eq!(
+            storage.list_jobs().await.expect("the read succeeds"),
+            vec![running.clone()],
+            "the update landed and the row is listed"
+        );
+
+        let mut txn = storage.begin();
+        txn.delete_job(running);
+        txn.commit().await.expect("the write succeeds");
+        assert!(
+            storage
+                .list_jobs()
+                .await
+                .expect("the read succeeds")
+                .is_empty(),
+            "the removal took the row away"
+        );
     }
 
     /// A deletion is one entry and one removal: the log records what left, and the row is gone.

@@ -109,8 +109,8 @@ impl ParallelStateReconciler {
             }
         }
 
-        // TODO(parallel): ASL exposes `$states.result` to this Output and Assign; the evaluator only knows
-        // the state's input and its variables, so a definition reading the results there is not supported.
+        // TODO(parallel): `$states.result` is not in scope for this Output and Assign yet: a definition
+        // reading the branch results there is not supported.
         let output = match &parallel.output {
             Some(value) => match evaluate_field(
                 &activity,

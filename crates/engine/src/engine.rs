@@ -6,7 +6,7 @@ use tracing::info;
 
 use spica_logstream::LogStream;
 use spica_protocol::{
-    Activity, Execution, Fiber, Flow, FlowVersion, ObjectKey, ObjectKind, ObjectName,
+    Activity, Execution, Fiber, Flow, FlowVersion, Job, JobState, ObjectKey, ObjectKind, ObjectName,
 };
 use spica_storage::Storage;
 
@@ -14,6 +14,7 @@ use crate::behaviors::activity::ActivityTaskDispatcher;
 use crate::behaviors::execution::ExecutionTaskDispatcher;
 use crate::behaviors::fiber::FiberTaskDispatcher;
 use crate::behaviors::flow::FlowTaskDispatcher;
+use crate::behaviors::job::JobTaskDispatcher;
 use crate::error::ExecutionError;
 use crate::request::Request;
 use crate::runtime::applier::EventApplier;
@@ -34,7 +35,7 @@ pub struct EngineBuilder {
 
 impl EngineBuilder {
     /// Wire the engine to its durable seams. The dispatchers the engine ships — the ones that answer Flow
-    /// and Execution requests and queue the work that runs frames and Activities — are installed here, and
+    /// and Execution requests and queue the work that runs frames, Activities and Jobs — are installed here, and
     /// [`dispatcher`](EngineBuilder::dispatcher) adds to them: an engine that does not recognize a subject
     /// is an engine that cannot maintain it.
     pub fn new(logstream: Arc<dyn LogStream>, storage: Arc<dyn Storage>) -> Self {
@@ -46,6 +47,7 @@ impl EngineBuilder {
                 Arc::new(ExecutionTaskDispatcher),
                 Arc::new(FiberTaskDispatcher),
                 Arc::new(ActivityTaskDispatcher),
+                Arc::new(JobTaskDispatcher),
             ],
             workers: default_workers(),
         }
@@ -272,6 +274,126 @@ impl Engine {
             .filter(|activity| activity.meta.name.as_str().starts_with(&prefix))
             .collect();
         Ok(activities)
+    }
+
+    /// Every Job of one Execution, in address order. A Job's name starts with its run's name, like an
+    /// Activity's, so `{execution}.` prefixes exactly its jobs.
+    pub async fn list_jobs(&self, execution: &str) -> Result<Vec<Job>, ExecutionError> {
+        let Ok(execution) = ObjectName::new(execution) else {
+            return Ok(Vec::new());
+        };
+        let prefix = format!("{execution}.");
+        let jobs = self
+            .storage
+            .list_jobs()
+            .await?
+            .into_iter()
+            .filter(|job| job.meta.name.as_str().starts_with(&prefix))
+            .collect();
+        Ok(jobs)
+    }
+
+    /// Read a Job's current row. A Job's name is derived rather than caller-chosen, so the row's own key is
+    /// how it is addressed.
+    pub async fn get_job(&self, job: &ObjectKey) -> Result<Option<Job>, ExecutionError> {
+        self.storage.get_job(job).await
+    }
+
+    /// Claim up to `max_jobs` waiting Jobs of `resource` for `worker`, each until `lease_seconds` from now.
+    ///
+    /// Polling is a convenience over [`claim_job`](Engine::claim_job): it reads the projection for
+    /// candidates, but the claim itself still goes through each Job's own key. Two workers polling at once
+    /// may both see the same row, but only one claim is accepted — the other is refused, and the poll
+    /// carries on with the rest rather than failing.
+    pub async fn poll_jobs(
+        &self,
+        worker: &str,
+        resource: &str,
+        max_jobs: usize,
+        lease_seconds: i64,
+    ) -> Result<Vec<Job>, ExecutionError> {
+        let candidates = self
+            .storage
+            .list_jobs()
+            .await?
+            .into_iter()
+            .filter(|job| job.spec.resource == resource && job.status.state == JobState::Pending)
+            .take(max_jobs)
+            .map(|job| job.meta.key())
+            .collect::<Vec<_>>();
+        let mut claimed = Vec::new();
+        for job in candidates {
+            match self.claim_job(job, worker, lease_seconds).await {
+                Ok(row) => claimed.push(row),
+                // Taken by another worker after the read, or stopped by its step: not this poll's to force.
+                Err(ExecutionError::InvalidRequest(_) | ExecutionError::NotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(claimed)
+    }
+
+    /// Claim one Job for `worker` until `lease_seconds` from now. The claim is the fence: only this worker,
+    /// before the lease ends, may complete or fail the job. Returns the row as claimed — its
+    /// `spec.arguments` is the payload the worker runs.
+    pub async fn claim_job(
+        &self,
+        job: ObjectKey,
+        worker: &str,
+        lease_seconds: i64,
+    ) -> Result<Job, ExecutionError> {
+        let (reply, answer) = Reply::channel();
+        self.request_sender
+            .send(Request::ClaimJob {
+                job,
+                worker: worker.to_string(),
+                lease_seconds,
+                reply,
+            })
+            .map_err(|_| ExecutionError::Stopped)?;
+        answer.await.map_err(|_| ExecutionError::Stopped)?
+    }
+
+    /// Settle a claimed Job with `output`. A job not claimed by `worker`, or whose lease has run out, is
+    /// refused: the work went back to the pool and another worker may hold it now.
+    pub async fn complete_job(
+        &self,
+        job: ObjectKey,
+        worker: &str,
+        output: Value,
+    ) -> Result<Job, ExecutionError> {
+        let (reply, answer) = Reply::channel();
+        self.request_sender
+            .send(Request::CompleteJob {
+                job,
+                worker: worker.to_string(),
+                output,
+                reply,
+            })
+            .map_err(|_| ExecutionError::Stopped)?;
+        answer.await.map_err(|_| ExecutionError::Stopped)?
+    }
+
+    /// Settle a claimed Job as failed. `error` is the name a catching Task state would match; `cause` is
+    /// the detail it reports. The same claim fence as [`complete_job`](Engine::complete_job) applies.
+    pub async fn fail_job(
+        &self,
+        job: ObjectKey,
+        worker: &str,
+        error: impl Into<String>,
+        cause: Option<String>,
+    ) -> Result<Job, ExecutionError> {
+        let (reply, answer) = Reply::channel();
+        self.request_sender
+            .send(Request::FailJob {
+                job,
+                worker: worker.to_string(),
+                error: error.into(),
+                cause,
+                reply,
+            })
+            .map_err(|_| ExecutionError::Stopped)?;
+        answer.await.map_err(|_| ExecutionError::Stopped)?
     }
 
     /// Every Execution, in address order: the same order a restart's synthetic round hands them to the

@@ -8,6 +8,7 @@ use crate::execution::Execution;
 use crate::fiber::Fiber;
 use crate::flow::Flow;
 use crate::flow_version::FlowVersion;
+use crate::job::Job;
 
 /// The scope every Standalone object lives in. Tenant and namespace belong to an object's identity
 /// from the start, but Standalone pins them: choosing a scope is an Ultra concern (§5.2).
@@ -22,6 +23,8 @@ pub enum ObjectKind {
     Execution,
     Fiber,
     Activity,
+    /// Appended last so the sort order of the kinds that existed before it does not move.
+    Job,
 }
 
 impl ObjectKind {
@@ -32,6 +35,7 @@ impl ObjectKind {
             Self::Execution => "Execution",
             Self::Fiber => "Fiber",
             Self::Activity => "Activity",
+            Self::Job => "Job",
         }
     }
 }
@@ -254,6 +258,7 @@ pub enum Object {
     Execution(Execution),
     Fiber(Fiber),
     Activity(Activity),
+    Job(Job),
 }
 
 impl From<Flow> for Object {
@@ -286,6 +291,12 @@ impl From<Activity> for Object {
     }
 }
 
+impl From<Job> for Object {
+    fn from(job: Job) -> Self {
+        Self::Job(job)
+    }
+}
+
 impl Object {
     /// The metadata of whichever kind it is. Every variant carries one.
     pub fn meta(&self) -> &ObjectMeta {
@@ -295,6 +306,7 @@ impl Object {
             Self::Execution(execution) => &execution.meta,
             Self::Fiber(fiber) => &fiber.meta,
             Self::Activity(activity) => &activity.meta,
+            Self::Job(job) => &job.meta,
         }
     }
 

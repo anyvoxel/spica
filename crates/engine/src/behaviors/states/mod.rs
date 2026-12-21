@@ -8,6 +8,7 @@ pub(crate) mod map;
 pub(crate) mod parallel;
 pub(crate) mod pass;
 pub(crate) mod succeed;
+pub(crate) mod task;
 pub(crate) mod wait;
 
 use std::fmt::Display;
@@ -28,6 +29,7 @@ use self::map::MapStateReconciler;
 use self::parallel::ParallelStateReconciler;
 use self::pass::PassStateReconciler;
 use self::succeed::SucceedStateReconciler;
+use self::task::TaskStateReconciler;
 use self::wait::WaitStateReconciler;
 
 /// The error ASL reports when a state's expression cannot be evaluated.
@@ -53,13 +55,9 @@ pub(crate) async fn reconcile_state(
         State::Parallel(parallel) => {
             ParallelStateReconciler::reconcile(ctx, activity, parallel, machine, fiber).await
         }
-        other => {
-            let reason = format!(
-                "the state {:?} is a {}, but only Pass, Wait, Choice, Map, Parallel, Succeed and Fail are supported",
-                activity.spec.state,
-                state_type(other)
-            );
-            terminate_inconsistent(ctx, activity, reason).await
+        State::Task(task) => {
+            let execution = &fiber.spec.execution.name;
+            TaskStateReconciler::reconcile(ctx, activity, task, machine, execution).await
         }
     }
 }
@@ -69,6 +67,7 @@ fn evaluation_context(activity: &Activity) -> EvaluationContext<'_> {
     EvaluationContext {
         input: &activity.spec.input,
         variables: &activity.spec.variables,
+        result: None,
     }
 }
 
@@ -190,18 +189,4 @@ pub(crate) async fn terminate_inconsistent(
     // The only termination code until a timeout controller exists: every current termination is the run
     // disagreeing with the definition it was given.
     terminate_activity(ctx, activity, Termination::inconsistent(reason)).await
-}
-
-/// The ASL name of a state's type, for a failure message about a state the engine cannot run.
-fn state_type(state: &State) -> &'static str {
-    match state {
-        State::Pass(_) => "Pass",
-        State::Wait(_) => "Wait",
-        State::Succeed(_) => "Succeed",
-        State::Fail(_) => "Fail",
-        State::Task(_) => "Task",
-        State::Choice(_) => "Choice",
-        State::Parallel(_) => "Parallel",
-        State::Map(_) => "Map",
-    }
 }

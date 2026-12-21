@@ -44,7 +44,7 @@ impl TaskDispatcher for FiberTaskDispatcher {
                     }));
                 }
             }
-            Object::Flow(_) | Object::FlowVersion(_) | Object::Execution(_) => {}
+            Object::Flow(_) | Object::FlowVersion(_) | Object::Execution(_) | Object::Job(_) => {}
         }
     }
 
@@ -55,7 +55,13 @@ impl TaskDispatcher for FiberTaskDispatcher {
             | Request::CreateExecution { .. }
             | Request::DeleteExecution { .. }
             | Request::CancelExecution { .. }
-            | Request::WakeActivity { .. } => false,
+            | Request::WakeActivity { .. }
+            | Request::ClaimJob { .. }
+            | Request::CompleteJob { .. }
+            | Request::FailJob { .. }
+            | Request::WakeJob { .. }
+            | Request::StopObject { .. }
+            | Request::DeleteObject { .. } => false,
         }
     }
 }

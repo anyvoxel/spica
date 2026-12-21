@@ -80,6 +80,33 @@ impl ReconcileCtx {
         });
     }
 
+    /// Ask the runtime timer to wake this Job again once `until` has passed: the lease's end is when the job
+    /// becomes claimable again, and re-registering on every look re-arms it after a restart.
+    pub(crate) fn schedule_job_wakeup(&mut self, job: ObjectKey, until: i64) {
+        let timer = Arc::clone(&self.timer);
+        let Some(request_sender) = self.request_sender.clone() else {
+            return;
+        };
+        self.append_side_effect(move || {
+            timer.schedule_at(until, move || {
+                let _ = request_sender.send(Request::WakeJob { job });
+            });
+        });
+    }
+
+    /// Send a request through the chain once this reconcile's outcome is settled. A keyed internal intent —
+    /// "stop that object", "delete that object" — takes this route so the object it names writes its own row;
+    /// it carries no reply, and is re-derived from the parent's state if the process dies before the target
+    /// reconciliation runs.
+    pub(crate) fn send_request(&mut self, request: Request) {
+        let Some(request_sender) = self.request_sender.clone() else {
+            return;
+        };
+        self.append_side_effect(move || {
+            let _ = request_sender.send(request);
+        });
+    }
+
     /// The actions waiting on this reconcile, for the job to settle along with the batch.
     pub(crate) fn take_side_effects(&mut self) -> SideEffects {
         std::mem::take(&mut self.side_effects)

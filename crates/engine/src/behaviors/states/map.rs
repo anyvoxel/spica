@@ -110,8 +110,8 @@ impl MapStateReconciler {
             }
         }
 
-        // TODO(map): ASL exposes `$states.result` to this Output and Assign; the evaluator only knows the
-        // state's input and its variables, so a definition reading the results there is not supported.
+        // TODO(map): `$states.result` is not in scope for this Output and Assign yet: a definition reading
+        // the item results there is not supported.
         let output = match &map.output {
             Some(value) => match evaluate_field(
                 &activity,
