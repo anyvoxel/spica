@@ -1,5 +1,5 @@
 use serde_json::Value;
-use spica_asl::{IntOrExpr, MapItems, MapState, MapToleratedFailurePercentage, StateMachine};
+use spica_asl::{CompiledMapState, MapItems};
 use spica_protocol::{
     Activity, ActivityState, Completion, Continuation, ExecutionState, Fiber, FiberSpec,
     FiberStatus, ObjectKind, ObjectMeta, ObjectRef, StopCause,
@@ -11,7 +11,7 @@ use crate::error::ExecutionError;
 use crate::runtime::ReconcileCtx;
 
 use super::{
-    complete_failed_step, evaluate_assign, evaluate_field, fail_query_evaluation, require_defined,
+    complete_failed_step, evaluate_assign, evaluate_field, fail_query_evaluation,
     terminate_inconsistent, to_continuation,
 };
 
@@ -27,36 +27,13 @@ impl MapStateReconciler {
     pub(crate) async fn reconcile(
         ctx: &mut ReconcileCtx,
         mut activity: Activity,
-        map: &MapState,
-        machine: &StateMachine,
+        map: &CompiledMapState,
         fiber: &Fiber,
     ) -> Result<(), ExecutionError> {
         if activity.status.state != ActivityState::Running {
             return Ok(());
         }
         let continuation = to_continuation(&map.transition);
-        if let Continuation::Next(next) = &continuation
-            && let Err(reason) = require_defined(machine, &activity.spec.state, next)
-        {
-            return terminate_inconsistent(ctx, activity, reason).await;
-        }
-        let Some(processor) = &map.item_processor else {
-            let reason = format!(
-                "the Map state {:?} defines no ItemProcessor",
-                activity.spec.state
-            );
-            return terminate_inconsistent(ctx, activity, reason).await;
-        };
-        if !processor.states.contains_key(&processor.start_at) {
-            let reason = format!(
-                "the ItemProcessor of the Map state {:?} starts at {:?}, which it does not define",
-                activity.spec.state, processor.start_at
-            );
-            return terminate_inconsistent(ctx, activity, reason).await;
-        }
-        if let Some(reason) = unsupported(map, &activity) {
-            return terminate_inconsistent(ctx, activity, reason).await;
-        }
 
         // Children exist once, all written by the look that translated the items, so their presence is what
         // tells a later look it has work to aggregate rather than work to open.
@@ -73,7 +50,8 @@ impl MapStateReconciler {
             if child.spec.slot != Some(index as u64) {
                 let reason = format!(
                     "the Map state {:?} opened an item at slot {:?} where slot {index} belongs",
-                    activity.spec.state, child.spec.slot
+                    activity.spec.state.state_name(),
+                    child.spec.slot
                 );
                 return terminate_inconsistent(ctx, activity, reason).await;
             }
@@ -103,7 +81,7 @@ impl MapStateReconciler {
                 ExecutionState::Cancelled => {
                     let reason = format!(
                         "the item at slot {index} of the Map state {:?} was cancelled while the state was running",
-                        activity.spec.state
+                        activity.spec.state.state_name()
                     );
                     return terminate_inconsistent(ctx, activity, reason).await;
                 }
@@ -115,7 +93,7 @@ impl MapStateReconciler {
         let output = match &map.output {
             Some(value) => match evaluate_field(
                 &activity,
-                format!("the Output of {:?}", activity.spec.state),
+                format!("the Output of {:?}", activity.spec.state.state_name()),
                 value,
             ) {
                 Ok(output) => output,
@@ -126,7 +104,7 @@ impl MapStateReconciler {
         let assigned = match evaluate_assign(
             &activity,
             &map.assign,
-            format!("the Assign of {:?}", activity.spec.state),
+            format!("the Assign of {:?}", activity.spec.state.state_name()),
         ) {
             Ok(assigned) => assigned,
             Err(cause) => return fail_query_evaluation(ctx, activity, cause),
@@ -167,7 +145,7 @@ impl MapStateReconciler {
     async fn open_items(
         ctx: &mut ReconcileCtx,
         mut activity: Activity,
-        map: &MapState,
+        map: &CompiledMapState,
         fiber: &Fiber,
         continuation: Continuation,
     ) -> Result<(), ExecutionError> {
@@ -181,7 +159,7 @@ impl MapStateReconciler {
             let output = match &map.output {
                 Some(value) => match evaluate_field(
                     &activity,
-                    format!("the Output of {:?}", activity.spec.state),
+                    format!("the Output of {:?}", activity.spec.state.state_name()),
                     value,
                 ) {
                     Ok(output) => output,
@@ -192,7 +170,7 @@ impl MapStateReconciler {
             let assigned = match evaluate_assign(
                 &activity,
                 &map.assign,
-                format!("the Assign of {:?}", activity.spec.state),
+                format!("the Assign of {:?}", activity.spec.state.state_name()),
             ) {
                 Ok(assigned) => assigned,
                 Err(cause) => return fail_query_evaluation(ctx, activity, cause),
@@ -218,9 +196,9 @@ impl MapStateReconciler {
                     .with_owner(owner.clone()),
                 spec: FiberSpec {
                     execution: execution.clone(),
-                    scope_path: format!("{}/{slot}", fiber.spec.scope_path),
                     input: Some(item),
                     slot: Some(slot),
+                    start_at: Some(map.item_processor.clone()),
                     stop: None,
                 },
                 status: FiberStatus {
@@ -235,65 +213,13 @@ impl MapStateReconciler {
     }
 }
 
-/// The fields this subset does not run: it opens every item at once and fails on the first item failure,
-/// which is exactly what their spec defaults ask for, so only a definition overriding a default is refused.
-fn unsupported(map: &MapState, activity: &Activity) -> Option<String> {
-    let state = &activity.spec.state;
-    if map.item_selector.is_some() {
-        return Some(format!(
-            "the ItemSelector of the Map state {state:?} is not supported yet"
-        ));
-    }
-    match map.max_concurrency() {
-        IntOrExpr::Int(0) => {}
-        IntOrExpr::Int(limit) => {
-            return Some(format!(
-                "a MaxConcurrency of {limit} in the Map state {state:?} is not supported yet: every item runs at once"
-            ));
-        }
-        // TODO(map): evaluate the expression; until then only a literal limit can be told from the default.
-        IntOrExpr::Expr(_) => {
-            return Some(format!(
-                "an expression MaxConcurrency of the Map state {state:?} is not supported yet"
-            ));
-        }
-    }
-    match map.tolerated_failure_count() {
-        IntOrExpr::Int(0) => {}
-        IntOrExpr::Int(count) => {
-            return Some(format!(
-                "a ToleratedFailureCount of {count} in the Map state {state:?} is not supported yet"
-            ));
-        }
-        IntOrExpr::Expr(_) => {
-            return Some(format!(
-                "an expression ToleratedFailureCount of the Map state {state:?} is not supported yet"
-            ));
-        }
-    }
-    match map.tolerated_failure_percentage() {
-        MapToleratedFailurePercentage::Number(percentage) if percentage.as_f64() == Some(0.0) => {}
-        MapToleratedFailurePercentage::Number(percentage) => {
-            return Some(format!(
-                "a ToleratedFailurePercentage of {percentage} in the Map state {state:?} is not supported yet"
-            ));
-        }
-        MapToleratedFailurePercentage::Expr(_) => {
-            return Some(format!(
-                "an expression ToleratedFailurePercentage of the Map state {state:?} is not supported yet"
-            ));
-        }
-    }
-    None
-}
-
 /// The items the state processes: its literal or evaluated `Items`, or its input array when it declares
 /// none. Anything else makes the state one whose query cannot be evaluated.
-fn items(activity: &Activity, map: &MapState) -> Result<Vec<Value>, String> {
+fn items(activity: &Activity, map: &CompiledMapState) -> Result<Vec<Value>, String> {
     match &map.items {
         Some(MapItems::Array(items)) => Ok(items.clone()),
         Some(MapItems::Expr(expression)) => {
-            let description = format!("the Items of {:?}", activity.spec.state);
+            let description = format!("the Items of {:?}", activity.spec.state.state_name());
             let value = evaluate_field(
                 activity,
                 &description,
@@ -310,7 +236,7 @@ fn items(activity: &Activity, map: &MapState) -> Result<Vec<Value>, String> {
             Value::Array(items) => Ok(items.clone()),
             other => Err(format!(
                 "the Map state {:?} declares no Items and its input {other} is not an array",
-                activity.spec.state
+                activity.spec.state.state_name()
             )),
         },
     }

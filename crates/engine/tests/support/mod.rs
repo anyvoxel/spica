@@ -40,7 +40,7 @@ impl ActivityLookup for Engine {
             .list_activities(execution)
             .await?
             .into_iter()
-            .filter(|activity| activity.spec.state == state)
+            .filter(|activity| activity.spec.state.state_name() == state)
             .max_by_key(|activity| activity.meta.uid.as_u64()))
     }
 }

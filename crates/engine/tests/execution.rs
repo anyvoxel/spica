@@ -26,10 +26,6 @@ const LITERAL: &str =
 /// A definition whose `Output` projects a field from the run's input with JSONata.
 const JSONATA: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","Output":{"total":"{% $states.input.order %}"},"End":true}}}"#;
 
-/// A definition the engine cannot run: the start state goes to a state the machine does not define.
-const UNDEFINED_NEXT: &str =
-    r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","Next":"Ghost"}}}"#;
-
 /// A Task that hands its request to the worker pool and ends the run with what the worker reports.
 const TASK_STATE: &str =
     r#"{"StartAt":"Init","States":{"Init":{"Type":"Task","Resource":"take-orders","End":true}}}"#;
@@ -486,7 +482,10 @@ async fn a_run_hands_its_input_to_the_start_state_and_reads_its_output_back() {
     let ActivityState::Completed { output, .. } = &activity.status.state else {
         panic!("the start state completed");
     };
-    assert_eq!(activity.spec.state, "Init");
+    assert_eq!(
+        activity.spec.state,
+        spica_asl::StatePath::root().state("Init")
+    );
     assert_eq!(activity.spec.input, json!({"order": "a"}));
     assert_eq!(output, &json!({"order": "a"}));
     let frame = engine
@@ -745,7 +744,10 @@ async fn a_run_follows_next_to_the_end() {
     let ActivityState::Completed { continuation, .. } = &init.status.state else {
         panic!("the start state completed");
     };
-    assert_eq!(continuation, &Continuation::Next("After".to_string()));
+    assert_eq!(
+        continuation,
+        &Continuation::Next(spica_asl::StatePath::root().state("After"))
+    );
     let after = engine
         .activity("run-1", "After")
         .await
@@ -822,54 +824,32 @@ async fn an_assignment_is_in_scope_for_the_states_that_follow() {
     );
 }
 
-/// A definition the engine cannot run terminates the run, not the create: the create only pins a definition,
-/// and what it turns out to do is the run's business.
+/// A definition the engine cannot compile is refused when the flow is created, so no run can ever pin
+/// it.
 #[tokio::test]
-async fn a_definition_the_engine_cannot_run_terminates_the_run() {
+async fn a_definition_the_engine_cannot_run_is_refused_at_publish() {
     let (engine, _) = engine().await;
-    engine
-        .create_flow("orders", UNDEFINED_NEXT)
-        .await
-        .expect("the request is accepted");
-    flow_once_at(&engine, "orders", 1).await;
+    let invalid = r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","Next":"Ghost"}}}"#;
 
-    let created = engine
-        .create_execution("run-1", "orders", None, Some(json!({"order": "a"})))
+    let error = engine
+        .create_flow("orders", invalid)
         .await
-        .expect("the request is accepted");
-    assert_eq!(
-        created.status.state,
-        ExecutionState::Running,
-        "the create succeeds; the run decides the rest"
-    );
-
-    let terminated = execution_until(&engine, "run-1", |execution| {
-        matches!(execution.status.state, ExecutionState::Terminated { .. })
-    })
-    .await;
-    let ExecutionState::Terminated { termination } = &terminated.status.state else {
-        panic!("the run was terminated");
-    };
+        .expect_err("the invalid definition is refused");
     assert!(
-        termination.reason.contains("Ghost"),
-        "the reason names what the definition asked for: {}",
-        termination.reason
+        matches!(error, ExecutionError::InvalidRequest(_)),
+        "a bad definition is an invalid request: {error:?}"
     );
-
-    let activity = engine
-        .activity("run-1", "Init")
-        .await
-        .expect("the read succeeds")
-        .expect("the run activated its start state");
-    let ActivityState::Terminated {
-        termination: activity_termination,
-    } = &activity.status.state
-    else {
-        panic!("the activity was terminated");
-    };
-    assert_eq!(
-        activity_termination, termination,
-        "the run carries the activity's termination"
+    assert!(
+        error.to_string().contains("Ghost"),
+        "the refusal names what the definition asked for: {error}"
+    );
+    assert!(
+        engine
+            .list_flows()
+            .await
+            .expect("the read succeeds")
+            .is_empty(),
+        "a refused definition leaves no flow to run"
     );
 }
 
@@ -976,7 +956,10 @@ async fn a_wait_state_suspends_until_its_deadline_then_continues() {
         panic!("the wait completed: {:?}", init.status.state);
     };
     assert_eq!(output, &json!({"order": "a"}));
-    assert_eq!(continuation, &Continuation::Next("After".to_string()));
+    assert_eq!(
+        continuation,
+        &Continuation::Next(spica_asl::StatePath::root().state("After"))
+    );
     assert_eq!(
         assigned.as_ref().expect("the wait assigned").get("memo"),
         Some(&json!("waited"))
@@ -1224,7 +1207,10 @@ async fn a_choice_picks_the_first_matching_rule() {
     let ActivityState::Completed { continuation, .. } = &init.status.state else {
         panic!("the choice state completed");
     };
-    assert_eq!(continuation, &Continuation::Next("First".to_string()));
+    assert_eq!(
+        continuation,
+        &Continuation::Next(spica_asl::StatePath::root().state("First"))
+    );
     assert!(
         engine
             .activity("run-1", "Second")
@@ -1414,10 +1400,10 @@ async fn a_choice_condition_that_is_not_a_boolean_fails_the_run() {
     );
 }
 
-/// A Choice the engine cannot run terminates the run: every consulted rule must declare a `Condition` and
-/// name a defined target.
+/// A Choice the engine cannot compile is refused when its flow is created: every consulted rule must
+/// declare a `Condition` and name a defined target.
 #[tokio::test]
-async fn a_choice_definition_the_engine_cannot_run_terminates_the_run() {
+async fn a_choice_definition_the_engine_cannot_run_is_refused_at_publish() {
     const NO_CONDITION: &str = r#"{"StartAt":"Init","States":{
         "Init":{"Type":"Choice","Choices":[{"Next":"Never"}]},
         "Never":{"Type":"Succeed"}
@@ -1435,27 +1421,14 @@ async fn a_choice_definition_the_engine_cannot_run_terminates_the_run() {
     {
         let (engine, _) = engine().await;
         let flow = format!("orders-{index}");
-        engine
+        let error = engine
             .create_flow(&flow, definition)
             .await
-            .expect("the request is accepted");
-        flow_once_at(&engine, &flow, 1).await;
-
-        engine
-            .create_execution("run-1", &flow, None, None)
-            .await
-            .expect("the request is accepted");
-        let terminated = execution_until(&engine, "run-1", |execution| {
-            matches!(execution.status.state, ExecutionState::Terminated { .. })
-        })
-        .await;
-        let ExecutionState::Terminated { termination } = &terminated.status.state else {
-            panic!("the run was terminated");
-        };
+            .expect_err("the invalid definition is refused");
+        assert!(matches!(error, ExecutionError::InvalidRequest(_)));
         assert!(
-            termination.reason.contains(expected),
-            "the reason names what is wrong with the definition: {}",
-            termination.reason
+            error.to_string().contains(expected),
+            "the refusal names what is wrong with the definition: {error}"
         );
     }
 }

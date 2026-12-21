@@ -207,7 +207,22 @@ impl FiberReconciler {
                     .await;
             }
         };
-        let state = machine.start_at.clone();
+        let start_at = fiber
+            .spec
+            .start_at
+            .clone()
+            .unwrap_or_else(|| machine.start_at.clone());
+        let Some(definition) = machine.states.get(&start_at).cloned() else {
+            return self
+                .terminate_fiber(
+                    ctx,
+                    fiber,
+                    Termination::inconsistent(format!(
+                        "the compiled state {start_at} is not defined"
+                    )),
+                )
+                .await;
+        };
         let now = ctx.now();
         let uid = ctx.next_uid();
         let activity_key = Activity::key(&fiber.spec.execution.name, &uid);
@@ -227,12 +242,13 @@ impl FiberReconciler {
         fiber.status.current_activity = Some(activity_ref);
         fiber.meta.generation += 1;
         fiber.meta.updated_at = now;
-        debug!(fiber = %self.key, state = %state, "activated a start state");
+        debug!(fiber = %self.key, state = %start_at, "activated a start state");
         ctx.txn().update_fiber(fiber.clone());
         ctx.txn().create_activity(Activity {
             meta: ObjectMeta::new(activity_key, uid, now).with_owner(fiber_ref(&fiber)),
             spec: ActivitySpec {
-                state,
+                state: start_at,
+                definition: Box::new(definition),
                 input,
                 variables: fiber.status.variables.clone(),
                 stop: None,
@@ -283,6 +299,30 @@ impl FiberReconciler {
             }
             Continuation::Next(next) => next,
         };
+        let definition = match machine::resolve_machine(ctx, &fiber).await {
+            Ok(Some(machine)) => match machine.states.get(&next) {
+                Some(state) => state.clone(),
+                None => {
+                    return self
+                        .terminate_fiber(
+                            ctx,
+                            fiber,
+                            Termination::inconsistent(format!(
+                                "the compiled state {next} is not defined"
+                            )),
+                        )
+                        .await;
+                }
+            },
+            // An owner on the chain is leaving: its mark is about to reach this frame as well.
+            Ok(None) => return Ok(()),
+            Err(MachineError::Storage(error)) => return Err(error),
+            Err(MachineError::Inconsistent(reason)) => {
+                return self
+                    .terminate_fiber(ctx, fiber, Termination::inconsistent(reason))
+                    .await;
+            }
+        };
         // A revisited state is a fresh activation with its own identity: loops are part of a definition, so
         // the frame never looks for a step that already exists at the successor's address.
         let now = ctx.now();
@@ -304,6 +344,7 @@ impl FiberReconciler {
             meta: ObjectMeta::new(successor_key, uid, now).with_owner(fiber_ref(&fiber)),
             spec: ActivitySpec {
                 state: next,
+                definition: Box::new(definition),
                 input: output,
                 variables: fiber.status.variables.clone(),
                 stop: None,
@@ -515,6 +556,28 @@ mod tests {
         }))
     }
 
+    fn path(state: &str) -> spica_asl::StatePath {
+        spica_asl::StatePath::root().state(state)
+    }
+
+    /// A compiled state with the leaf `state`, enough for a fixture Activity that is not reconciled as a
+    /// particular kind.
+    fn compiled_state(state: &str) -> spica_asl::CompiledState {
+        let definition = json!({
+            "StartAt": state,
+            "States": { state: { "Type": "Pass", "End": true } }
+        })
+        .to_string();
+        let machine: spica_asl::StateMachine =
+            serde_json::from_str(&definition).expect("the fixture definition parses");
+        let compiled = machine.compile().expect("the fixture definition compiles");
+        compiled
+            .states
+            .get(&path(state))
+            .cloned()
+            .expect("the fixture state is compiled")
+    }
+
     /// A version of `flow` owned by it, the shape a publish leaves behind.
     fn version(flow: &str, definition: &str) -> FlowVersion {
         let flow = name(flow);
@@ -532,6 +595,7 @@ mod tests {
             1,
             definition,
         )
+        .expect("the fixture definition compiles")
     }
 
     fn execution(version: &FlowVersion, input: Value) -> Execution {
@@ -586,7 +650,8 @@ mod tests {
             meta: ObjectMeta::new(Activity::key(&frame.spec.execution.name, &uid), uid, 100)
                 .with_owner(fiber_ref(frame)),
             spec: ActivitySpec {
-                state: state.to_string(),
+                state: path(state),
+                definition: Box::new(compiled_state(state)),
                 input: json!({}),
                 variables: frame.status.variables.clone(),
                 stop: None,
@@ -718,7 +783,7 @@ mod tests {
             Activity::key(&run.meta.name, &activity.meta.uid),
             "the start state is the one activated"
         );
-        assert_eq!(activity.spec.state, "Init");
+        assert_eq!(activity.spec.state, path("Init"));
         assert_eq!(activity.status.state, ActivityState::Running);
         assert_eq!(activity.spec.input, json!({"order": "a"}));
         let owner = activity
@@ -781,7 +846,7 @@ mod tests {
             &fiber(&run),
             "Init",
             json!({"order": "a"}),
-            Continuation::Next("After".to_string()),
+            Continuation::Next(path("After")),
             None,
         );
         let frame = pointed_at(fiber(&run), &done);
@@ -810,7 +875,7 @@ mod tests {
             activity.meta.key(),
             Activity::key(&run.meta.name, &activity.meta.uid)
         );
-        assert_eq!(activity.spec.state, "After");
+        assert_eq!(activity.spec.state, path("After"));
         assert_eq!(
             activity.spec.input,
             json!({"order": "a"}),
@@ -835,7 +900,7 @@ mod tests {
             &fiber(&run),
             "Init",
             json!({"order": "a"}),
-            Continuation::Next("After".to_string()),
+            Continuation::Next(path("After")),
             Some(assigned),
         );
         let frame = pointed_at(fiber(&run), &done);
@@ -860,7 +925,7 @@ mod tests {
         let Object::Activity(activity) = &events[1].object else {
             panic!("the second entry carries the Activity");
         };
-        assert_eq!(activity.spec.state, "After");
+        assert_eq!(activity.spec.state, path("After"));
         assert_eq!(
             activity.spec.variables.get("memo"),
             Some(&json!("a-memo")),
@@ -924,7 +989,7 @@ mod tests {
             &fiber(&run),
             "After",
             json!({}),
-            Continuation::Next("Init".to_string()),
+            Continuation::Next(path("Init")),
             None,
         );
         let frame = pointed_at(fiber(&run), &after);
@@ -940,7 +1005,7 @@ mod tests {
         let Object::Activity(revisit) = &events[1].object else {
             panic!("the second entry carries the new Activity");
         };
-        assert_eq!(revisit.spec.state, "Init");
+        assert_eq!(revisit.spec.state, path("Init"));
         assert_eq!(updated.status.state, ExecutionState::Running);
         assert_ne!(
             revisit.meta.key(),
@@ -1010,32 +1075,6 @@ mod tests {
         assert!(
             batch.events().is_empty(),
             "a waiting frame must not append an entry"
-        );
-    }
-
-    /// A definition that does not parse cannot even name a `StartAt`, so the frame is terminated without a
-    /// step.
-    #[tokio::test]
-    async fn a_definition_that_does_not_parse_terminates_the_fiber() {
-        let version = version("orders", "{}");
-        let run = execution(&version, json!({}));
-        let frame = fiber(&run);
-        let deps = seeded(&version, &run, &frame, Vec::new()).await;
-
-        let batch = stage(&reconcile(&frame), &deps).await;
-
-        let events = batch.events();
-        assert_eq!(events.len(), 1, "the failure is the frame's entry");
-        let Object::Fiber(updated) = &events[0].object else {
-            panic!("the entry carries the Fiber");
-        };
-        let ExecutionState::Terminated { termination } = &updated.status.state else {
-            panic!("the frame was terminated: {:?}", updated.status.state);
-        };
-        assert!(
-            termination.reason.contains("not a state machine"),
-            "the reason says what was read: {}",
-            termination.reason
         );
     }
 
@@ -1493,9 +1532,9 @@ mod tests {
                     name: run.meta.name.clone(),
                     uid: run.meta.uid,
                 },
-                scope_path: "/root/0".to_string(),
                 input: Some(json!({"n": 0})),
                 slot: Some(0),
+                start_at: Some(path("Each").item_processor().state("Work")),
                 stop: None,
             },
             status: FiberStatus {
@@ -1520,7 +1559,10 @@ mod tests {
         let Object::Activity(activity) = &batch.events()[1].object else {
             panic!("the step follows its pointer");
         };
-        assert_eq!(activity.spec.state, "Work");
+        assert_eq!(
+            activity.spec.state,
+            path("Each").item_processor().state("Work")
+        );
         assert_eq!(
             activity.spec.input,
             json!({"n": 0}),
@@ -1551,7 +1593,13 @@ mod tests {
         let run = execution(&version, json!({"order": "a"}));
         let root = fiber(&run);
         let fan = running_step(&root, "Fan");
-        let child = child_frame(&run, &fan, 1, json!({"order": "a"}));
+        let child = child_frame(
+            &run,
+            &fan,
+            1,
+            json!({"order": "a"}),
+            Some(path("Fan").branch(1).state("B")),
+        );
         let storage = Arc::new(InMemoryStorage::default());
         let mut txn = storage.begin();
         txn.create_flow_version(version.clone());
@@ -1569,7 +1617,8 @@ mod tests {
             panic!("the step follows its pointer");
         };
         assert_eq!(
-            activity.spec.state, "B",
+            activity.spec.state,
+            path("Fan").branch(1).state("B"),
             "the slot names the second branch's StartAt"
         );
         assert_eq!(
@@ -1601,7 +1650,13 @@ mod tests {
         let run = execution(&version, json!({}));
         let root = fiber(&run);
         let fan = running_step(&root, "Fan");
-        let child = child_frame(&run, &fan, 2, json!({}));
+        let child = child_frame(
+            &run,
+            &fan,
+            2,
+            json!({}),
+            Some(path("Fan").branch(2).state("Missing")),
+        );
         let storage = Arc::new(InMemoryStorage::default());
         let mut txn = storage.begin();
         txn.create_flow_version(version.clone());
@@ -1622,14 +1677,20 @@ mod tests {
             panic!("the frame was terminated: {:?}", updated.status.state);
         };
         assert!(
-            termination.reason.contains("branch 2"),
-            "the reason names the slot: {}",
+            termination.reason.contains("Branches/2"),
+            "the reason names the branch: {}",
             termination.reason
         );
     }
 
     /// The frame a Map-or-Parallel step opened: owned by the step, carrying its slot.
-    fn child_frame(run: &Execution, step: &Activity, slot: u64, input: Value) -> Fiber {
+    fn child_frame(
+        run: &Execution,
+        step: &Activity,
+        slot: u64,
+        input: Value,
+        start_at: Option<spica_asl::StatePath>,
+    ) -> Fiber {
         let uid = ObjectUid::new(9 + slot);
         Fiber {
             meta: ObjectMeta::new(Fiber::child_key(&run.meta.name, &uid), uid, 100).with_owner(
@@ -1645,9 +1706,9 @@ mod tests {
                     name: run.meta.name.clone(),
                     uid: run.meta.uid,
                 },
-                scope_path: format!("/root/{slot}"),
                 input: Some(input),
                 slot: Some(slot),
+                start_at,
                 stop: None,
             },
             status: FiberStatus {

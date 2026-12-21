@@ -508,7 +508,10 @@ fn a_publish_whose_answer_was_lost_adds_another_version_when_retried() {
             let engine = server.engine.clone();
             async move {
                 engine
-                    .publish_flow_version("orders", r#"{"StartAt":"Other"}"#)
+                    .publish_flow_version(
+                        "orders",
+                        r#"{"StartAt":"Other","States":{"Other":{"Type":"Succeed"}}}"#,
+                    )
                     .await
             }
         });

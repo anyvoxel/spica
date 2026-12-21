@@ -532,10 +532,16 @@ mod tests {
             number,
             definition,
         )
+        .expect("the fixture definition compiles")
     }
 
     fn version(flow: &str, number: u64, now: i64) -> FlowVersion {
-        version_with(flow, number, "{}", now)
+        version_with(
+            flow,
+            number,
+            r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","End":true}}}"#,
+            now,
+        )
     }
 
     fn execution(name: &str, version: &FlowVersion, input: Value, now: i64) -> Execution {
@@ -804,7 +810,6 @@ mod tests {
             panic!("the entry carries the Fiber");
         };
         assert_eq!(fiber.meta.key(), Fiber::key(&run.meta.name));
-        assert_eq!(fiber.spec.scope_path, "/root");
         assert_eq!(fiber.spec.execution.name, run.meta.name);
         assert_eq!(fiber.spec.execution.uid, run.meta.uid);
         assert_eq!(
@@ -1240,7 +1245,20 @@ mod tests {
         };
 
         let (queue, jobs) = queue();
-        let version = version("orders", 1, 100);
+        let version = version_with(
+            "orders",
+            1,
+            r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","End":true}}}"#,
+            100,
+        );
+        let state = spica_asl::StatePath::root().state("Init");
+        let definition = version
+            .spec
+            .compiled
+            .states
+            .get(&state)
+            .cloned()
+            .expect("the fixture state is compiled");
         let run = execution("run-1", &version, json!({}), 100);
         let activity_uid = uid("uid-run-1-Init");
         let activity = Activity {
@@ -1255,7 +1273,8 @@ mod tests {
                 uid: run.meta.uid,
             }),
             spec: ActivitySpec {
-                state: "Init".to_string(),
+                state,
+                definition: Box::new(definition),
                 input: json!({}),
                 variables: Map::new(),
                 stop: None,

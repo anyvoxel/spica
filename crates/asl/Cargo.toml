@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+chrono.workspace = true
 jsonata-core.workspace = true
 jsonptr.workspace = true
 serde.workspace = true

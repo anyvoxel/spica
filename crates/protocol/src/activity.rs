@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use spica_asl::{CompiledState, StatePath};
 
 use crate::object::{ObjectKey, ObjectKind, ObjectMeta, ObjectName, ObjectUid};
 use crate::stop::{StopCause, Termination};
@@ -20,9 +21,11 @@ pub struct Activity {
 /// the run has asked it to stop.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivitySpec {
-    /// The state this Activity runs. It is a state-machine state name, not a label, so it may contain any
-    /// character.
-    pub state: String,
+    /// The full path of the state this Activity runs in the version's flattened state table.
+    pub state: StatePath,
+    /// The compiled state definition this Activity runs: carried on the row so reconciling does not
+    /// look the version up or parse its definition again.
+    pub definition: Box<CompiledState>,
     /// The input snapshot it was started with, taken from its Execution.
     pub input: Value,
     /// The variables in scope when it was activated, taken from its Execution. Together with `input` this
@@ -91,8 +94,8 @@ impl ActivityState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Continuation {
-    /// The frame activates this state next.
-    Next(String),
+    /// The frame activates the state at this path next.
+    Next(StatePath),
     /// Nothing follows this state: the path ends, and the ending says how.
     End(Ending),
 }
@@ -186,6 +189,19 @@ mod tests {
 
     use super::*;
     use crate::object::ObjectUid;
+    use spica_asl::{CompiledPassState, CompiledTransition};
+
+    fn path(name: &str) -> StatePath {
+        StatePath::root().state(name)
+    }
+
+    fn compiled_state() -> CompiledState {
+        CompiledState::Pass(CompiledPassState {
+            output: None,
+            assign: None,
+            transition: CompiledTransition::End,
+        })
+    }
 
     fn running_activity() -> Activity {
         let uid = ObjectUid::new(1);
@@ -199,7 +215,8 @@ mod tests {
                 100,
             ),
             spec: ActivitySpec {
-                state: "Init".to_string(),
+                state: path("Init"),
+                definition: Box::new(compiled_state()),
                 input: json!({"order": "a"}),
                 variables: Map::new(),
                 stop: None,
@@ -218,7 +235,7 @@ mod tests {
         let status = ActivityStatus {
             state: ActivityState::Completed {
                 output: json!({"order": "a"}),
-                continuation: Continuation::Next("After".to_string()),
+                continuation: Continuation::Next(path("After")),
                 assigned: None,
             },
             wait_until: None,
@@ -231,7 +248,7 @@ mod tests {
                 "state": {
                     "state": "completed",
                     "output": {"order": "a"},
-                    "continuation": {"next": "After"},
+                    "continuation": {"next": "/States/After"},
                     "assigned": null
                 }
             })
@@ -297,11 +314,12 @@ mod tests {
     #[test]
     fn an_activity_spec_without_variables_has_an_empty_scope() {
         let spec: ActivitySpec = serde_json::from_value(serde_json::json!({
-            "state": "Init",
+            "state": "/States/Init",
+            "definition": serde_json::to_value(compiled_state()).expect("the state encodes"),
             "input": {"order": "a"},
             "stop": null
         }))
-        .expect("an older row reads");
+        .expect("a row without variables reads");
 
         assert!(spec.variables.is_empty());
         assert!(spec.stop.is_none());
@@ -317,7 +335,7 @@ mod tests {
 
         activity.enter_completed(
             json!({"order": "a"}),
-            Continuation::Next("After".to_string()),
+            Continuation::Next(path("After")),
             Some(assigned.clone()),
             200,
         );
@@ -326,7 +344,7 @@ mod tests {
             activity.status.state,
             ActivityState::Completed {
                 output: json!({"order": "a"}),
-                continuation: Continuation::Next("After".to_string()),
+                continuation: Continuation::Next(path("After")),
                 assigned: Some(assigned),
             }
         );
@@ -396,7 +414,7 @@ mod tests {
         let mut activity = running_activity();
         activity.enter_completed(
             json!({"stale": true}),
-            Continuation::Next("Stale".to_string()),
+            Continuation::Next(path("Stale")),
             None,
             150,
         );

@@ -173,8 +173,8 @@ impl Engine {
     ///
     /// Returns the Execution the entry carries — pinned to the version's name and uid, `Running`, with the
     /// input it was started with — once that entry is durable on the log. An absent flow, an unpublished
-    /// version, or a name already taken is an error; whether the run itself can execute its definition is
-    /// decided afterwards, by the run's own status.
+    /// version, or a name already taken is an error. A published definition is already validated; failures
+    /// evaluating its expressions surface on the run's own status.
     ///
     /// The answer is at-least-once in the same way: a create whose answer never arrived left a run behind,
     /// so the retry is refused as [`AlreadyExists`](ExecutionError::AlreadyExists) rather than creating a

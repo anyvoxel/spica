@@ -17,10 +17,10 @@ const ENTRIES: &str = "entries";
 /// The stream's own bookkeeping, kept apart from the entries so a scan never meets a non-entry key.
 const META: &str = "meta";
 const FORMAT_VERSION_KEY: &[u8] = b"format_version";
-/// Bumped whenever an existing directory would be misread by the code that opens it. Format 2 replaced
-/// `cancel: bool` with a typed `stop` in the entries it stores, and folded each status's separate fields
-/// into one tagged `state`.
-const FORMAT_VERSION: u64 = 2;
+/// Bumped whenever an existing directory would be misread by the code that opens it. Format 4 stores the
+/// compiled state machine on FlowVersion and compiled state paths, definitions, and scope entry paths on
+/// Activity and Fiber rows.
+const FORMAT_VERSION: u64 = 4;
 
 /// A stream kept in one RocksDB directory. Opening it again resumes numbering where the last append left
 /// off; nothing outside the database is trusted to remember that.

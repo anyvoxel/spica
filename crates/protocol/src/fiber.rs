@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use spica_asl::StatePath;
 
 use crate::execution::ExecutionState;
 use crate::object::{ObjectKey, ObjectKind, ObjectMeta, ObjectName, ObjectRef, ObjectUid};
@@ -16,14 +17,11 @@ pub struct Fiber {
     pub status: FiberStatus,
 }
 
-/// What the frame is attached to and where in the scope it stands.
+/// What the frame is attached to and what it starts with.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FiberSpec {
     /// The run this frame belongs to. Resolution is by uid, so a recreated run is not followed.
     pub execution: ObjectRef,
-    /// The JSON Pointer of the scope this frame holds. A root frame is `/root`; a nested frame extends its
-    /// parent's path with the key it was entered under.
-    pub scope_path: String,
     /// The input the frame's first step starts with. `None` means the run's own input: a child frame opened
     /// for a Map item overrides it with that item, so the same activation path serves a run and an item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -32,6 +30,10 @@ pub struct FiberSpec {
     /// derived from its name, so results stay ordered however the children are read back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot: Option<u64>,
+    /// The compiled entry state of a child frame opened by a Map item or Parallel branch. A root frame
+    /// leaves this unset and starts at the compiled machine's `start_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_at: Option<StatePath>,
     /// The stop the owning run or frame asked for. The flag is recorded by the owner; the frame's own
     /// reconcile carries it out.
     pub stop: Option<StopCause>,
@@ -42,9 +44,9 @@ impl FiberSpec {
     pub fn root(execution: ObjectRef) -> Self {
         Self {
             execution,
-            scope_path: "/root".to_string(),
             input: None,
             slot: None,
+            start_at: None,
             stop: None,
         }
     }
@@ -112,16 +114,15 @@ mod tests {
         assert_eq!(key.name, execution);
     }
 
-    /// A root frame stands in `/root` and carries no stop of its own until its run asks.
+    /// A root frame names its run and carries no stop of its own until its run asks.
     #[test]
-    fn a_root_spec_names_the_run_and_its_scope() {
+    fn a_root_spec_names_the_run_and_carries_no_stop() {
         let spec = FiberSpec::root(ObjectRef {
             kind: ObjectKind::Execution,
             name: ObjectName::new("run-1").expect("the fixture name is valid"),
             uid: ObjectUid::new(1),
         });
 
-        assert_eq!(spec.scope_path, "/root");
         assert_eq!(spec.execution.kind, ObjectKind::Execution);
         assert!(spec.stop.is_none());
     }

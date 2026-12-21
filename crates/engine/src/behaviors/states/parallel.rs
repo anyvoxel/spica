@@ -1,8 +1,8 @@
 use serde_json::Value;
-use spica_asl::{ParallelState, StateMachine};
+use spica_asl::CompiledParallelState;
 use spica_protocol::{
-    Activity, ActivityState, Completion, Continuation, ExecutionState, Fiber, FiberSpec,
-    FiberStatus, ObjectKind, ObjectMeta, ObjectRef, StopCause,
+    Activity, ActivityState, Completion, ExecutionState, Fiber, FiberSpec, FiberStatus, ObjectKind,
+    ObjectMeta, ObjectRef, StopCause,
 };
 use tracing::{debug, info};
 
@@ -11,7 +11,7 @@ use crate::error::ExecutionError;
 use crate::runtime::ReconcileCtx;
 
 use super::{
-    complete_failed_step, evaluate_assign, evaluate_field, fail_query_evaluation, require_defined,
+    complete_failed_step, evaluate_assign, evaluate_field, fail_query_evaluation,
     terminate_inconsistent, to_continuation,
 };
 
@@ -27,35 +27,13 @@ impl ParallelStateReconciler {
     pub(crate) async fn reconcile(
         ctx: &mut ReconcileCtx,
         mut activity: Activity,
-        parallel: &ParallelState,
-        machine: &StateMachine,
+        parallel: &CompiledParallelState,
         fiber: &Fiber,
     ) -> Result<(), ExecutionError> {
         if activity.status.state != ActivityState::Running {
             return Ok(());
         }
         let continuation = to_continuation(&parallel.transition);
-        if let Continuation::Next(next) = &continuation
-            && let Err(reason) = require_defined(machine, &activity.spec.state, next)
-        {
-            return terminate_inconsistent(ctx, activity, reason).await;
-        }
-        if parallel.branches.is_empty() {
-            let reason = format!(
-                "the Parallel state {:?} defines no branch",
-                activity.spec.state
-            );
-            return terminate_inconsistent(ctx, activity, reason).await;
-        }
-        for (index, branch) in parallel.branches.iter().enumerate() {
-            if !branch.states.contains_key(&branch.start_at) {
-                let reason = format!(
-                    "the branch {index} of the Parallel state {:?} starts at {:?}, which it does not define",
-                    activity.spec.state, branch.start_at
-                );
-                return terminate_inconsistent(ctx, activity, reason).await;
-            }
-        }
 
         // Children exist once, all written by the look that opened them, so their presence is what tells a
         // later look it has work to aggregate rather than work to open.
@@ -72,7 +50,8 @@ impl ParallelStateReconciler {
             if child.spec.slot != Some(index as u64) {
                 let reason = format!(
                     "the Parallel state {:?} opened a branch at slot {:?} where slot {index} belongs",
-                    activity.spec.state, child.spec.slot
+                    activity.spec.state.state_name(),
+                    child.spec.slot
                 );
                 return terminate_inconsistent(ctx, activity, reason).await;
             }
@@ -102,7 +81,7 @@ impl ParallelStateReconciler {
                 ExecutionState::Cancelled => {
                     let reason = format!(
                         "the branch at slot {index} of the Parallel state {:?} was cancelled while the state was running",
-                        activity.spec.state
+                        activity.spec.state.state_name()
                     );
                     return terminate_inconsistent(ctx, activity, reason).await;
                 }
@@ -114,7 +93,7 @@ impl ParallelStateReconciler {
         let output = match &parallel.output {
             Some(value) => match evaluate_field(
                 &activity,
-                format!("the Output of {:?}", activity.spec.state),
+                format!("the Output of {:?}", activity.spec.state.state_name()),
                 value,
             ) {
                 Ok(output) => output,
@@ -125,7 +104,7 @@ impl ParallelStateReconciler {
         let assigned = match evaluate_assign(
             &activity,
             &parallel.assign,
-            format!("the Assign of {:?}", activity.spec.state),
+            format!("the Assign of {:?}", activity.spec.state.state_name()),
         ) {
             Ok(assigned) => assigned,
             Err(cause) => return fail_query_evaluation(ctx, activity, cause),
@@ -165,13 +144,13 @@ impl ParallelStateReconciler {
     async fn open_branches(
         ctx: &mut ReconcileCtx,
         activity: Activity,
-        parallel: &ParallelState,
+        parallel: &CompiledParallelState,
         fiber: &Fiber,
     ) -> Result<(), ExecutionError> {
         let input = match &parallel.arguments {
             Some(value) => match evaluate_field(
                 &activity,
-                format!("the Arguments of {:?}", activity.spec.state),
+                format!("the Arguments of {:?}", activity.spec.state.state_name()),
                 value,
             ) {
                 Ok(input) => input,
@@ -190,7 +169,7 @@ impl ParallelStateReconciler {
             uid: activity.meta.uid,
         };
         let count = parallel.branches.len();
-        for index in 0..count {
+        for (index, start_at) in parallel.branches.iter().enumerate() {
             let uid = ctx.next_uid();
             let slot = index as u64;
             ctx.txn().create_fiber(Fiber {
@@ -198,9 +177,9 @@ impl ParallelStateReconciler {
                     .with_owner(owner.clone()),
                 spec: FiberSpec {
                     execution: execution.clone(),
-                    scope_path: format!("{}/{slot}", fiber.spec.scope_path),
                     input: Some(input.clone()),
                     slot: Some(slot),
+                    start_at: Some(start_at.clone()),
                     stop: None,
                 },
                 status: FiberStatus {

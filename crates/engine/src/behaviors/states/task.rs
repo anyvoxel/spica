@@ -1,5 +1,5 @@
 use serde_json::{Map, Value};
-use spica_asl::{IntOrExpr, StateMachine, TaskState};
+use spica_asl::{CompiledTaskState, CompiledTaskTimeoutSeconds, MAX_TASK_SECONDS};
 use spica_jsonata::EvaluationContext;
 use spica_protocol::{
     Activity, ActivityState, Continuation, Job, JobSpec, JobState, JobStatus, ObjectKind,
@@ -13,16 +13,12 @@ use crate::request::Request;
 use crate::runtime::ReconcileCtx;
 
 use super::{
-    complete_failed_step, evaluate_field, fail_query_evaluation, require_defined,
-    terminate_inconsistent, to_continuation,
+    complete_failed_step, evaluate_field, fail_query_evaluation, terminate_inconsistent,
+    to_continuation,
 };
 
 /// The error ASL reports when a task runs past its `TimeoutSeconds`.
 const TIMEOUT_ERROR: &str = "States.Timeout";
-
-/// The largest number of seconds a `TimeoutSeconds` may hold; ASL gives a task's timeout the bound it gives
-/// a Wait.
-const MAX_TASK_SECONDS: i64 = 99_999_999;
 
 /// Runs a Task state: creates the Job a worker claims, waits for its outcome, and records the step's end.
 pub(crate) struct TaskStateReconciler;
@@ -36,16 +32,10 @@ impl TaskStateReconciler {
     pub(crate) async fn reconcile(
         ctx: &mut ReconcileCtx,
         activity: Activity,
-        task: &TaskState,
-        machine: &StateMachine,
+        task: &CompiledTaskState,
         execution: &ObjectName,
     ) -> Result<(), ExecutionError> {
         let continuation = to_continuation(&task.transition);
-        if let Continuation::Next(next) = &continuation
-            && let Err(reason) = require_defined(machine, &activity.spec.state, next)
-        {
-            return terminate_inconsistent(ctx, activity, reason).await;
-        }
         // A step under a stop settled before reaching here, and running the state would overwrite that.
         if activity.status.state != ActivityState::Running {
             return Ok(());
@@ -57,7 +47,7 @@ impl TaskStateReconciler {
         if !jobs.is_empty() {
             let reason = format!(
                 "the state {:?} owns {} jobs, but one task is one job",
-                activity.spec.state,
+                activity.spec.state.state_name(),
                 jobs.len() + 1
             );
             return terminate_inconsistent(ctx, activity, reason).await;
@@ -70,13 +60,13 @@ impl TaskStateReconciler {
     async fn create(
         ctx: &mut ReconcileCtx,
         mut activity: Activity,
-        task: &TaskState,
+        task: &CompiledTaskState,
         execution: &ObjectName,
     ) -> Result<(), ExecutionError> {
         let arguments = match &task.arguments {
             Some(arguments) => match evaluate_field(
                 &activity,
-                format!("the Arguments of {:?}", activity.spec.state),
+                format!("the Arguments of {:?}", activity.spec.state.state_name()),
                 arguments,
             ) {
                 Ok(arguments) => arguments,
@@ -133,7 +123,7 @@ impl TaskStateReconciler {
     async fn advance(
         ctx: &mut ReconcileCtx,
         activity: Activity,
-        task: &TaskState,
+        task: &CompiledTaskState,
         job: Job,
         continuation: Continuation,
     ) -> Result<(), ExecutionError> {
@@ -195,7 +185,7 @@ impl TaskStateReconciler {
             code: TerminationCode::Timeout,
             reason: format!(
                 "the task state {:?} exceeded its deadline at {deadline}",
-                activity.spec.state
+                activity.spec.state.state_name()
             ),
         };
         ctx.send_request(Request::StopObject {
@@ -215,7 +205,7 @@ impl TaskStateReconciler {
     fn complete(
         ctx: &mut ReconcileCtx,
         mut activity: Activity,
-        task: &TaskState,
+        task: &CompiledTaskState,
         result: &Value,
         continuation: Continuation,
     ) -> Result<(), ExecutionError> {
@@ -230,7 +220,7 @@ impl TaskStateReconciler {
                 Err(error) => {
                     let cause = format!(
                         "the Output of {:?} could not be evaluated: {error}",
-                        activity.spec.state
+                        activity.spec.state.state_name()
                     );
                     return fail_query_evaluation(ctx, activity, cause);
                 }
@@ -248,7 +238,7 @@ impl TaskStateReconciler {
                         Err(error) => {
                             let cause = format!(
                                 "the Assign of {:?} for the variable {name:?} could not be evaluated: {error}",
-                                activity.spec.state
+                                activity.spec.state.state_name()
                             );
                             return fail_query_evaluation(ctx, activity, cause);
                         }
@@ -268,16 +258,19 @@ impl TaskStateReconciler {
     /// deadline.
     fn deadline(
         activity: &Activity,
-        task: &TaskState,
+        task: &CompiledTaskState,
         now: i64,
     ) -> Result<Option<i64>, DeadlineError> {
         let Some(timeout) = &task.timeout_seconds else {
             return Ok(None);
         };
-        let description = format!("the TimeoutSeconds of {:?}", activity.spec.state);
+        let description = format!(
+            "the TimeoutSeconds of {:?}",
+            activity.spec.state.state_name()
+        );
         let seconds = match timeout {
-            IntOrExpr::Int(seconds) => *seconds,
-            IntOrExpr::Expr(expression) => {
+            CompiledTaskTimeoutSeconds::Literal(seconds) => *seconds,
+            CompiledTaskTimeoutSeconds::Expr(expression) => {
                 let value = evaluate_field(
                     activity,
                     &description,

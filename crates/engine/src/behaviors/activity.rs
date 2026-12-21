@@ -82,12 +82,12 @@ impl TaskDispatcher for ActivityTaskDispatcher {
     }
 }
 
-/// Reconciles an Activity: it resolves the definition the Activity runs, then hands the state to the
-/// reconciler for its type.
+/// Reconciles an Activity: it checks the owning chain is still active, then hands the compiled state the
+/// Activity carries to the reconciler for its type.
 ///
-/// The resolution failures — a missing owner, a recreated version, an unparsable machine — belong here
-/// because no state can run without them. What a state means, its transitions and data, belongs to the
-/// state's own reconciler, so nothing outside it has to know a state's type.
+/// The ownership failures — a missing owner or a recreated one — belong here because no state can run
+/// without a frame to record its outcome on. What a state means, its transitions and data, belongs to
+/// the state's own reconciler, so nothing outside it has to know a state's type.
 struct ActivityReconciler {
     key: ObjectKey,
 }
@@ -157,10 +157,10 @@ impl Task for ActivityReconciler {
             debug!(activity = %self.key, fiber = %fiber_key, "the occupying fiber is being deleted");
             return Ok(());
         }
-        let machine = match machine::resolve_machine(ctx, &fiber).await {
-            Ok(Some(machine)) => machine,
+        match machine::chain_is_active(ctx, &fiber).await {
+            Ok(true) => {}
             // An owner on the chain is leaving: its mark is about to reach this Activity as well.
-            Ok(None) => {
+            Ok(false) => {
                 debug!(activity = %self.key, "an owner of the activity is being deleted");
                 return Ok(());
             }
@@ -168,12 +168,9 @@ impl Task for ActivityReconciler {
             Err(MachineError::Inconsistent(reason)) => {
                 return states::terminate_inconsistent(ctx, activity, reason).await;
             }
-        };
-        let Some(state) = machine.states.get(&activity.spec.state) else {
-            let reason = format!("the state {:?} is not defined", activity.spec.state);
-            return states::terminate_inconsistent(ctx, activity, reason).await;
-        };
-        states::reconcile_state(ctx, activity, state, &machine, &fiber).await
+        }
+        let state = activity.spec.definition.as_ref().clone();
+        states::reconcile_state(ctx, activity, &state, &fiber).await
     }
 }
 
@@ -504,6 +501,7 @@ mod tests {
             1,
             definition,
         )
+        .expect("the fixture definition compiles")
     }
 
     fn execution(version: &FlowVersion, input: Value) -> Execution {
@@ -547,8 +545,21 @@ mod tests {
         }
     }
 
-    fn activity(execution: &Execution, frame: &Fiber, state: &str) -> Activity {
+    fn activity(
+        version: &FlowVersion,
+        execution: &Execution,
+        frame: &Fiber,
+        state: &str,
+    ) -> Activity {
         let uid = ObjectUid::new(5);
+        let path = spica_asl::StatePath::root().state(state);
+        let definition = version
+            .spec
+            .compiled
+            .states
+            .get(&path)
+            .cloned()
+            .expect("the fixture state is compiled");
         Activity {
             meta: ObjectMeta::new(Activity::key(&execution.meta.name, &uid), uid, 100).with_owner(
                 ObjectRef {
@@ -558,7 +569,8 @@ mod tests {
                 },
             ),
             spec: ActivitySpec {
-                state: state.to_string(),
+                state: path,
+                definition: Box::new(definition),
                 input: execution.spec.input.clone(),
                 variables: frame.status.variables.clone(),
                 stop: None,
@@ -575,8 +587,18 @@ mod tests {
     fn started(version: &FlowVersion, input: Value, state: &str) -> (Execution, Fiber, Activity) {
         let run = execution(version, input);
         let frame = fiber(&run);
-        let activity = activity(&run, &frame, state);
+        let activity = activity(version, &run, &frame, state);
         (run, frame, activity)
+    }
+
+    fn child_start_at(activity: &Activity, slot: u64) -> Option<spica_asl::StatePath> {
+        match activity.spec.definition.as_ref() {
+            spica_asl::CompiledState::Map(map) => Some(map.item_processor.clone()),
+            spica_asl::CompiledState::Parallel(parallel) => {
+                parallel.branches.get(slot as usize).cloned()
+            }
+            _ => None,
+        }
     }
 
     /// An item frame the step opened: owned by the step, carrying its slot and its item as input.
@@ -595,9 +617,9 @@ mod tests {
                     name: execution.meta.name.clone(),
                     uid: execution.meta.uid,
                 },
-                scope_path: format!("/root/{slot}"),
                 input: Some(json!({ "n": slot })),
                 slot: Some(slot),
+                start_at: child_start_at(activity, slot),
                 stop: None,
             },
             status: FiberStatus {
@@ -631,9 +653,9 @@ mod tests {
                     name: execution.meta.name.clone(),
                     uid: execution.meta.uid,
                 },
-                scope_path: format!("/root/{slot}"),
                 input: Some(input),
                 slot: Some(slot),
+                start_at: child_start_at(activity, slot),
                 stop: None,
             },
             status: FiberStatus {
@@ -962,7 +984,7 @@ mod tests {
         assert_eq!(completed(activity).0, &json!({"order": "a"}));
         assert_eq!(
             completed(activity).1,
-            &Continuation::Next("After".to_string())
+            &Continuation::Next(spica_asl::StatePath::root().state("After"))
         );
         let assigned = completed(activity).2.as_ref().expect("the state assigned");
         assert_eq!(assigned.get("memo"), Some(&json!("a-memo")));
@@ -1102,46 +1124,6 @@ mod tests {
         }
     }
 
-    /// A Wait definition that states its deadline or transition wrongly cannot run, so the Activity
-    /// terminates with a reason naming what is wrong.
-    #[tokio::test]
-    async fn a_wait_definition_the_engine_cannot_run_terminates_the_activity() {
-        let definitions = [
-            (
-                r#"{"StartAt":"Init","States":{"Init":{"Type":"Wait","Seconds":-1,"End":true}}}"#,
-                "not an integer from 0 to 99999999",
-            ),
-            (
-                r#"{"StartAt":"Init","States":{"Init":{"Type":"Wait","Seconds":100000000,"End":true}}}"#,
-                "not an integer from 0 to 99999999",
-            ),
-            (
-                r#"{"StartAt":"Init","States":{"Init":{"Type":"Wait","Timestamp":"tomorrow","End":true}}}"#,
-                "not an RFC3339 timestamp",
-            ),
-            (
-                r#"{"StartAt":"Init","States":{"Init":{"Type":"Wait","Seconds":0,"Next":"Ghost"}}}"#,
-                "Ghost",
-            ),
-        ];
-        for (definition, expected) in definitions {
-            let version = version("orders", definition);
-            let (run, frame, activity) = started(&version, json!({}), "Init");
-            let deps = seeded(&version, &run, &frame, &activity).await;
-
-            let batch = stage(&reconcile(activity.meta.key()), &deps).await;
-
-            let Object::Activity(activity) = &batch.events()[0].object else {
-                panic!("the entry carries the Activity");
-            };
-            let reason = &terminated(activity).reason;
-            assert!(
-                reason.contains(expected),
-                "the reason names what is wrong with {definition}: {reason}"
-            );
-        }
-    }
-
     /// A Wait's data fields are evaluated only when the wait completes, and a failure there ends the step
     /// under ASL's query evaluation error.
     #[tokio::test]
@@ -1191,31 +1173,8 @@ mod tests {
         assert_eq!(completed(activity).0, &json!({"order": "a"}));
         assert_eq!(
             completed(activity).1,
-            &Continuation::Next("After".to_string()),
+            &Continuation::Next(spica_asl::StatePath::root().state("After")),
             "the run is told where to go next"
-        );
-    }
-
-    /// `Next` has to name a state the definition contains; a dangling transition is a definition the engine
-    /// cannot run, so the Activity is terminated instead of activating a state that does not exist.
-    #[tokio::test]
-    async fn a_next_that_names_an_undefined_state_terminates_the_activity() {
-        let definition = r#"{"StartAt":"Init","States":{
-            "Init":{"Type":"Pass","Next":"Ghost"}
-        }}"#;
-        let version = version("orders", definition);
-        let (run, frame, activity) = started(&version, json!({}), "Init");
-        let deps = seeded(&version, &run, &frame, &activity).await;
-
-        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
-
-        let Object::Activity(activity) = &batch.events()[0].object else {
-            panic!("the entry carries the Activity");
-        };
-        let reason = &terminated(activity).reason;
-        assert!(
-            reason.contains("Ghost"),
-            "the reason names the missing state: {reason}"
         );
     }
 
@@ -1264,7 +1223,7 @@ mod tests {
             .status
             .variables
             .insert("memo".to_string(), json!("memo-a"));
-        let activity = activity(&run, &frame, "Init");
+        let activity = activity(&version, &run, &frame, "Init");
         let deps = seeded(&version, &run, &frame, &activity).await;
 
         let batch = stage(&reconcile(activity.meta.key()), &deps).await;
@@ -1436,45 +1395,6 @@ mod tests {
         assert!(
             cause.contains("1 +"),
             "the cause names the expression: {cause}"
-        );
-    }
-
-    /// The Activity names its state, but the definition does not have to contain it: activation and
-    /// execution read the definition separately, and the mismatch terminates the Activity.
-    #[tokio::test]
-    async fn an_undefined_state_terminates_the_activity() {
-        let version = version("orders", PASS_THROUGH);
-        let (run, frame, activity) = started(&version, json!({}), "Ghost");
-        let deps = seeded(&version, &run, &frame, &activity).await;
-
-        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
-
-        let Object::Activity(activity) = &batch.events()[0].object else {
-            panic!("the entry carries the Activity");
-        };
-        let reason = &terminated(activity).reason;
-        assert!(
-            reason.contains("Ghost"),
-            "the reason names the state: {reason}"
-        );
-    }
-
-    /// A definition that does not parse cannot be run, and the reason carries the parser's message.
-    #[tokio::test]
-    async fn a_definition_that_does_not_parse_terminates_the_activity() {
-        let version = version("orders", "{}");
-        let (run, frame, activity) = started(&version, json!({}), "Init");
-        let deps = seeded(&version, &run, &frame, &activity).await;
-
-        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
-
-        let Object::Activity(activity) = &batch.events()[0].object else {
-            panic!("the entry carries the Activity");
-        };
-        let reason = &terminated(activity).reason;
-        assert!(
-            reason.contains("not a state machine"),
-            "the reason says what was read: {reason}"
         );
     }
 
@@ -1939,55 +1859,6 @@ mod tests {
         );
     }
 
-    /// A MaxConcurrency the state cannot honor is refused instead of silently ignored: the items would run
-    /// in a shape the definition did not ask for.
-    #[tokio::test]
-    async fn a_map_with_a_concurrency_limit_terminates() {
-        let definition = r#"{"StartAt":"Each","States":{
-            "Each":{"Type":"Map",
-                "Items":[{"n":0}],
-                "MaxConcurrency":1,
-                "ItemProcessor":{"StartAt":"Work","States":{"Work":{"Type":"Pass","End":true}}},
-                "End":true}
-        }}"#;
-        let version = version("orders", definition);
-        let (run, frame, activity) = started(&version, json!({}), "Each");
-        let deps = seeded(&version, &run, &frame, &activity).await;
-
-        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
-
-        let Object::Activity(activity) = &batch.events()[0].object else {
-            panic!("the entry carries the Activity");
-        };
-        assert!(
-            terminated(activity).reason.contains("MaxConcurrency"),
-            "the reason names the field: {}",
-            terminated(activity).reason
-        );
-    }
-
-    /// A Map without an ItemProcessor has nothing to run, so the step is terminated rather than completed.
-    #[tokio::test]
-    async fn a_map_without_an_item_processor_terminates() {
-        let definition = r#"{"StartAt":"Each","States":{
-            "Each":{"Type":"Map","Items":[{"n":0}],"End":true}
-        }}"#;
-        let version = version("orders", definition);
-        let (run, frame, activity) = started(&version, json!({}), "Each");
-        let deps = seeded(&version, &run, &frame, &activity).await;
-
-        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
-
-        let Object::Activity(activity) = &batch.events()[0].object else {
-            panic!("the entry carries the Activity");
-        };
-        assert!(
-            terminated(activity).reason.contains("ItemProcessor"),
-            "the reason names the missing field: {}",
-            terminated(activity).reason
-        );
-    }
-
     /// A stop on a Map reaches its item frames first and holds the step in `Cancelling` until they settle.
     #[tokio::test]
     async fn cancelling_a_map_asks_its_item_frames_to_stop_first() {
@@ -2132,7 +2003,6 @@ mod tests {
                 Some(json!({"order": "state"})),
                 "every branch starts from the state's input"
             );
-            assert_eq!(child.spec.scope_path, format!("/root/{slot}"));
             assert_eq!(
                 child.meta.owner.as_ref(),
                 Some(&ObjectRef {
@@ -2238,53 +2108,6 @@ mod tests {
         assert_eq!(completed(activity).0, &json!({"saw": "a"}));
         let assigned = completed(activity).2.as_ref().expect("the state assigned");
         assert_eq!(assigned.get("memo"), Some(&json!("a-memo")));
-    }
-
-    /// A Parallel without branches has nothing to run, so the step is terminated rather than completed.
-    #[tokio::test]
-    async fn a_parallel_with_no_branches_terminates() {
-        let definition = r#"{"StartAt":"Fan","States":{
-            "Fan":{"Type":"Parallel","Branches":[],"End":true}
-        }}"#;
-        let version = version("orders", definition);
-        let (run, frame, activity) = started(&version, json!({}), "Fan");
-        let deps = seeded(&version, &run, &frame, &activity).await;
-
-        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
-
-        let Object::Activity(activity) = &batch.events()[0].object else {
-            panic!("the entry carries the Activity");
-        };
-        assert!(
-            terminated(activity).reason.contains("branch"),
-            "the reason names the missing branches: {}",
-            terminated(activity).reason
-        );
-    }
-
-    /// A branch whose `StartAt` is not one of its own states cannot run, so the step is terminated with a
-    /// reason naming the branch.
-    #[tokio::test]
-    async fn a_parallel_branch_that_starts_at_an_undefined_state_terminates() {
-        let definition = r#"{"StartAt":"Fan","States":{
-            "Fan":{"Type":"Parallel","Branches":[
-                {"StartAt":"Ghost","States":{"A":{"Type":"Pass","End":true}}}
-            ],"End":true}
-        }}"#;
-        let version = version("orders", definition);
-        let (run, frame, activity) = started(&version, json!({}), "Fan");
-        let deps = seeded(&version, &run, &frame, &activity).await;
-
-        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
-
-        let Object::Activity(activity) = &batch.events()[0].object else {
-            panic!("the entry carries the Activity");
-        };
-        assert!(
-            terminated(activity).reason.contains("Ghost"),
-            "the reason names the missing state: {}",
-            terminated(activity).reason
-        );
     }
 
     /// A branch's failure fails the state with that branch's verdict, and the branches still running are
