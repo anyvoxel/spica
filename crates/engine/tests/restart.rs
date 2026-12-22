@@ -5,9 +5,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use spica_engine::{
-    Engine, EngineBuilder, Execution, ExecutionError, ExecutionState, LogStream, Storage,
-};
+use spica_engine::{Engine, EngineBuilder, Execution, ExecutionState, LogStream, Storage};
+use spica_logstream::TailState;
 use spica_logstream_rocksdb::RocksDbLogStream;
 use spica_storage_rocksdb::RocksDbStorage;
 
@@ -16,7 +15,7 @@ const DEFINITION: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","E
 /// RocksDB releases a directory only once its last handle is dropped, and the runtime keeps its handles a
 /// moment after the engine it served is gone — so a reopen waits for the lock instead of assuming the
 /// shutdown has already run.
-async fn reopen<T>(mut open: impl FnMut() -> Result<T, ExecutionError>) -> T {
+async fn reopen<T, E: std::fmt::Display>(mut open: impl FnMut() -> Result<T, E>) -> T {
     for _ in 0..500 {
         if let Ok(seam) = open() {
             return seam;
@@ -72,18 +71,8 @@ async fn execution_until(
 }
 
 async fn entry_count(logstream: &Arc<dyn LogStream>) -> u64 {
-    let mut count = 0;
-    let mut position = 1;
-    while logstream
-        .stream_read(position)
-        .await
-        .expect("the read succeeds")
-        .is_some()
-    {
-        count += 1;
-        position += 1;
-    }
-    count
+    let TailState::Open(tail) = logstream.find_tail().await.expect("the tail reads");
+    tail.as_u64().saturating_sub(1)
 }
 
 /// The server a caller stopped must come back as it was, and the log it resumes must be the same history —
@@ -163,8 +152,8 @@ async fn a_restart_recovers_the_state_and_continues_the_log() {
     flow_until(&engine, "orders-2").await;
     assert_eq!(
         entry_count(&logstream).await,
-        entries + 1,
-        "the next request appends after the recovered position"
+        entries + 2,
+        "the next request appends its flow and version after the recovered position"
     );
     assert_eq!(
         engine

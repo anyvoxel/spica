@@ -11,7 +11,7 @@ use spica_engine::{
     ObjectKind, ObjectName, ObjectUid,
 };
 
-use support::{TestDirs, open_log, open_storage};
+use support::{TestDirs, open_log, open_storage, read_event};
 
 /// The definition every flow starts with.
 const INITIAL: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","End":true}}}"#;
@@ -161,13 +161,10 @@ async fn an_accepted_create_has_already_reached_the_log() {
         .await
         .expect("the request is accepted");
 
-    let (position, entry) = logstream
-        .stream_read(1)
+    let event = read_event(&logstream, 1)
         .await
-        .expect("the read succeeds")
         .expect("the create returned only after its entry was durable");
-    assert_eq!(position, 1, "the create's entry is the log's first");
-    let Object::Flow(durable) = &entry.events()[0].object else {
+    let Object::Flow(durable) = &event.object else {
         panic!("the entry the create wrote carries the Flow");
     };
     assert_eq!(
@@ -215,11 +212,7 @@ async fn creating_the_same_flow_twice_keeps_the_first_incarnation() {
         "a duplicated create leaves one version"
     );
     assert!(
-        logstream
-            .stream_read(2)
-            .await
-            .expect("the read succeeds")
-            .is_none(),
+        read_event(&logstream, 3).await.is_none(),
         "the repeated request appended nothing"
     );
 }
@@ -329,12 +322,8 @@ async fn publishing_appends_a_version_and_moves_the_pointer() {
         "each definition stays readable under its own version"
     );
     assert!(
-        logstream
-            .stream_read(4)
-            .await
-            .expect("the read succeeds")
-            .is_none(),
-        "each publish is one entry: create, then two publishes"
+        read_event(&logstream, 7).await.is_none(),
+        "the create and two publishes are three batches of two records"
     );
 }
 
@@ -392,11 +381,7 @@ async fn publishing_to_an_absent_flow_writes_nothing() {
             .is_empty()
     );
     assert!(
-        logstream
-            .stream_read(1)
-            .await
-            .expect("the read succeeds")
-            .is_none(),
+        read_event(&logstream, 1).await.is_none(),
         "a refused publish appended nothing"
     );
 }
@@ -429,11 +414,7 @@ async fn an_invalid_definition_is_refused_at_create_and_publish() {
         "a refused create leaves no flow"
     );
     assert!(
-        logstream
-            .stream_read(1)
-            .await
-            .expect("the read succeeds")
-            .is_none(),
+        read_event(&logstream, 1).await.is_none(),
         "a refused create appends nothing"
     );
 
@@ -472,11 +453,7 @@ async fn an_invalid_definition_is_refused_at_create_and_publish() {
         "a refused publish creates no version row"
     );
     assert!(
-        logstream
-            .stream_read(2)
-            .await
-            .expect("the read succeeds")
-            .is_none(),
+        read_event(&logstream, 3).await.is_none(),
         "a refused publish appends nothing"
     );
 }

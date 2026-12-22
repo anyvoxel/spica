@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tracing::{debug, error};
 
 use spica_logstream::LogStream;
-use spica_protocol::ObjectKey;
+use spica_protocol::{ObjectKey, encode_batch};
 
 use crate::error::fatal;
 use crate::runtime::Task;
@@ -69,9 +69,9 @@ pub(crate) fn bind<L: LogStream + ?Sized + 'static>(
                 return;
             }
 
-            // Taking the batch out drops the session's transaction uncommitted, by design: the applier is
-            // what writes the projection, from the entry this append produces. The side effects leave with
-            // it, because only the runnable task learns whether the entry made it.
+            // The batch's records share one creation time, taken from the engine clock rather than from
+            // the objects the events describe.
+            let created_at = ctx.now();
             let side_effects = ctx.take_side_effects();
             let batch = ctx.into_batch();
             if batch.events().is_empty() {
@@ -87,22 +87,31 @@ pub(crate) fn bind<L: LogStream + ?Sized + 'static>(
                 return;
             }
 
-            match logstream.append(&batch).await {
-                Ok(position) => {
+            let records = match encode_batch(&batch, created_at) {
+                Ok(records) => records,
+                Err(error) => fatal(
+                    &crate::error::ExecutionError::Log(error.to_string()),
+                    "encoding a batch for the log failed",
+                ),
+            };
+            match logstream.append_batch(records).await {
+                Ok(range) => {
                     debug!(
                         key = %held,
-                        position,
+                        first_lsn = %range.first(),
+                        last_lsn = %range.last(),
                         events = batch.events().len(),
                         "appended a batch"
                     );
                     // The write is durable now, so this is the first moment a side effect may run.
                     side_effects.flush();
-                    // Durable, but not yet visible: the object stays held until the applier applies this entry.
+                    // Durable, but not yet visible: the object stays held until the applier applies the
+                    // batch's last LSN.
                     if let Some(scheduler) = scheduler.upgrade() {
-                        scheduler.appended(position, &held);
+                        scheduler.appended(range.last(), &held);
                     }
                 }
-                Err(error) => fatal(&error, "appending to the log failed"),
+                Err(error) => fatal(&error.into(), "appending to the log failed"),
             }
         }),
     }
@@ -117,7 +126,25 @@ mod tests {
     use crate::error::ExecutionError;
     use crate::runtime::Reply;
     use crate::testing::{NoopTask, TestSeams, flow, flow_key};
-    use spica_protocol::{Flow, Object};
+    use spica_logstream::{Lsn, ReadEnd};
+    use spica_protocol::{Flow, Object, decode_event};
+
+    async fn read_event(logstream: &Arc<dyn LogStream>, lsn: u64) -> Option<Object> {
+        let lsn = Lsn::new(lsn);
+        let mut reader = logstream
+            .read_stream(lsn, ReadEnd::Inclusive(lsn))
+            .await
+            .expect("the read opens");
+        reader
+            .next()
+            .await
+            .expect("the read succeeds")
+            .map(|entry| {
+                decode_event(&entry.record)
+                    .expect("the event decodes")
+                    .object
+            })
+    }
 
     /// A task that stages one update: the shape any task's write takes.
     struct Stages {
@@ -248,15 +275,9 @@ mod tests {
         );
         runnable.run().await;
 
-        let (position, entry) = logstream
-            .stream_read(1)
-            .await
-            .expect("the read succeeds")
-            .expect("the runnable task appended an entry");
-        assert_eq!(position, 1, "the entry landed at the log's first position");
         assert_eq!(
-            entry.events()[0].object,
-            Object::from(staged),
+            read_event(&logstream, 1).await,
+            Some(Object::from(staged)),
             "the entry carries what the reconcile staged"
         );
 
@@ -266,7 +287,7 @@ mod tests {
             "durable but not yet visible still holds the object"
         );
 
-        scheduler.applied(position);
+        scheduler.applied(Lsn::new(1));
         assert_eq!(
             handed_out(&runnable_tasks).expect("the object is free once its change is visible"),
             flow_key("c")
@@ -290,11 +311,7 @@ mod tests {
             .await;
 
         assert!(
-            logstream
-                .stream_read(1)
-                .await
-                .expect("the read succeeds")
-                .is_none(),
+            read_event(&logstream, 1).await.is_none(),
             "a reconcile that failed wrote nothing"
         );
         scheduler.push(Box::new(NoopTask::new(flow_key("c"))));
@@ -320,11 +337,7 @@ mod tests {
             .await;
 
         assert!(
-            logstream
-                .stream_read(1)
-                .await
-                .expect("the read succeeds")
-                .is_none(),
+            read_event(&logstream, 1).await.is_none(),
             "a task that staged nothing wrote nothing"
         );
         scheduler.push(Box::new(NoopTask::new(flow_key("c"))));

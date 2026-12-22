@@ -5,11 +5,13 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+bytes.workspace = true
 # Rows carry caller data as-is (an Execution's input, an Activity's output), so the value type is JSON.
 serde_json.workspace = true
 # A durable backend records the same rows it folds, so the row types own their wire format.
 # A FlowVersion carries the compiled state machine its Activities run from.
 spica-asl.workspace = true
+spica-logstream.workspace = true
 serde = { workspace = true }
 thiserror.workspace = true
 ulid.workspace = true

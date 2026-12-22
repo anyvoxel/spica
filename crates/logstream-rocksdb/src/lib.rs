@@ -1,150 +1,236 @@
-//! A durable [`LogStream`] on RocksDB: every entry is one key, and an append returns only after its entry
-//! is on disk.
+//! A durable [`LogStream`] on RocksDB: records are keyed by LSN, and one batch lands in one write.
 
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use rocksdb::{ColumnFamily, DB, IteratorMode, Options, WriteOptions};
+use bytes::Bytes;
+use rocksdb::{ColumnFamily, DB, IteratorMode, Options, WriteBatch, WriteOptions};
+use tokio::sync::watch;
 use tracing::info;
 
-use spica_logstream::LogStream;
-use spica_protocol::{Batch, ExecutionError};
+use spica_logstream::{
+    LogEntry, LogError, LogReadStream, LogStream, Lsn, LsnRange, ReadEnd, Record, RecordHeader,
+    TailState,
+};
 
-/// Entries, keyed by the position in big-endian so that byte order is position order and the last entry is
-/// a seek away.
 const ENTRIES: &str = "entries";
-/// The stream's own bookkeeping, kept apart from the entries so a scan never meets a non-entry key.
-const META: &str = "meta";
-const FORMAT_VERSION_KEY: &[u8] = b"format_version";
-/// Bumped whenever an existing directory would be misread by the code that opens it. Format 5 stores ULID
-/// string uids alongside the compiled FlowVersion and Activity/Fiber fields.
-const FORMAT_VERSION: u64 = 5;
 
-/// A stream kept in one RocksDB directory. Opening it again resumes numbering where the last append left
-/// off; nothing outside the database is trusted to remember that.
 pub struct RocksDbLogStream {
-    db: DB,
-    /// The position the last append landed at. It is guarded by the same lock that holds the write, so two
-    /// appends can never be assigned the same position.
-    last: Mutex<u64>,
+    db: Arc<DB>,
+    /// The highest committed LSN. Holding this lock across allocation and the write keeps concurrent
+    /// batches from interleaving their ranges.
+    last: Mutex<Lsn>,
+    /// The first LSN not yet written. Readers watch it instead of polling.
+    tail: watch::Sender<Lsn>,
 }
 
 impl RocksDbLogStream {
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, ExecutionError> {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, LogError> {
         let path = path.as_ref();
         let mut options = Options::default();
         options.create_if_missing(true);
         options.create_missing_column_families(true);
-        let db = DB::open_cf(&options, path, [ENTRIES, META]).map_err(|error| {
-            ExecutionError::Log(format!("opening the log at {}: {error}", path.display()))
+        let db = DB::open_cf(&options, path, [ENTRIES]).map_err(|error| {
+            LogError::Unavailable(format!("opening {}: {error}", path.display()))
         })?;
-        // The database is wrapped before it is checked, so the format marker and the last position are
-        // answered by the stream the caller gets — a failed check drops it and the directory it holds open.
-        let stream = Self {
-            db,
-            last: Mutex::new(0),
-        };
-        stream.check_format(path)?;
-        let last = stream.last_position()?;
-        *stream
-            .last
-            .lock()
-            .expect("the append lock is never poisoned") = last;
-        info!(last, path = %path.display(), "opened the log");
-        Ok(stream)
+        let last = last_lsn(&db)?;
+        let (tail, _) = watch::channel(last.next());
+        info!(last = last.as_u64(), path = %path.display(), "opened the log");
+        Ok(Self {
+            db: Arc::new(db),
+            last: Mutex::new(last),
+            tail,
+        })
     }
+}
 
-    /// One column family this stream opened with; every one it names exists after [`open`](Self::open).
-    fn cf(&self, name: &str) -> &ColumnFamily {
-        self.db
-            .cf_handle(name)
-            .expect("the log opens every column family it names")
-    }
+fn cf(db: &DB) -> &ColumnFamily {
+    db.cf_handle(ENTRIES)
+        .expect("the log opens every column family it names")
+}
 
-    /// Refuse a directory written in a format this build does not read, and stamp a new one before its first
-    /// entry so an older build refuses the data instead of misreading it.
-    fn check_format(&self, path: &Path) -> Result<(), ExecutionError> {
-        let meta = self.cf(META);
-        let refuse = |detail: String| {
-            ExecutionError::Log(format!(
-                "the log at {} was not written in format {FORMAT_VERSION}: {detail}",
-                path.display()
-            ))
-        };
-        let Some(stored) = self
-            .db
-            .get_cf(meta, FORMAT_VERSION_KEY)
-            .map_err(|error| refuse(format!("reading the format marker: {error}")))?
-        else {
-            self.db
-                .put_cf(meta, FORMAT_VERSION_KEY, FORMAT_VERSION.to_be_bytes())
-                .map_err(|error| refuse(format!("writing the format marker: {error}")))?;
-            return Ok(());
-        };
-        let stored = u64::from_be_bytes(
-            stored
-                .as_slice()
-                .try_into()
-                .map_err(|_| refuse("the format marker is not a version number".to_string()))?,
-        );
-        if stored != FORMAT_VERSION {
-            return Err(refuse(format!("it holds format {stored}")));
+fn last_lsn(db: &DB) -> Result<Lsn, LogError> {
+    let Some(entry) = db.iterator_cf(cf(db), IteratorMode::End).next() else {
+        return Ok(Lsn::INVALID);
+    };
+    let (key, _) =
+        entry.map_err(|error| LogError::Unavailable(format!("seeking the tail: {error}")))?;
+    let value = u64::from_be_bytes(
+        key.as_ref()
+            .try_into()
+            .map_err(|_| LogError::Corrupt("an entry key is not an LSN".to_string()))?,
+    );
+    Ok(Lsn::new(value))
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct StoredHeader {
+    #[prost(string, tag = "1")]
+    key: String,
+    #[prost(bytes = "vec", tag = "2")]
+    value: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct StoredRecord {
+    #[prost(int64, tag = "1")]
+    created_at: i64,
+    #[prost(message, repeated, tag = "2")]
+    headers: Vec<StoredHeader>,
+    #[prost(bytes = "vec", tag = "3")]
+    payload: Vec<u8>,
+}
+
+impl From<Record> for StoredRecord {
+    fn from(record: Record) -> Self {
+        Self {
+            created_at: record.created_at,
+            headers: record
+                .headers
+                .into_iter()
+                .map(|header| StoredHeader {
+                    key: header.key,
+                    value: header.value.to_vec(),
+                })
+                .collect(),
+            payload: record.payload.to_vec(),
         }
-        Ok(())
     }
+}
 
-    /// The position of the highest entry, or 0 for a stream that has not been appended to.
-    fn last_position(&self) -> Result<u64, ExecutionError> {
-        let unavailable =
-            |error: rocksdb::Error| ExecutionError::Log(format!("seeking the last entry: {error}"));
-        let Some(entry) = self
-            .db
-            .iterator_cf(self.cf(ENTRIES), IteratorMode::End)
-            .next()
-        else {
-            return Ok(0);
-        };
-        let (key, _) = entry.map_err(unavailable)?;
-        Ok(u64::from_be_bytes(key.as_ref().try_into().map_err(
-            |_| ExecutionError::Log("the last entry's key is not a position".to_string()),
-        )?))
+impl From<StoredRecord> for Record {
+    fn from(record: StoredRecord) -> Self {
+        Self {
+            created_at: record.created_at,
+            headers: record
+                .headers
+                .into_iter()
+                .map(|header| RecordHeader {
+                    key: header.key,
+                    value: Bytes::from(header.value),
+                })
+                .collect(),
+            payload: Bytes::from(record.payload),
+        }
     }
 }
 
 #[async_trait]
 impl LogStream for RocksDbLogStream {
-    async fn append(&self, batch: &Batch) -> Result<u64, ExecutionError> {
-        let bytes = serde_json::to_vec(batch)
-            .map_err(|error| ExecutionError::Log(format!("encoding an entry: {error}")))?;
-        // Holding the lock until the write returns is what pairs the position with the entry written under
-        // it; the sync flag is what lets the returned position be treated as a durability promise.
+    async fn append_batch(&self, records: Vec<Record>) -> Result<LsnRange, LogError> {
+        if records.is_empty() {
+            return Err(LogError::InvalidRequest(
+                "an empty batch cannot be appended".to_string(),
+            ));
+        }
+        let encoded = records
+            .into_iter()
+            .map(|record| prost::Message::encode_to_vec(&StoredRecord::from(record)))
+            .collect::<Vec<_>>();
+
         let mut last = self.last.lock().expect("the append lock is never poisoned");
-        let position = *last + 1;
-        let mut write = WriteOptions::default();
-        write.set_sync(true);
-        self.db
-            .put_cf_opt(self.cf(ENTRIES), position.to_be_bytes(), bytes, &write)
-            .map_err(|error| ExecutionError::Log(format!("appending entry {position}: {error}")))?;
-        *last = position;
-        Ok(position)
+        let first = last.as_u64().checked_add(1).ok_or_else(|| {
+            LogError::InvalidRequest("the log has reached its last LSN".to_string())
+        })?;
+        let count = u64::try_from(encoded.len())
+            .map_err(|_| LogError::InvalidRequest("the batch is too large".to_string()))?;
+        let final_value = first.checked_add(count - 1).ok_or_else(|| {
+            LogError::InvalidRequest("the batch exceeds the LSN space".to_string())
+        })?;
+
+        let mut batch = WriteBatch::default();
+        for (offset, bytes) in (first..=final_value).zip(encoded) {
+            batch.put_cf(cf(&self.db), offset.to_be_bytes(), bytes);
+        }
+        let mut write_options = WriteOptions::default();
+        write_options.set_sync(true);
+        self.db.write_opt(batch, &write_options).map_err(|error| {
+            LogError::Unavailable(format!("appending LSNs {first}..={final_value}: {error}"))
+        })?;
+
+        let end = Lsn::new(final_value);
+        *last = end;
+        self.tail.send_replace(end.next());
+        Ok(LsnRange::new(Lsn::new(first), end))
     }
 
-    async fn stream_read(&self, position: u64) -> Result<Option<(u64, Batch)>, ExecutionError> {
-        // Positions count from 1, so 0 names nothing.
-        if position == 0 {
-            return Ok(None);
+    async fn find_tail(&self) -> Result<TailState, LogError> {
+        Ok(TailState::Open(*self.tail.borrow()))
+    }
+
+    async fn read_stream(
+        &self,
+        from: Lsn,
+        end: ReadEnd,
+    ) -> Result<Box<dyn LogReadStream>, LogError> {
+        if from == Lsn::INVALID {
+            return Err(LogError::InvalidRequest(
+                "a read cannot start at LSN 0".to_string(),
+            ));
         }
-        let Some(bytes) = self
-            .db
-            .get_cf(self.cf(ENTRIES), position.to_be_bytes())
-            .map_err(|error| ExecutionError::Log(format!("reading entry {position}: {error}")))?
-        else {
-            return Ok(None);
-        };
-        let batch = serde_json::from_slice(&bytes)
-            .map_err(|error| ExecutionError::Log(format!("decoding entry {position}: {error}")))?;
-        Ok(Some((position, batch)))
+        Ok(Box::new(RocksDbLogReadStream {
+            db: Arc::clone(&self.db),
+            next: from,
+            end,
+            tail: self.tail.subscribe(),
+        }))
+    }
+}
+
+struct RocksDbLogReadStream {
+    db: Arc<DB>,
+    next: Lsn,
+    end: ReadEnd,
+    tail: watch::Receiver<Lsn>,
+}
+
+#[async_trait]
+impl LogReadStream for RocksDbLogReadStream {
+    async fn next(&mut self) -> Result<Option<LogEntry>, LogError> {
+        loop {
+            if let ReadEnd::Inclusive(end) = self.end
+                && self.next > end
+            {
+                return Ok(None);
+            }
+
+            let bytes = self
+                .db
+                .get_cf(cf(&self.db), self.next.as_u64().to_be_bytes())
+                .map_err(|error| {
+                    LogError::Unavailable(format!("reading LSN {}: {error}", self.next))
+                })?;
+            if let Some(bytes) = bytes {
+                let stored = <StoredRecord as prost::Message>::decode(bytes.as_slice()).map_err(
+                    |error| LogError::Corrupt(format!("decoding LSN {}: {error}", self.next)),
+                )?;
+                let entry = LogEntry {
+                    lsn: self.next,
+                    record: stored.into(),
+                };
+                self.next = self.next.next();
+                return Ok(Some(entry));
+            }
+
+            let tail = *self.tail.borrow();
+            if self.next < tail {
+                return Err(LogError::Corrupt(format!(
+                    "LSN {} is below the tail but has no entry",
+                    self.next
+                )));
+            }
+            match self.end {
+                ReadEnd::Inclusive(_) => return Ok(None),
+                ReadEnd::Tail => {
+                    if self.tail.changed().await.is_err() {
+                        return Err(LogError::Unavailable(
+                            "the log closed while a reader was following its tail".to_string(),
+                        ));
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -152,109 +238,151 @@ impl LogStream for RocksDbLogStream {
 mod tests {
     use super::*;
 
-    use spica_protocol::{
-        ChangeKind, Event, Execution, ExecutionSpec, ExecutionState, ExecutionStatus, ObjectKey,
-        ObjectKind, ObjectMeta, ObjectName, ObjectRef, ObjectUid,
-    };
-
-    fn batch(name: &str) -> Batch {
-        Batch::new(vec![Event {
-            kind: ChangeKind::Created,
-            object: Execution {
-                meta: ObjectMeta::new(
-                    ObjectKey::new(
-                        ObjectKind::Execution,
-                        ObjectName::new(name).expect("the fixture name is valid"),
-                    ),
-                    ObjectUid::from(u128::from(name.bytes().map(u64::from).sum::<u64>())),
-                    100,
-                ),
-                spec: ExecutionSpec {
-                    flow_version: ObjectRef {
-                        kind: ObjectKind::FlowVersion,
-                        name: ObjectName::new("f").expect("the fixture name is valid"),
-                        uid: ObjectUid::from(1u128),
-                    },
-                    input: serde_json::json!({}),
-                    stop: None,
-                },
-                status: ExecutionStatus {
-                    state: ExecutionState::Running,
-                },
-            }
-            .into(),
-        }])
+    fn record(payload: &str) -> Record {
+        Record {
+            created_at: 42,
+            headers: vec![RecordHeader {
+                key: "spica.test".to_string(),
+                value: Bytes::from_static(b"value"),
+            }],
+            payload: Bytes::copy_from_slice(payload.as_bytes()),
+        }
     }
 
-    /// Reopening must continue the numbering, not restart it: a restart that reused positions would
-    /// overwrite history.
+    async fn read_bounded(stream: &RocksDbLogStream, from: Lsn, to: Lsn) -> Vec<LogEntry> {
+        let mut reader = stream
+            .read_stream(from, ReadEnd::Inclusive(to))
+            .await
+            .expect("the read opens");
+        let mut entries = Vec::new();
+        while let Some(entry) = reader.next().await.expect("the read succeeds") {
+            entries.push(entry);
+        }
+        entries
+    }
+
     #[tokio::test]
     async fn reopening_continues_where_the_last_append_left_off() {
         let dir = tempfile::tempdir().expect("a temporary directory is available");
         let stream = RocksDbLogStream::open(dir.path()).expect("the log opens");
         assert_eq!(
-            stream
-                .append(&batch("run-1"))
-                .await
-                .expect("the append succeeds"),
-            1
+            stream.find_tail().await.expect("the tail reads"),
+            TailState::Open(Lsn::OLDEST)
         );
-        assert_eq!(
-            stream
-                .append(&batch("run-2"))
-                .await
-                .expect("the append succeeds"),
-            2
-        );
+        let first = stream
+            .append_batch(vec![record("a"), record("b")])
+            .await
+            .expect("the append succeeds");
+        assert_eq!(first, LsnRange::new(Lsn::new(1), Lsn::new(2)));
+        let second = stream
+            .append_batch(vec![record("c")])
+            .await
+            .expect("the append succeeds");
+        assert_eq!(second, LsnRange::new(Lsn::new(3), Lsn::new(3)));
         drop(stream);
 
         let stream = RocksDbLogStream::open(dir.path()).expect("the log reopens");
         assert_eq!(
+            stream.find_tail().await.expect("the tail reads"),
+            TailState::Open(Lsn::new(4))
+        );
+        assert_eq!(
             stream
-                .append(&batch("run-3"))
+                .append_batch(vec![record("d")])
                 .await
                 .expect("the append succeeds"),
-            3
+            LsnRange::new(Lsn::new(4), Lsn::new(4))
         );
-        let (position, read) = stream
-            .stream_read(1)
+        let entries = read_bounded(&stream, Lsn::OLDEST, Lsn::new(4)).await;
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].lsn, Lsn::new(1));
+        assert_eq!(entries[0].record, record("a"));
+        assert_eq!(entries[3].record, record("d"));
+    }
+
+    #[tokio::test]
+    async fn bounded_reads_stop_at_the_requested_end() {
+        let dir = tempfile::tempdir().expect("a temporary directory is available");
+        let stream = RocksDbLogStream::open(dir.path()).expect("the log opens");
+        stream
+            .append_batch(vec![record("a"), record("b"), record("c")])
             .await
-            .expect("the read succeeds")
-            .expect("the first entry is there");
-        assert_eq!(position, 1);
-        assert_eq!(read, batch("run-1"));
+            .expect("the append succeeds");
+
+        let entries = read_bounded(&stream, Lsn::new(2), Lsn::new(2)).await;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].lsn, Lsn::new(2));
         assert!(
-            stream
-                .stream_read(0)
+            read_bounded(&stream, Lsn::new(4), Lsn::new(5))
                 .await
-                .expect("the read succeeds")
-                .is_none()
-        );
-        assert!(
-            stream
-                .stream_read(4)
-                .await
-                .expect("the read succeeds")
-                .is_none()
+                .is_empty()
         );
     }
 
-    /// A position has to name exactly one entry, so concurrent writers must never be handed the same one.
     #[tokio::test]
-    async fn concurrent_appends_get_distinct_positions() {
+    async fn a_tailing_reader_waits_for_a_subsequent_append() {
+        let dir = tempfile::tempdir().expect("a temporary directory is available");
+        let stream = Arc::new(RocksDbLogStream::open(dir.path()).expect("the log opens"));
+        let mut reader = stream
+            .read_stream(Lsn::OLDEST, ReadEnd::Tail)
+            .await
+            .expect("the read opens");
+
+        let writer = Arc::clone(&stream);
+        let appended = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            writer
+                .append_batch(vec![record("a"), record("b")])
+                .await
+                .expect("the append succeeds");
+            writer
+                .append_batch(vec![record("c")])
+                .await
+                .expect("the append succeeds");
+        });
+        for expected in 1..=3 {
+            let entry = tokio::time::timeout(std::time::Duration::from_secs(1), reader.next())
+                .await
+                .expect("the reader wakes")
+                .expect("the read succeeds")
+                .expect("an entry is available");
+            assert_eq!(entry.lsn, Lsn::new(expected));
+        }
+        appended.await.expect("the writer finishes");
+    }
+
+    #[tokio::test]
+    async fn an_empty_batch_is_rejected() {
         let dir = tempfile::tempdir().expect("a temporary directory is available");
         let stream = RocksDbLogStream::open(dir.path()).expect("the log opens");
+        assert!(matches!(
+            stream.append_batch(Vec::new()).await,
+            Err(LogError::InvalidRequest(_))
+        ));
+        assert_eq!(
+            stream.find_tail().await.expect("the tail reads"),
+            TailState::Open(Lsn::OLDEST)
+        );
+    }
 
-        let positions = std::thread::scope(|scope| {
+    #[tokio::test]
+    async fn concurrent_appends_get_contiguous_non_overlapping_ranges() {
+        let dir = tempfile::tempdir().expect("a temporary directory is available");
+        let stream = Arc::new(RocksDbLogStream::open(dir.path()).expect("the log opens"));
+
+        let ranges = std::thread::scope(|scope| {
             let threads: Vec<_> = (0..8)
                 .map(|i| {
-                    let stream = &stream;
+                    let stream = Arc::clone(&stream);
                     scope.spawn(move || {
                         let runtime = tokio::runtime::Builder::new_current_thread()
                             .build()
                             .expect("a runtime can be built");
                         runtime
-                            .block_on(stream.append(&batch(&format!("run-{i}"))))
+                            .block_on(stream.append_batch(vec![
+                                record(&format!("{i}-a")),
+                                record(&format!("{i}-b")),
+                            ]))
                             .expect("the append succeeds")
                     })
                 })
@@ -262,35 +390,18 @@ mod tests {
             threads
                 .into_iter()
                 .map(|thread| thread.join().expect("the writer does not panic"))
-                .collect::<Vec<u64>>()
+                .collect::<Vec<_>>()
         });
-        let mut positions = positions;
-        positions.sort_unstable();
-        assert_eq!(positions, (1..=8).collect::<Vec<_>>());
-    }
-
-    /// A directory written in another format must be refused rather than misread.
-    #[tokio::test]
-    async fn a_directory_from_another_format_is_refused() {
-        let dir = tempfile::tempdir().expect("a temporary directory is available");
-        let stream = RocksDbLogStream::open(dir.path()).expect("the log opens");
-        drop(stream);
-
-        let mut options = Options::default();
-        options.create_if_missing(true);
-        options.create_missing_column_families(true);
-        let db = DB::open_cf(&options, dir.path(), [ENTRIES, META]).expect("the database opens");
-        let meta = db.cf_handle(META).expect("the meta column family exists");
-        db.put_cf(meta, FORMAT_VERSION_KEY, 99_u64.to_be_bytes())
-            .expect("the marker is written");
-        drop(db);
-
-        let Err(error) = RocksDbLogStream::open(dir.path()) else {
-            panic!("the format is refused");
-        };
-        assert!(
-            matches!(error, ExecutionError::Log(_)),
-            "the refusal is an unavailable log"
+        let mut ranges = ranges;
+        ranges.sort_by_key(|range| range.first());
+        for (index, range) in ranges.iter().enumerate() {
+            let first = Lsn::new(1 + index as u64 * 2);
+            assert_eq!(range.first(), first);
+            assert_eq!(range.last(), first.next());
+        }
+        assert_eq!(
+            stream.find_tail().await.expect("the tail reads"),
+            TailState::Open(Lsn::new(17))
         );
     }
 }

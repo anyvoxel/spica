@@ -23,18 +23,12 @@ const EXECUTIONS: &str = "executions";
 const FIBERS: &str = "fibers";
 const ACTIVITIES: &str = "activities";
 const JOBS: &str = "jobs";
-/// The projection's own bookkeeping: the format marker and the cursor.
+/// The projection's own bookkeeping: the cursor and generated-name high-water.
 const META: &str = "meta";
-const FORMAT_VERSION_KEY: &[u8] = b"format_version";
 const CURSOR_KEY: &[u8] = b"cursor";
 /// The highest generated-name sequence folded, so a restart resumes minting suffixes above every derived
 /// name already recorded.
 const LAST_GENERATED_SEQUENCE_KEY: &[u8] = b"last_generated_sequence";
-/// Bumped whenever an existing directory would be misread by the code that opens it.
-///
-/// Format 6 stores ULID string uids and generated-name sequence high-water; format 5 stored numeric uids
-/// and the compiled state machine, state paths, definitions, and scope entry paths on rows.
-const FORMAT_VERSION: u64 = 6;
 
 /// A projection kept in one RocksDB directory. It is a cache of the log, so it may be discarded at any
 /// time; what it does have to do is commit its rows and its cursor together.
@@ -67,11 +61,7 @@ impl RocksDbStorage {
                 path.display()
             ))
         })?;
-        // The database is wrapped before it is checked, so the format marker is answered by the projection
-        // the caller gets — a failed check drops it and the directory it holds open.
-        let storage = Self { db: Arc::new(db) };
-        storage.check_format(path)?;
-        Ok(storage)
+        Ok(Self { db: Arc::new(db) })
     }
 
     /// One column family this projection opened with.
@@ -79,38 +69,6 @@ impl RocksDbStorage {
         self.db
             .cf_handle(name)
             .expect("the projection opens every column family it names")
-    }
-
-    /// Refuse a directory written in a format this build does not read, and stamp a new one so an older build
-    /// refuses the data instead of misreading it.
-    fn check_format(&self, path: &Path) -> Result<(), ExecutionError> {
-        let meta = self.cf(META);
-        let refuse = |detail: String| {
-            ExecutionError::Storage(format!(
-                "the projection at {} was not written in format {FORMAT_VERSION}: {detail}",
-                path.display()
-            ))
-        };
-        let Some(stored) = self
-            .db
-            .get_cf(meta, FORMAT_VERSION_KEY)
-            .map_err(|error| refuse(format!("reading the format marker: {error}")))?
-        else {
-            self.db
-                .put_cf(meta, FORMAT_VERSION_KEY, FORMAT_VERSION.to_be_bytes())
-                .map_err(|error| refuse(format!("writing the format marker: {error}")))?;
-            return Ok(());
-        };
-        let stored = u64::from_be_bytes(
-            stored
-                .as_slice()
-                .try_into()
-                .map_err(|_| refuse("the format marker is not a version number".to_string()))?,
-        );
-        if stored != FORMAT_VERSION {
-            return Err(refuse(format!("it holds format {stored}")));
-        }
-        Ok(())
     }
 
     fn read_cursor(&self) -> Result<u64, ExecutionError> {
