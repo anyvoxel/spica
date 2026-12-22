@@ -6,4 +6,5 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
-spica-protocol.workspace = true
+bytes.workspace = true
+thiserror.workspace = true

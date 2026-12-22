@@ -24,3 +24,9 @@ pub enum ExecutionError {
     #[error("the object {0} does not exist")]
     NotFound(String),
 }
+
+impl From<spica_logstream::LogError> for ExecutionError {
+    fn from(error: spica_logstream::LogError) -> Self {
+        Self::Log(error.to_string())
+    }
+}

@@ -1,6 +1,5 @@
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_channel::Receiver;
 use tokio::sync::{mpsc, watch};
@@ -16,12 +15,6 @@ use crate::runtime::deps::Deps;
 use crate::runtime::informer::Informer;
 use crate::runtime::runnable_task::RunnableTask;
 use crate::runtime::worker::Worker;
-
-/// How long the applier waits before reading the log again.
-// TODO(durability): a clock is a guess about when the log will hold something — the log should be able to
-// say it has an entry past a position. A follower taking over a partition has nobody appending locally to
-// tell it, so this interval is what its progress would depend on too.
-const READ_INTERVAL: Duration = Duration::from_millis(1);
 
 /// Owns the chain and keeps it running.
 ///
@@ -137,17 +130,17 @@ impl<L: LogStream + ?Sized + 'static> Controller<L> {
             .collect();
 
         loop {
-            // Read the log whether or not anything appended locally: what the runtime owes its progress
-            // to is the log, not this process's own writes.
-            if let Err(error) = self.applier.apply().await {
-                crate::error::fatal(&error, "applying the log failed");
-            }
+            // The tailing stream wakes on new entries, so an idle runtime does not poll the log.
             tokio::select! {
+                result = self.applier.apply_next() => {
+                    if let Err(error) = result {
+                        crate::error::fatal(&error, "applying the log failed");
+                    }
+                }
                 // Every handle is gone, so nothing will ever ask for work again.
                 _ = shutdown.recv() => break,
                 // Intake ended for the same reason, one hop earlier.
                 _ = stopping.changed() => break,
-                _ = tokio::time::sleep(READ_INTERVAL) => {}
             }
         }
 
@@ -201,7 +194,8 @@ mod tests {
     use serde_json::json;
     use spica_logstream::LogStream;
     use spica_protocol::{
-        Job, JobSpec, JobState, JobStatus, ObjectKey, ObjectKind, ObjectMeta, ObjectName, ObjectUid,
+        Job, JobSpec, JobState, JobStatus, ObjectKey, ObjectKind, ObjectMeta, ObjectName,
+        ObjectUid, encode_batch,
     };
     use spica_storage::Storage;
 
@@ -262,8 +256,9 @@ mod tests {
             } else {
                 Event::modified(flow("c", now))
             };
+            let batch = Batch::new(vec![event]);
             logstream
-                .append(&Batch::new(vec![event]))
+                .append_batch(encode_batch(&batch, 100).expect("the batch encodes"))
                 .await
                 .expect("the append succeeds");
         }

@@ -2,27 +2,31 @@ use std::sync::Arc;
 
 use tracing::debug;
 
-use spica_logstream::LogStream;
-use spica_protocol::{Batch, ChangeKind, GeneratedSuffix, Object};
+use spica_logstream::{LogEntry, LogReadStream, LogStream, Lsn, ReadEnd, TailState};
+use spica_protocol::{
+    Batch, BatchHeader, ChangeKind, Event, GeneratedSuffix, Object, decode_event,
+};
 
 use crate::error::ExecutionError;
 use crate::runtime::deps::Deps;
 use crate::runtime::informer::Informer;
 use crate::runtime::scheduler::Scheduler;
 
-/// §5.3 item 1's applier: what turns a durable entry into the object view, and — only once that has
-/// happened — hands the same events on.
+/// §5.3 item 1's applier: what turns durable log records into the object view, and — only once a whole
+/// batch has been committed — hands the batch on.
 ///
-/// It owns the cursor, because how far the projection has been caught up is its own bookkeeping. Recovery
-/// (§5.3 item 3) is not a mode of this type: replaying history has nobody to inform, so it is a separate
-/// operation that writes the projection and says nothing.
+/// It owns the cursor, because how far the projection has been caught up is its own bookkeeping.
+/// Recovery (§5.3 item 3) is not a mode of this type: replaying history has nobody to inform, so it is a
+/// separate operation that writes the projection and says nothing.
 pub(crate) struct EventApplier<L: LogStream + ?Sized + 'static = dyn LogStream> {
     deps: Deps,
     logstream: Arc<L>,
     informer: Arc<Informer>,
     scheduler: Arc<Scheduler<L>>,
-    /// The last log position applied to the projection. Positions count from 1, so 0 is "nothing yet".
-    cursor: u64,
+    /// The last LSN whose whole batch is applied. Positions count from 1, so 0 is "nothing yet".
+    cursor: Lsn,
+    buffer: BatchBuffer,
+    live: Option<Box<dyn LogReadStream>>,
 }
 
 impl<L: LogStream + ?Sized + 'static> EventApplier<L> {
@@ -37,51 +41,96 @@ impl<L: LogStream + ?Sized + 'static> EventApplier<L> {
             logstream,
             informer,
             scheduler,
-            cursor: 0,
+            cursor: Lsn::INVALID,
+            buffer: BatchBuffer::default(),
+            live: None,
         }
     }
 
     /// §5.3 item 3's replay: catch the projection up with the log, and say nothing to the dispatchers.
     ///
     /// Those changes are already durable, and a restart owes its work through the synthetic round raised
-    /// after this — handing the replayed entries on would raise work for changes that already happened.
+    /// after this — handing the replayed batches on would raise work for changes that already happened.
     pub(crate) async fn replay(&mut self) -> Result<(), ExecutionError> {
         // Where the projection stopped is what keeps a restart from applying a log it already has.
-        self.cursor = self.deps.storage.cursor().await?;
-        while let Some((position, batch)) = self.next_entry().await? {
-            self.commit_entry(position, &batch).await?;
+        self.cursor = Lsn::new(self.deps.storage.cursor().await?);
+        self.buffer = BatchBuffer::default();
+        self.live = None;
+
+        let TailState::Open(tail) = self.logstream.find_tail().await?;
+        let from = self.cursor.next();
+        if from >= tail {
+            return Ok(());
+        }
+        let mut reader = self
+            .logstream
+            .read_stream(from, ReadEnd::Inclusive(tail.prev()))
+            .await?;
+        while let Some(entry) = reader.next().await? {
+            self.buffer_and_commit(entry).await?;
+        }
+        if self.buffer.has_pending() {
+            return Err(ExecutionError::Log(
+                "the log ended in the middle of a batch".to_string(),
+            ));
         }
         Ok(())
     }
 
-    /// §5.3 item 1: catch up with everything the log holds, handing each entry on — the projection first,
-    /// then the dispatchers, and only then the objects the entries' tasks still hold.
+    /// §5.3 item 1: apply the next record from the tailing stream. A batch becomes visible to the
+    /// projection, then dispatchers, and only then are the objects its writer held released.
     ///
     /// The order carries the invariants. Committing first is what lets a task read the change that raised
     /// it; releasing last is what keeps an object occupied until that change is visible, so no task can
     /// read the row as it was before (§5.3 supplementary constraint 2).
-    pub(crate) async fn apply(&mut self) -> Result<(), ExecutionError> {
-        while let Some((position, batch)) = self.next_entry().await? {
-            self.commit_entry(position, &batch).await?;
-            self.informer.broadcast(&batch);
-            self.scheduler.applied(position);
+    pub(crate) async fn apply_next(&mut self) -> Result<(), ExecutionError> {
+        if self.live.is_none() {
+            self.live = Some(
+                self.logstream
+                    .read_stream(self.cursor.next(), ReadEnd::Tail)
+                    .await?,
+            );
+        }
+        let entry = self
+            .live
+            .as_mut()
+            .expect("the live stream was just opened")
+            .next()
+            .await?
+            .ok_or_else(|| {
+                ExecutionError::Log("the tailing log stream ended unexpectedly".to_string())
+            })?;
+        if let Some((events, last_lsn)) = self.buffer_and_commit(entry).await? {
+            self.informer.broadcast(&Batch::new(events));
+            self.scheduler.applied(last_lsn);
         }
         Ok(())
     }
 
-    /// The entry at the projection's next position, or `None` once the log holds nothing there.
-    async fn next_entry(&self) -> Result<Option<(u64, Batch)>, ExecutionError> {
-        self.logstream.stream_read(self.cursor + 1).await
+    async fn buffer_and_commit(
+        &mut self,
+        entry: LogEntry,
+    ) -> Result<Option<(Vec<Event>, Lsn)>, ExecutionError> {
+        let Some((events, last_lsn)) = self.buffer.push(entry)? else {
+            return Ok(None);
+        };
+        self.commit_batch(&events, last_lsn).await?;
+        Ok(Some((events, last_lsn)))
     }
 
-    /// Make one entry visible, and move the cursor with it: the rows and the position they came from land
-    /// in the same transaction, so the projection can never claim to have applied further than it has.
+    /// Make one whole batch visible, and move the cursor with it: the rows and the LSN they came from
+    /// land in the same transaction, so the projection can never claim to have applied further than it
+    /// has.
     ///
-    /// This is where a recorded entry becomes typed rows again, and the only place that has to name every
+    /// This is where recorded events become typed rows again, and the only place that has to name every
     /// kind: folding a log is the one duty that cannot be written for a single kind.
-    async fn commit_entry(&mut self, position: u64, batch: &Batch) -> Result<(), ExecutionError> {
+    async fn commit_batch(
+        &mut self,
+        events: &[Event],
+        last_lsn: Lsn,
+    ) -> Result<(), ExecutionError> {
         let mut txn = self.deps.storage.begin();
-        for event in batch.events() {
+        for event in events {
             match (&event.object, event.kind) {
                 (Object::Flow(flow), ChangeKind::Created) => txn.create_flow(flow.clone()),
                 (Object::Flow(flow), ChangeKind::Modified) => txn.update_flow(flow.clone()),
@@ -121,8 +170,7 @@ impl<L: LogStream + ?Sized + 'static> EventApplier<L> {
                 (Object::Job(job), ChangeKind::Deleted) => txn.delete_job(job.clone()),
             }
         }
-        if let Some(sequence) = batch
-            .events()
+        if let Some(sequence) = events
             .iter()
             .filter_map(|event| match event.object.meta().name.suffix() {
                 Some(GeneratedSuffix::Sequence(sequence)) => Some(sequence),
@@ -132,16 +180,82 @@ impl<L: LogStream + ?Sized + 'static> EventApplier<L> {
         {
             txn.set_generated_sequence_if_higher(sequence);
         }
-        txn.set_cursor(position);
+        txn.set_cursor(last_lsn.as_u64());
         txn.commit().await?;
-        self.cursor = position;
+        self.cursor = last_lsn;
         debug!(
-            position,
-            events = batch.events().len(),
-            "committed an entry"
+            last_lsn = %last_lsn,
+            events = events.len(),
+            "committed a batch"
         );
         Ok(())
     }
+}
+
+#[derive(Default)]
+struct BatchBuffer {
+    pending: Option<PendingBatch>,
+}
+
+impl BatchBuffer {
+    fn push(&mut self, entry: LogEntry) -> Result<Option<(Vec<Event>, Lsn)>, ExecutionError> {
+        let lsn = entry.lsn;
+        let header = BatchHeader::decode(&entry.record)
+            .map_err(|error| ExecutionError::Log(format!("reading batch metadata: {error}")))?;
+        let event = decode_event(&entry.record)
+            .map_err(|error| ExecutionError::Log(format!("decoding a log event: {error}")))?;
+
+        if self.pending.is_none() {
+            if header.index() != 0 {
+                return Err(ExecutionError::Log(format!(
+                    "the batch at LSN {lsn} starts at index {}",
+                    header.index()
+                )));
+            }
+            self.pending = Some(PendingBatch {
+                id: header.id(),
+                count: header.count(),
+                last_lsn: lsn,
+                events: Vec::with_capacity(header.count() as usize),
+            });
+        }
+        let pending = self
+            .pending
+            .as_mut()
+            .expect("a pending batch was just opened");
+        if header.id() != pending.id
+            || header.count() != pending.count
+            || header.index() as usize != pending.events.len()
+        {
+            return Err(ExecutionError::Log(format!(
+                "batch record at LSN {lsn} does not continue the open batch"
+            )));
+        }
+        if !pending.events.is_empty() && lsn != pending.last_lsn.next() {
+            return Err(ExecutionError::Log(format!(
+                "batch record at LSN {lsn} is not contiguous with {}",
+                pending.last_lsn
+            )));
+        }
+        pending.last_lsn = lsn;
+        pending.events.push(event);
+        if pending.events.len() == pending.count as usize {
+            let completed = self.pending.take().expect("a pending batch was open");
+            return Ok(Some((completed.events, completed.last_lsn)));
+        }
+        Ok(None)
+    }
+
+    fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+}
+
+struct PendingBatch {
+    id: [u8; 16],
+    count: u32,
+    last_lsn: Lsn,
+    events: Vec<Event>,
 }
 
 #[cfg(test)]
@@ -156,9 +270,10 @@ mod tests {
     use crate::runtime::scheduler::Scheduler;
     use crate::testing::{NoopTask, TestSeams, flow, flow_key};
     use serde_json::json;
+    use spica_logstream::Lsn;
     use spica_protocol::{
         Event, Job, JobSpec, JobState, JobStatus, ObjectKey, ObjectKind, ObjectMeta, ObjectName,
-        ObjectUid,
+        ObjectUid, encode_batch,
     };
     use spica_storage::Storage;
 
@@ -236,11 +351,17 @@ mod tests {
         }
     }
 
-    async fn append(logstream: &Arc<dyn LogStream>, object: impl Into<Object>) {
+    async fn append_events(logstream: &Arc<dyn LogStream>, events: Vec<Event>) -> Lsn {
+        let records = encode_batch(&Batch::new(events), 100).expect("the batch encodes");
         logstream
-            .append(&Batch::new(vec![Event::created(object)]))
+            .append_batch(records)
             .await
-            .expect("the append succeeds");
+            .expect("the append succeeds")
+            .last()
+    }
+
+    async fn append(logstream: &Arc<dyn LogStream>, object: impl Into<Object>) -> Lsn {
+        append_events(logstream, vec![Event::created(object)]).await
     }
 
     /// The order §5.3's chain rests on: an entry is visible in the projection before the object its task
@@ -263,9 +384,9 @@ mod tests {
 
         // What that first task appended lands in the log, and applying it is what frees the object.
         let landed = flow("c", 100);
-        append(&seams.logstream, landed.clone()).await;
-        seams.scheduler.appended(1, &flow_key("c"));
-        applier.apply().await.expect("the apply succeeds");
+        let last_lsn = append(&seams.logstream, landed.clone()).await;
+        seams.scheduler.appended(last_lsn, &flow_key("c"));
+        applier.apply_next().await.expect("the apply succeeds");
 
         assert_eq!(
             seams
@@ -277,7 +398,7 @@ mod tests {
         );
         assert_eq!(
             seams.storage.cursor().await.expect("the read succeeds"),
-            1,
+            last_lsn.as_u64(),
             "the projection knows how far it has applied"
         );
         assert_eq!(
@@ -287,7 +408,7 @@ mod tests {
         );
     }
 
-    /// What an entry owes is the object its writer held, so an entry naming a different object neither
+    /// What a batch owes is the object its writer held, so a batch naming a different object neither
     /// frees that one — it belongs to another task — nor leaves its own writer occupied forever.
     #[tokio::test]
     async fn applying_frees_the_object_the_entrys_writer_held() {
@@ -299,9 +420,9 @@ mod tests {
         assert!(handed_out(&seams.runnable_tasks).is_some());
 
         // The one holding "c" appends an entry that names "other".
-        append(&seams.logstream, flow("other", 100)).await;
-        seams.scheduler.appended(1, &flow_key("c"));
-        applier.apply().await.expect("the apply succeeds");
+        let last_lsn = append(&seams.logstream, flow("other", 100)).await;
+        seams.scheduler.appended(last_lsn, &flow_key("c"));
+        applier.apply_next().await.expect("the apply succeeds");
 
         seams.scheduler.push(change("c"));
         assert!(
@@ -320,19 +441,19 @@ mod tests {
     #[tokio::test]
     async fn applying_again_applies_nothing() {
         let (mut applier, seams) = applier();
-        append(&seams.logstream, flow("c", 100)).await;
+        let last_lsn = append(&seams.logstream, flow("c", 100)).await;
 
-        applier.apply().await.expect("the apply succeeds");
+        applier.apply_next().await.expect("the apply succeeds");
         assert_eq!(
             seams.storage.cursor().await.expect("the read succeeds"),
-            1,
+            last_lsn.as_u64(),
             "the entry is applied once"
         );
 
-        applier.apply().await.expect("the apply succeeds");
+        applier.replay().await.expect("the replay succeeds");
         assert_eq!(
             seams.storage.cursor().await.expect("the read succeeds"),
-            1,
+            last_lsn.as_u64(),
             "a log that has not grown applies nothing more"
         );
     }
@@ -342,13 +463,13 @@ mod tests {
     #[tokio::test]
     async fn replaying_a_log_frees_nothing_and_raises_nothing() {
         let (mut applier, seams) = applier();
-        append(&seams.logstream, flow("c", 100)).await;
+        let last_lsn = append(&seams.logstream, flow("c", 100)).await;
 
         applier.replay().await.expect("the replay succeeds");
 
         assert_eq!(
             seams.storage.cursor().await.expect("the read succeeds"),
-            1,
+            last_lsn.as_u64(),
             "the projection is caught up with the log"
         );
         seams.scheduler.push(change("c"));
@@ -357,6 +478,7 @@ mod tests {
             "nothing was occupied, so nothing had to be freed"
         );
     }
+
     /// The sequence high-water is folded from the generated names in an entry, not from its uids, so a
     /// restart can resume allocating suffixes above every derived name already recorded.
     #[tokio::test]
@@ -364,7 +486,7 @@ mod tests {
         let (mut applier, seams) = applier();
         append(&seams.logstream, generated_job(7)).await;
 
-        applier.apply().await.expect("the apply succeeds");
+        applier.apply_next().await.expect("the apply succeeds");
 
         assert_eq!(
             seams
@@ -374,6 +496,76 @@ mod tests {
                 .expect("the read succeeds"),
             7,
             "the entry's generated sequence is folded as the high-water"
+        );
+    }
+
+    /// A batch's records share one atomic commit: nothing is visible and no object is released until the
+    /// record carrying the final index lands.
+    #[tokio::test]
+    async fn a_multi_event_batch_is_committed_and_released_only_at_its_last_lsn() {
+        let (mut applier, seams) = applier();
+        seams.scheduler.push(change("first"));
+        assert!(handed_out(&seams.runnable_tasks).is_some());
+
+        let first = flow("first", 100);
+        let second = flow("second", 100);
+        let last_lsn = append_events(
+            &seams.logstream,
+            vec![
+                Event::created(first.clone()),
+                Event::created(second.clone()),
+            ],
+        )
+        .await;
+        seams.scheduler.appended(last_lsn, &flow_key("first"));
+
+        applier
+            .apply_next()
+            .await
+            .expect("the first record applies");
+        assert!(
+            seams
+                .storage
+                .get_flow(&flow_key("first"))
+                .await
+                .expect("the read succeeds")
+                .is_none(),
+            "no row is visible before the whole batch is buffered"
+        );
+        assert_eq!(
+            seams.storage.cursor().await.expect("the read succeeds"),
+            0,
+            "the cursor advances only after the whole batch commits"
+        );
+
+        applier
+            .apply_next()
+            .await
+            .expect("the second record applies");
+        assert_eq!(
+            seams
+                .storage
+                .get_flow(&flow_key("first"))
+                .await
+                .expect("the read succeeds"),
+            Some(first)
+        );
+        assert_eq!(
+            seams
+                .storage
+                .get_flow(&flow_key("second"))
+                .await
+                .expect("the read succeeds"),
+            Some(second)
+        );
+        assert_eq!(
+            seams.storage.cursor().await.expect("the read succeeds"),
+            last_lsn.as_u64()
+        );
+        seams.scheduler.push(change("first"));
+        assert!(
+            handed_out(&seams.runnable_tasks).is_some(),
+            "the writing task is released once the whole batch is visible"
         );
     }
 }

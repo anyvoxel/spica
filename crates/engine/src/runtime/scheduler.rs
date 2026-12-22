@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_channel::{Receiver, Sender};
 
-use spica_logstream::LogStream;
+use spica_logstream::{LogStream, Lsn};
 use spica_protocol::ObjectKey;
 
 use crate::runtime::Task;
@@ -57,10 +57,9 @@ struct State {
     pending: VecDeque<Box<dyn Task>>,
     /// The objects tasks hold right now.
     running: HashSet<ObjectKey>,
-    /// What an appended entry still owes: the object its writer holds until that entry has been applied.
-    /// Keyed by position rather than by object, because what has to come back is the object the task held —
-    /// not necessarily the one the events it wrote name.
-    owed: HashMap<u64, ObjectKey>,
+    /// What an appended batch still owes: the object its writer holds until the batch's last LSN has
+    /// been applied. Keyed by that last LSN because the applier commits a batch as one unit.
+    owed: HashMap<Lsn, ObjectKey>,
 }
 
 impl<L: LogStream + ?Sized + 'static> Scheduler<L> {
@@ -84,22 +83,22 @@ impl<L: LogStream + ?Sized + 'static> Scheduler<L> {
         self.assign();
     }
 
-    /// An entry is durable at `position`, written by a task holding `key`: the object stays occupied until
-    /// that entry has been applied.
+    /// A batch whose last record is durable at `last_lsn`, written by a task holding `key`: the object
+    /// stays occupied until the whole batch has been applied.
     ///
     /// Nothing is handed out here: the writer still holds its object, so this made nothing runnable.
     // TODO: registration and [`applied`](Self::applied) run on different tasks with no ordering between
     // them, so on a multi-threaded runtime `applied` can land first and this insert then occupies the
-    // object for good. Track the highest applied position and let this release at once when it is already
-    // past `position`.
-    pub(crate) fn appended(&self, position: u64, key: &ObjectKey) {
-        self.lock().owed.insert(position, key.clone());
+    // object for good. Track the highest applied LSN and let this release at once when it is already
+    // past `last_lsn`.
+    pub(crate) fn appended(&self, last_lsn: Lsn, key: &ObjectKey) {
+        self.lock().owed.insert(last_lsn, key.clone());
     }
 
-    /// The entry at `position` is visible in the projection, so the task that wrote it is done with the
-    /// object it held — which may be what another task was waiting for.
-    pub(crate) fn applied(self: &Arc<Self>, position: u64) {
-        if self.lock().applied(position) {
+    /// The batch ending at `last_lsn` is visible in the projection, so the task that wrote it is done
+    /// with the object it held — which may be what another task was waiting for.
+    pub(crate) fn applied(self: &Arc<Self>, last_lsn: Lsn) {
+        if self.lock().applied(last_lsn) {
             self.assign();
         }
     }
@@ -159,10 +158,10 @@ impl State {
         self.running.remove(key)
     }
 
-    /// Give back the object the entry at `position` owes. `false` means it owed nothing, so nothing became
-    /// runnable.
-    fn applied(&mut self, position: u64) -> bool {
-        match self.owed.remove(&position) {
+    /// Give back the object the batch ending at `last_lsn` owes. `false` means it owed nothing, so
+    /// nothing became runnable.
+    fn applied(&mut self, last_lsn: Lsn) -> bool {
+        match self.owed.remove(&last_lsn) {
             Some(key) => self.running.remove(&key),
             None => false,
         }
@@ -234,14 +233,14 @@ mod tests {
         scheduler.push(change("c"));
         assert_eq!(handed_out(&runnable_tasks), Some(flow_key("c")));
 
-        scheduler.appended(1, &flow_key("c"));
+        scheduler.appended(Lsn::new(1), &flow_key("c"));
         scheduler.push(change("c"));
         assert!(
             handed_out(&runnable_tasks).is_none(),
             "an entry that is durable but not yet visible still holds the object"
         );
 
-        scheduler.applied(1);
+        scheduler.applied(Lsn::new(1));
         assert_eq!(handed_out(&runnable_tasks), Some(flow_key("c")));
     }
 
@@ -253,7 +252,7 @@ mod tests {
         scheduler.push(change("c"));
         assert!(handed_out(&runnable_tasks).is_some());
 
-        scheduler.applied(7);
+        scheduler.applied(Lsn::new(7));
 
         scheduler.push(change("c"));
         assert!(

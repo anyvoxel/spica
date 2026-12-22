@@ -17,7 +17,9 @@ use spica_engine::{
     Activity, Batch, Engine, EngineBuilder, Execution, ExecutionError, Fiber, Flow, FlowVersion,
     Job, LogStream, ObjectKey, ObjectKind, Storage, Txn,
 };
+use spica_logstream::{LogError, LogReadStream, Lsn, LsnRange, ReadEnd, Record, TailState};
 use spica_logstream_rocksdb::RocksDbLogStream;
+use spica_protocol::{Event, decode_event};
 use spica_storage_rocksdb::RocksDbStorage;
 
 /// The directories an engine's seams live in. RocksDB keeps its files open, so the guard owns the
@@ -87,6 +89,8 @@ pub enum Point {
     BeforeAppend,
     /// Durable but possibly not answered and not yet folded.
     AfterAppend,
+    /// Durable, with the projection commit about to start.
+    BeforeApply,
     /// Folded into the projection but not yet announced to the engine.
     AfterApply,
 }
@@ -274,27 +278,68 @@ pub struct PausingLogStream {
 }
 
 /// The keys a batch names, which is what a hold matches against.
-fn keys_of(batch: &Batch) -> Vec<ObjectKey> {
-    batch
-        .events()
+fn keys_of(records: &[Record]) -> Result<Vec<ObjectKey>, LogError> {
+    records
         .iter()
-        .map(|event| event.object.key())
+        .map(|record| {
+            decode_event(record)
+                .map(|event| event.object.key())
+                .map_err(|error| LogError::Corrupt(format!("decoding a batch record: {error}")))
+        })
         .collect()
 }
 
 #[async_trait]
 impl LogStream for PausingLogStream {
-    async fn append(&self, batch: &Batch) -> Result<u64, ExecutionError> {
-        let keys = keys_of(batch);
+    async fn append_batch(&self, records: Vec<Record>) -> Result<LsnRange, LogError> {
+        let keys = keys_of(&records)?;
         self.gate.reach(Point::BeforeAppend, &keys, 0).await;
-        let position = self.inner.append(batch).await?;
-        self.gate.reach(Point::AfterAppend, &keys, position).await;
-        Ok(position)
+        let range = self.inner.append_batch(records).await?;
+        self.gate
+            .reach(Point::AfterAppend, &keys, range.last().as_u64())
+            .await;
+        Ok(range)
     }
 
-    async fn stream_read(&self, position: u64) -> Result<Option<(u64, Batch)>, ExecutionError> {
-        self.inner.stream_read(position).await
+    async fn find_tail(&self) -> Result<TailState, LogError> {
+        self.inner.find_tail().await
     }
+
+    async fn read_stream(
+        &self,
+        from: Lsn,
+        end: ReadEnd,
+    ) -> Result<Box<dyn LogReadStream>, LogError> {
+        self.inner.read_stream(from, end).await
+    }
+}
+
+/// The event one record carries, or `None` when the log has no record at `lsn`.
+pub async fn read_event(logstream: &Arc<dyn LogStream>, lsn: u64) -> Option<Event> {
+    let lsn = Lsn::new(lsn);
+    let mut reader = logstream
+        .read_stream(lsn, ReadEnd::Inclusive(lsn))
+        .await
+        .expect("the read opens");
+    reader
+        .next()
+        .await
+        .expect("the read succeeds")
+        .map(|entry| decode_event(&entry.record).expect("the record carries an event"))
+}
+
+/// Every event currently on the log, in LSN order.
+pub async fn log_events(logstream: &Arc<dyn LogStream>) -> Vec<Event> {
+    let TailState::Open(tail) = logstream.find_tail().await.expect("the tail reads");
+    let mut reader = logstream
+        .read_stream(Lsn::OLDEST, ReadEnd::Inclusive(tail.prev()))
+        .await
+        .expect("the read opens");
+    let mut events = Vec::new();
+    while let Some(entry) = reader.next().await.expect("the read succeeds") {
+        events.push(decode_event(&entry.record).expect("the record carries an event"));
+    }
+    events
 }
 
 /// A projection that reports each committed transaction to the gate. Reads pass through untouched: a hold
@@ -551,6 +596,8 @@ impl Txn for PausingTxn {
                 "the projection was made to fail this commit".to_string(),
             ));
         }
+        gate.reach(Point::BeforeApply, &keys, position.unwrap_or(0))
+            .await;
         inner.into_inner().commit().await?;
         gate.reach(Point::AfterApply, &keys, position.unwrap_or(0))
             .await;
@@ -566,19 +613,10 @@ pub struct Server {
 }
 
 impl Server {
-    /// How many entries the log holds. It reads around the gate, since a test may count while a task is held.
+    /// How many records the log holds. It reads around the gate, since a test may count while a task is held.
     pub async fn entries(&self) -> u64 {
-        let mut count = 0;
-        while self
-            .logstream
-            .stream_read(count + 1)
-            .await
-            .expect("the read succeeds")
-            .is_some()
-        {
-            count += 1;
-        }
-        count
+        let TailState::Open(tail) = self.logstream.find_tail().await.expect("the tail reads");
+        tail.as_u64().saturating_sub(1)
     }
 }
 
@@ -594,7 +632,7 @@ pub fn runtime() -> tokio::runtime::Runtime {
 /// RocksDB releases a directory only once its last handle is dropped, and the runtime keeps its handles a
 /// moment after the engine it served is gone — so a reopen waits for the lock instead of assuming the
 /// shutdown has already run.
-async fn reopen<T>(mut open: impl FnMut() -> Result<T, ExecutionError>) -> T {
+async fn reopen<T, E: std::fmt::Display>(mut open: impl FnMut() -> Result<T, E>) -> T {
     let mut last = String::new();
     for _ in 0..500 {
         match open() {

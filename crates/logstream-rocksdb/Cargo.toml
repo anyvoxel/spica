@@ -6,12 +6,13 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+bytes.workspace = true
+prost.workspace = true
 rocksdb.workspace = true
-serde_json.workspace = true
 spica-logstream.workspace = true
-spica-protocol.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["time"] }

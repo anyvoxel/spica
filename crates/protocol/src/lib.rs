@@ -12,6 +12,7 @@ pub mod fiber;
 pub mod flow;
 pub mod flow_version;
 pub mod job;
+pub mod log_record;
 pub mod object;
 pub mod stop;
 pub mod types;
@@ -25,6 +26,10 @@ pub use self::fiber::{Fiber, FiberSpec, FiberState, FiberStatus};
 pub use self::flow::{Flow, FlowSpec, FlowStatus};
 pub use self::flow_version::{FlowVersion, FlowVersionSpec};
 pub use self::job::{Job, JobClaim, JobSpec, JobState, JobStatus};
+pub use self::log_record::{
+    BATCH_COUNT_HEADER, BATCH_ID_HEADER, BATCH_INDEX_HEADER, BatchHeader, LogRecordError,
+    decode_event, encode_batch,
+};
 pub use self::object::{
     GeneratedName, GeneratedSuffix, Object, ObjectKey, ObjectKind, ObjectMeta, ObjectName,
     ObjectRef, ObjectUid, PlainName,

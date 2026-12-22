@@ -13,7 +13,7 @@ use spica_engine::{
     ObjectUid,
 };
 
-use support::{ActivityLookup, TestDirs, open_log, open_storage};
+use support::{ActivityLookup, TestDirs, log_events, open_log, open_storage, read_event};
 
 /// A Pass that ends the run and passes its input through: an Execution of it hands its input to the
 /// Activity and reads that same input back as the run's output.
@@ -254,27 +254,17 @@ async fn flow_once_at(engine: &Engine, name: &str, latest_version: u64) {
 /// How many Created entries for `run-1` the log carries. The run's own progress adds Modified entries, so
 /// counting the whole log would measure the runtime rather than the request under test.
 async fn run_creations(logstream: &Arc<dyn LogStream>) -> usize {
-    let mut count = 0;
-    let mut position = 1;
-    while let Some((_, batch)) = logstream
-        .stream_read(position)
+    log_events(logstream)
         .await
-        .expect("the read succeeds")
-    {
-        count += batch
-            .events()
-            .iter()
-            .filter(|event| {
-                event.kind == ChangeKind::Created
-                    && matches!(
-                        &event.object,
-                        Object::Execution(execution) if execution.meta.name.as_str() == "run-1"
-                    )
-            })
-            .count();
-        position += 1;
-    }
-    count
+        .into_iter()
+        .filter(|event| {
+            event.kind == ChangeKind::Created
+                && matches!(
+                    &event.object,
+                    Object::Execution(execution) if execution.meta.name.as_str() == "run-1"
+                )
+        })
+        .count()
 }
 
 /// Wait until the named Execution is gone from the projection. A delete answers once its mark is durable,
@@ -300,29 +290,20 @@ async fn deletions_of(logstream: &Arc<dyn LogStream>, execution: &str) -> (usize
     let mut executions = 0;
     let mut fibers = 0;
     let mut activities = 0;
-    let mut position = 1;
-    while let Some((_, batch)) = logstream
-        .stream_read(position)
-        .await
-        .expect("the read succeeds")
-    {
-        for event in batch.events() {
-            if event.kind != ChangeKind::Deleted {
-                continue;
-            }
-            match &event.object {
-                Object::Execution(row) if row.meta.name.as_str() == execution => executions += 1,
-                Object::Fiber(row) if row.meta.name.as_str() == execution => fibers += 1,
-                Object::Activity(row)
-                    if row.meta.name.is_generated()
-                        && row.meta.name.base().as_str() == execution =>
-                {
-                    activities += 1;
-                }
-                _ => {}
-            }
+    for event in log_events(logstream).await {
+        if event.kind != ChangeKind::Deleted {
+            continue;
         }
-        position += 1;
+        match &event.object {
+            Object::Execution(row) if row.meta.name.as_str() == execution => executions += 1,
+            Object::Fiber(row) if row.meta.name.as_str() == execution => fibers += 1,
+            Object::Activity(row)
+                if row.meta.name.is_generated() && row.meta.name.base().as_str() == execution =>
+            {
+                activities += 1;
+            }
+            _ => {}
+        }
     }
     (executions, fibers, activities)
 }
@@ -1561,11 +1542,7 @@ async fn creating_an_execution_of_an_absent_flow_is_refused() {
         "a refused create leaves no row"
     );
     assert!(
-        logstream
-            .stream_read(1)
-            .await
-            .expect("the read succeeds")
-            .is_none(),
+        read_event(&logstream, 1).await.is_none(),
         "a refused create appended nothing"
     );
 }
@@ -1593,12 +1570,8 @@ async fn a_version_that_was_never_published_is_refused() {
         "a refused create leaves no row"
     );
     assert!(
-        logstream
-            .stream_read(2)
-            .await
-            .expect("the read succeeds")
-            .is_none(),
-        "the flow's create is the only entry"
+        read_event(&logstream, 3).await.is_none(),
+        "the flow's create is the only batch on the log"
     );
 }
 
@@ -1656,11 +1629,7 @@ async fn a_name_that_is_not_a_label_is_refused() {
         "no object can carry a name that is not a label"
     );
     assert!(
-        logstream
-            .stream_read(1)
-            .await
-            .expect("the read succeeds")
-            .is_none(),
+        read_event(&logstream, 1).await.is_none(),
         "a refused name appended nothing"
     );
 }
@@ -1797,11 +1766,7 @@ async fn deleting_an_absent_execution_is_refused() {
     assert!(matches!(error, ExecutionError::NotFound(_)));
 
     assert!(
-        logstream
-            .stream_read(1)
-            .await
-            .expect("the read succeeds")
-            .is_none(),
+        read_event(&logstream, 1).await.is_none(),
         "a refused delete appended nothing"
     );
 }
@@ -1849,11 +1814,7 @@ async fn cancelling_an_absent_execution_is_refused() {
     assert!(matches!(error, ExecutionError::NotFound(_)));
 
     assert!(
-        logstream
-            .stream_read(1)
-            .await
-            .expect("the read succeeds")
-            .is_none(),
+        read_event(&logstream, 1).await.is_none(),
         "a refused cancel appended nothing"
     );
 }
