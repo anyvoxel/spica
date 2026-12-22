@@ -57,7 +57,7 @@ pub(crate) async fn reconcile_state(
             ParallelStateReconciler::reconcile(ctx, activity, parallel, fiber).await
         }
         CompiledState::Task(task) => {
-            let execution = &fiber.spec.execution.name;
+            let execution = fiber.spec.execution.name();
             TaskStateReconciler::reconcile(ctx, activity, task, execution).await
         }
     }

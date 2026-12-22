@@ -1,7 +1,7 @@
 //! Resolving the compiled definition a frame runs.
 
 use spica_asl::CompiledStateMachine;
-use spica_protocol::{Execution, Fiber, ObjectKey, ObjectKind, ObjectRef};
+use spica_protocol::{Execution, ExecutionKind, Fiber, FiberOwner, ObjectKey, ObjectRef};
 
 use crate::error::ExecutionError;
 use crate::runtime::ReconcileCtx;
@@ -40,14 +40,14 @@ pub(crate) async fn resolve_machine(
     let Some(execution) = active_execution(ctx, fiber).await? else {
         return Ok(None);
     };
-    let flow_version = execution.spec.flow_version;
-    let version_key = ObjectKey::from(&flow_version);
+    let flow_version = &execution.spec.flow_version;
+    let version_key = ObjectKey::from(flow_version);
     let Some(version) = ctx.txn().get_flow_version(&version_key).await? else {
         return Err(MachineError::Inconsistent(format!(
             "the pinned version {version_key} no longer exists"
         )));
     };
-    if version.meta.uid != flow_version.uid {
+    if version.meta.uid != flow_version.uid() {
         return Err(MachineError::Inconsistent(format!(
             "the pinned version {version_key} was recreated after this run was pinned to it"
         )));
@@ -63,22 +63,16 @@ async fn active_execution(
 ) -> Result<Option<Execution>, MachineError> {
     let mut frame = fiber.clone();
     loop {
-        let Some(owner) = frame.meta.owner.clone() else {
-            return Err(MachineError::Inconsistent(format!(
-                "the frame {} names no owner",
-                frame.meta.key()
-            )));
-        };
-        match owner.kind {
-            ObjectKind::Execution => return active_execution_by_ref(ctx, &owner).await,
-            ObjectKind::Activity => {
+        match frame.meta.owner.clone() {
+            FiberOwner::Execution(owner) => return active_execution_by_ref(ctx, &owner).await,
+            FiberOwner::Activity(owner) => {
                 let activity_key = ObjectKey::from(&owner);
                 let Some(activity) = ctx.txn().get_activity(&activity_key).await? else {
                     return Err(MachineError::Inconsistent(format!(
                         "the step {activity_key} that opened this frame no longer exists"
                     )));
                 };
-                if activity.meta.uid != owner.uid {
+                if activity.meta.uid != owner.uid() {
                     return Err(MachineError::Inconsistent(format!(
                         "the step {activity_key} was recreated after this frame was opened"
                     )));
@@ -86,24 +80,14 @@ async fn active_execution(
                 if activity.meta.deletion_timestamp.is_some() {
                     return Ok(None);
                 }
-                let Some(parent) = activity.meta.owner.clone() else {
-                    return Err(MachineError::Inconsistent(format!(
-                        "the step {activity_key} names no fiber"
-                    )));
-                };
-                if parent.kind != ObjectKind::Fiber {
-                    return Err(MachineError::Inconsistent(format!(
-                        "the step {activity_key} is owned by a {}, but a step belongs to a fiber",
-                        parent.kind
-                    )));
-                }
+                let parent = activity.meta.owner.clone();
                 let parent_key = ObjectKey::from(&parent);
                 let Some(parent_frame) = ctx.txn().get_fiber(&parent_key).await? else {
                     return Err(MachineError::Inconsistent(format!(
                         "the fiber {parent_key} that opened this frame no longer exists"
                     )));
                 };
-                if parent_frame.meta.uid != parent.uid {
+                if parent_frame.meta.uid != parent.uid() {
                     return Err(MachineError::Inconsistent(format!(
                         "the fiber {parent_key} was recreated after this frame was opened"
                     )));
@@ -113,20 +97,13 @@ async fn active_execution(
                 }
                 frame = parent_frame;
             }
-            _ => {
-                return Err(MachineError::Inconsistent(format!(
-                    "the owner of {} is a {}, but a frame belongs to an execution or a step",
-                    frame.meta.key(),
-                    owner.kind
-                )));
-            }
         }
     }
 }
 
 async fn active_execution_by_ref(
     ctx: &mut ReconcileCtx,
-    owner: &ObjectRef,
+    owner: &ObjectRef<ExecutionKind>,
 ) -> Result<Option<Execution>, MachineError> {
     let execution_key = ObjectKey::from(owner);
     let Some(execution) = ctx.txn().get_execution(&execution_key).await? else {
@@ -134,7 +111,7 @@ async fn active_execution_by_ref(
             "the run {execution_key} no longer exists"
         )));
     };
-    if execution.meta.uid != owner.uid {
+    if execution.meta.uid != owner.uid() {
         return Err(MachineError::Inconsistent(format!(
             "the run {execution_key} was recreated after this frame was opened"
         )));

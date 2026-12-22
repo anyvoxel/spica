@@ -3,9 +3,9 @@ use serde_json::{Map, Value};
 use tracing::{debug, info};
 
 use spica_protocol::{
-    Activity, ActivitySpec, ActivityState, ActivityStatus, ChangeKind, Completion, Continuation,
-    Ending, Event, ExecutionState, Fiber, Object, ObjectKey, ObjectKind, ObjectMeta, ObjectName,
-    ObjectRef, StopCause, Termination,
+    Activity, ActivityKind, ActivitySpec, ActivityState, ActivityStatus, ChangeKind, Completion,
+    Continuation, Ending, Event, ExecutionState, Fiber, Object, ObjectKey, ObjectKind, ObjectMeta,
+    ObjectName, ObjectRef, StopCause, Termination,
 };
 
 use super::machine::{self, MachineError};
@@ -36,13 +36,9 @@ impl TaskDispatcher for FiberTaskDispatcher {
             // A step is run by the frame that owns it, so its outcome is read from there — and its removal,
             // in particular, is what tells the frame its last child is gone.
             Object::Activity(activity) => {
-                if let Some(owner) = &activity.meta.owner
-                    && owner.kind == ObjectKind::Fiber
-                {
-                    queue.enqueue(Box::new(FiberReconciler {
-                        key: ObjectKey::from(owner),
-                    }));
-                }
+                queue.enqueue(Box::new(FiberReconciler {
+                    key: ObjectKey::from(&activity.meta.owner),
+                }));
             }
             Object::Flow(_) | Object::FlowVersion(_) | Object::Execution(_) | Object::Job(_) => {}
         }
@@ -127,7 +123,7 @@ impl FiberReconciler {
                 )
                 .await;
         };
-        if activity.meta.uid != current.uid {
+        if activity.meta.uid != current.uid() {
             // TODO：为什么这里反而要 terminate fiber？
             return self
                 .terminate_fiber(
@@ -181,7 +177,7 @@ impl FiberReconciler {
                 )
                 .await;
         };
-        if execution.meta.uid != fiber.spec.execution.uid {
+        if execution.meta.uid != fiber.spec.execution.uid() {
             return self
                 .terminate_fiber(
                     ctx,
@@ -228,13 +224,9 @@ impl FiberReconciler {
         let uid = ctx.next_uid();
         let activity_key = ObjectKey::new(
             ObjectKind::Activity,
-            ObjectName::generated_sequence(fiber.spec.execution.name.base(), ctx.next_sequence()),
+            ObjectName::generated_sequence(fiber.spec.execution.name().base(), ctx.next_sequence()),
         );
-        let activity_ref = ObjectRef {
-            kind: ObjectKind::Activity,
-            name: activity_key.name.clone(),
-            uid,
-        };
+        let activity_ref = ObjectRef::<ActivityKind>::new(activity_key.name.clone(), uid);
         // A child frame starts from the item it was opened for; a root frame starts from the run's input.
         let input = fiber
             .spec
@@ -249,7 +241,7 @@ impl FiberReconciler {
         debug!(fiber = %self.key, state = %start_at, "activated a start state");
         ctx.txn().update_fiber(fiber.clone());
         ctx.txn().create_activity(Activity {
-            meta: ObjectMeta::new(activity_key, uid, now).with_owner(fiber_ref(&fiber)),
+            meta: ObjectMeta::new(activity_key.name, uid, now, fiber.meta.reference()),
             spec: ActivitySpec {
                 state: start_at,
                 definition: Box::new(definition),
@@ -334,13 +326,9 @@ impl FiberReconciler {
         let uid = ctx.next_uid();
         let successor_key = ObjectKey::new(
             ObjectKind::Activity,
-            ObjectName::generated_sequence(fiber.spec.execution.name.base(), ctx.next_sequence()),
+            ObjectName::generated_sequence(fiber.spec.execution.name().base(), ctx.next_sequence()),
         );
-        let activity_ref = ObjectRef {
-            kind: ObjectKind::Activity,
-            name: successor_key.name.clone(),
-            uid,
-        };
+        let activity_ref = ObjectRef::<ActivityKind>::new(successor_key.name.clone(), uid);
         // The scope the frame now holds and the pointer to the next step travel with the step's creation:
         // the child's snapshot cannot outlive a crash that lost the frame's scope.
         fiber.status.current_activity = Some(activity_ref);
@@ -349,7 +337,7 @@ impl FiberReconciler {
         debug!(fiber = %self.key, from = %activity.spec.state, to = %next, "followed a state transition");
         ctx.txn().update_fiber(fiber.clone());
         ctx.txn().create_activity(Activity {
-            meta: ObjectMeta::new(successor_key, uid, now).with_owner(fiber_ref(&fiber)),
+            meta: ObjectMeta::new(successor_key.name, uid, now, fiber.meta.reference()),
             spec: ActivitySpec {
                 state: next,
                 definition: Box::new(definition),
@@ -492,33 +480,19 @@ fn stop_cause(fiber: &Fiber) -> Option<StopCause> {
         })
 }
 
-/// The reference a step records as its owner.
-fn fiber_ref(fiber: &Fiber) -> ObjectRef {
-    ObjectRef {
-        kind: ObjectKind::Fiber,
-        name: fiber.meta.name.clone(),
-        uid: fiber.meta.uid,
-    }
-}
-
 /// Every Activity this frame owns, addressed by the frame's own reference so a recreated frame's children
 /// are not taken for this one's.
 async fn owned_activities(
     ctx: &mut ReconcileCtx,
     fiber: &Fiber,
 ) -> Result<Vec<Activity>, ExecutionError> {
+    let owner = fiber.meta.reference();
     Ok(ctx
         .txn()
         .list_activities()
         .await?
         .into_iter()
-        .filter(|activity| {
-            activity.meta.owner.as_ref().is_some_and(|owner| {
-                owner.kind == ObjectKind::Fiber
-                    && owner.name == fiber.meta.name
-                    && owner.uid == fiber.meta.uid
-            })
-        })
+        .filter(|activity| activity.meta.owner == owner)
         .collect())
 }
 
@@ -530,9 +504,10 @@ mod tests {
 
     use crate::testing::{TestSeams, handed_out, queue, stage};
     use spica_protocol::{
-        ActivityState, Completion, Continuation, Execution, ExecutionSpec, ExecutionState,
-        ExecutionStatus, FiberSpec, FiberStatus, FlowVersion, GeneratedSuffix, ObjectName,
-        ObjectUid,
+        ActivityKind, ActivityState, Completion, Continuation, Execution, ExecutionKind,
+        ExecutionSpec, ExecutionState, ExecutionStatus, FiberKind, FiberOwner, FiberSpec,
+        FiberStatus, FlowKind, FlowVersion, FlowVersionKind, GeneratedSuffix, NoOwner, ObjectName,
+        ObjectRef, ObjectUid,
     };
 
     /// A Pass that ends the run.
@@ -580,19 +555,12 @@ mod tests {
     fn version(flow: &str, definition: &str) -> FlowVersion {
         let flow = name(flow);
         FlowVersion::new(
-            ObjectMeta::new(
-                ObjectKey::new(
-                    ObjectKind::FlowVersion,
-                    ObjectName::generated_version(flow.base(), 1),
-                ),
+            ObjectMeta::<FlowVersionKind>::new(
+                ObjectName::generated_version(flow.base(), 1),
                 uid(&format!("uid-{flow}.v1")),
                 100,
-            )
-            .with_owner(ObjectRef {
-                kind: ObjectKind::Flow,
-                name: flow.clone(),
-                uid: uid(&format!("uid-{flow}")),
-            }),
+                ObjectRef::<FlowKind>::new(flow.clone(), uid(&format!("uid-{flow}"))),
+            ),
             1,
             definition,
         )
@@ -601,17 +569,14 @@ mod tests {
 
     fn execution(version: &FlowVersion, input: Value) -> Execution {
         Execution {
-            meta: ObjectMeta::new(
-                ObjectKey::new(ObjectKind::Execution, name("run-1")),
+            meta: ObjectMeta::<ExecutionKind>::new(
+                name("run-1"),
                 uid("uid-run-1"),
                 100,
+                NoOwner::new(),
             ),
             spec: ExecutionSpec {
-                flow_version: ObjectRef {
-                    kind: ObjectKind::FlowVersion,
-                    name: version.meta.name.clone(),
-                    uid: version.meta.uid,
-                },
+                flow_version: version.meta.reference(),
                 input,
                 stop: None,
             },
@@ -623,22 +588,15 @@ mod tests {
 
     /// The root frame of `run`, the shape the run's own reconcile opens.
     fn fiber(run: &Execution) -> Fiber {
+        let owner = ObjectRef::<ExecutionKind>::new(run.meta.name.clone(), run.meta.uid);
         Fiber {
-            meta: ObjectMeta::new(
-                ObjectKey::new(ObjectKind::Fiber, run.meta.name.clone()),
+            meta: ObjectMeta::<FiberKind>::new(
+                run.meta.name.clone(),
                 ObjectUid::from(4u128),
                 100,
-            )
-            .with_owner(ObjectRef {
-                kind: ObjectKind::Execution,
-                name: run.meta.name.clone(),
-                uid: run.meta.uid,
-            }),
-            spec: FiberSpec::root(ObjectRef {
-                kind: ObjectKind::Execution,
-                name: run.meta.name.clone(),
-                uid: run.meta.uid,
-            }),
+                FiberOwner::Execution(owner.clone()),
+            ),
+            spec: FiberSpec::root(owner),
             status: FiberStatus {
                 state: ExecutionState::Running,
                 current_activity: None,
@@ -652,15 +610,12 @@ mod tests {
         let uid = uid(&format!("uid-{}-{state}", frame.meta.uid));
         let sequence = sequence(&format!("sequence-{}-{state}", frame.meta.uid));
         Activity {
-            meta: ObjectMeta::new(
-                ObjectKey::new(
-                    ObjectKind::Activity,
-                    ObjectName::generated_sequence(frame.spec.execution.name.base(), sequence),
-                ),
+            meta: ObjectMeta::<ActivityKind>::new(
+                ObjectName::generated_sequence(frame.spec.execution.name().base(), sequence),
                 uid,
                 100,
-            )
-            .with_owner(fiber_ref(frame)),
+                frame.meta.reference(),
+            ),
             spec: ActivitySpec {
                 state: path(state),
                 definition: Box::new(compiled_state(state)),
@@ -713,11 +668,7 @@ mod tests {
 
     /// Point `frame` at `step`, the way a previous look would have.
     fn pointed_at(mut frame: Fiber, step: &Activity) -> Fiber {
-        frame.status.current_activity = Some(ObjectRef {
-            kind: ObjectKind::Activity,
-            name: step.meta.name.clone(),
-            uid: step.meta.uid,
-        });
+        frame.status.current_activity = Some(ObjectRef::new(step.meta.name.clone(), step.meta.uid));
         frame
     }
 
@@ -769,11 +720,7 @@ mod tests {
         };
         assert_eq!(
             updated.status.current_activity.as_ref(),
-            Some(&ObjectRef {
-                kind: ObjectKind::Activity,
-                name: activity.meta.name.clone(),
-                uid: activity.meta.uid,
-            }),
+            Some(&activity.meta.reference()),
             "the frame waits on the step it created"
         );
         assert_eq!(updated.meta.generation, 2, "the activation moved it once");
@@ -787,14 +734,9 @@ mod tests {
         assert_eq!(activity.spec.state, path("Init"));
         assert_eq!(activity.status.state, ActivityState::Running);
         assert_eq!(activity.spec.input, json!({"order": "a"}));
-        let owner = activity
-            .meta
-            .owner
-            .as_ref()
-            .expect("the activity names its frame");
-        assert_eq!(owner.kind, ObjectKind::Fiber);
         assert_eq!(
-            owner.uid, frame.meta.uid,
+            activity.meta.owner,
+            frame.meta.reference(),
             "the owner is this frame's incarnation"
         );
     }
@@ -865,11 +807,7 @@ mod tests {
         };
         assert_eq!(
             updated.status.current_activity.as_ref(),
-            Some(&ObjectRef {
-                kind: ObjectKind::Activity,
-                name: activity.meta.name.clone(),
-                uid: activity.meta.uid,
-            }),
+            Some(&activity.meta.reference()),
             "the frame waits on the next step"
         );
         assert_eq!(activity.meta.name.base(), run.meta.name.base());
@@ -1024,11 +962,7 @@ mod tests {
         );
         assert_eq!(
             updated.status.current_activity,
-            Some(ObjectRef {
-                kind: ObjectKind::Activity,
-                name: revisit.meta.name.clone(),
-                uid: revisit.meta.uid,
-            }),
+            Some(revisit.meta.reference()),
             "the frame points at the revisit"
         );
     }
@@ -1089,7 +1023,8 @@ mod tests {
     async fn a_pinned_version_that_was_recreated_terminates_the_fiber() {
         let version = version("orders", PASS_END);
         let mut run = execution(&version, json!({}));
-        run.spec.flow_version.uid = uid("uid-stale");
+        run.spec.flow_version =
+            ObjectRef::new(run.spec.flow_version.name().clone(), uid("uid-stale"));
         let frame = fiber(&run);
         let deps = seeded(&version, &run, &frame, Vec::new()).await;
 
@@ -1439,12 +1374,7 @@ mod tests {
         let version = version("orders", PASS_END);
         let run = execution(&version, json!({}));
         let mut foreign = running_step(&fiber(&run), "Init");
-        foreign
-            .meta
-            .owner
-            .as_mut()
-            .expect("the fixture names an owner")
-            .uid = uid("uid-other");
+        foreign.meta.owner = ObjectRef::new(foreign.meta.owner.name().clone(), uid("uid-other"));
         let mut frame = fiber(&run);
         frame.meta.deletion_timestamp = Some(200);
         let deps = seeded(&version, &run, &frame, vec![foreign]).await;
@@ -1525,25 +1455,14 @@ mod tests {
         let each = running_step(&root, "Each");
         let child_uid = ObjectUid::from(9u128);
         let child = Fiber {
-            meta: ObjectMeta::new(
-                ObjectKey::new(
-                    ObjectKind::Fiber,
-                    ObjectName::generated_sequence(run.meta.name.base(), 9),
-                ),
+            meta: ObjectMeta::<FiberKind>::new(
+                ObjectName::generated_sequence(run.meta.name.base(), 9),
                 child_uid,
                 100,
-            )
-            .with_owner(ObjectRef {
-                kind: ObjectKind::Activity,
-                name: each.meta.name.clone(),
-                uid: each.meta.uid,
-            }),
+                FiberOwner::Activity(each.meta.reference()),
+            ),
             spec: FiberSpec {
-                execution: ObjectRef {
-                    kind: ObjectKind::Execution,
-                    name: run.meta.name.clone(),
-                    uid: run.meta.uid,
-                },
+                execution: run.meta.reference(),
                 input: Some(json!({"n": 0})),
                 slot: Some(0),
                 start_at: Some(path("Each").item_processor().state("Work")),
@@ -1580,12 +1499,8 @@ mod tests {
             "the child starts from its item, not from the run's input"
         );
         assert_eq!(
-            activity.meta.owner.as_ref(),
-            Some(&ObjectRef {
-                kind: ObjectKind::Fiber,
-                name: child.meta.name.clone(),
-                uid: child_uid,
-            }),
+            activity.meta.owner,
+            child.meta.reference(),
             "the step belongs to the child frame"
         );
     }
@@ -1637,12 +1552,8 @@ mod tests {
             "the branch starts from the input the state opened it with"
         );
         assert_eq!(
-            activity.meta.owner.as_ref(),
-            Some(&ObjectRef {
-                kind: ObjectKind::Fiber,
-                name: child.meta.name.clone(),
-                uid: child.meta.uid,
-            }),
+            activity.meta.owner,
+            child.meta.reference(),
             "the step belongs to the child frame"
         );
     }
@@ -1702,25 +1613,14 @@ mod tests {
     ) -> Fiber {
         let uid = ObjectUid::from(u128::from(9 + slot));
         Fiber {
-            meta: ObjectMeta::new(
-                ObjectKey::new(
-                    ObjectKind::Fiber,
-                    ObjectName::generated_sequence(run.meta.name.base(), 9 + slot),
-                ),
+            meta: ObjectMeta::<FiberKind>::new(
+                ObjectName::generated_sequence(run.meta.name.base(), 9 + slot),
                 uid,
                 100,
-            )
-            .with_owner(ObjectRef {
-                kind: ObjectKind::Activity,
-                name: step.meta.name.clone(),
-                uid: step.meta.uid,
-            }),
+                FiberOwner::Activity(step.meta.reference()),
+            ),
             spec: FiberSpec {
-                execution: ObjectRef {
-                    kind: ObjectKind::Execution,
-                    name: run.meta.name.clone(),
-                    uid: run.meta.uid,
-                },
+                execution: run.meta.reference(),
                 input: Some(input),
                 slot: Some(slot),
                 start_at,

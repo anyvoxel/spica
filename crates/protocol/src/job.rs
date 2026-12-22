@@ -1,8 +1,18 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::object::ObjectMeta;
+use crate::activity::ActivityKind;
+use crate::object::{ObjectKind, ObjectKindMarker, ObjectMeta, ObjectRef};
 use crate::stop::Termination;
+
+/// The [`ObjectKindMarker`] tying a [`Job`]'s meta to [`ObjectKind::Job`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JobKind;
+
+impl ObjectKindMarker for JobKind {
+    const KIND: ObjectKind = ObjectKind::Job;
+    type OwnedBy = ObjectRef<ActivityKind>;
+}
 
 /// One unit of work a Task state handed to an external worker.
 ///
@@ -12,7 +22,7 @@ use crate::stop::Termination;
 /// serialized by one key.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Job {
-    pub meta: ObjectMeta,
+    pub meta: ObjectMeta<JobKind>,
     pub spec: JobSpec,
     pub status: JobStatus,
 }
@@ -128,23 +138,29 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::object::{ObjectKey, ObjectKind, ObjectName, ObjectUid};
+    use crate::activity::ActivityKind;
+    use crate::object::{ObjectName, ObjectUid};
     use crate::stop::Termination;
 
     fn pending_job() -> Job {
         let uid = ObjectUid::from(7u128);
         let execution = ObjectName::new("run-1").expect("the fixture name is valid");
+        let activity = ObjectRef::<ActivityKind>::new(
+            ObjectName::generated_sequence(
+                execution.as_plain().expect("the fixture name is plain"),
+                7,
+            ),
+            ObjectUid::from(6u128),
+        );
         Job {
             meta: ObjectMeta::new(
-                ObjectKey::new(
-                    ObjectKind::Job,
-                    ObjectName::generated_sequence(
-                        execution.as_plain().expect("the fixture name is plain"),
-                        7,
-                    ),
+                ObjectName::generated_sequence(
+                    execution.as_plain().expect("the fixture name is plain"),
+                    7,
                 ),
                 uid,
                 100,
+                activity,
             ),
             spec: JobSpec {
                 resource: "arn:aws:states:::lambda:invoke".to_string(),

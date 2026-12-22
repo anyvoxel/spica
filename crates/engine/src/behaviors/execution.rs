@@ -3,8 +3,9 @@ use serde_json::{Map, Value};
 use tracing::{debug, info};
 
 use spica_protocol::{
-    ChangeKind, Event, Execution, ExecutionSpec, ExecutionState, ExecutionStatus, Fiber, FiberSpec,
-    FiberStatus, Object, ObjectKey, ObjectKind, ObjectMeta, ObjectName, ObjectRef, StopCause,
+    ChangeKind, Event, Execution, ExecutionKind, ExecutionSpec, ExecutionState, ExecutionStatus,
+    Fiber, FiberOwner, FiberSpec, FiberStatus, NoOwner, Object, ObjectKey, ObjectKind, ObjectMeta,
+    ObjectName, ObjectRef, StopCause,
 };
 
 use crate::error::ExecutionError;
@@ -35,9 +36,7 @@ impl TaskDispatcher for ExecutionTaskDispatcher {
             // The run is told what its frame reached, so a frame's change — and its removal, the last thing
             // a deletion waits for — is what the run reads.
             Object::Fiber(fiber) => {
-                if let Some(owner) = &fiber.meta.owner
-                    && owner.kind == ObjectKind::Execution
-                {
+                if let FiberOwner::Execution(owner) = &fiber.meta.owner {
                     queue.enqueue(Box::new(ExecutionReconciler {
                         key: ObjectKey::from(owner),
                     }));
@@ -148,14 +147,14 @@ impl Task for CreateExecution {
             return Ok(());
         };
         let execution = Execution {
-            meta: ObjectMeta::new(self.key.clone(), ctx.next_uid(), ctx.now()),
+            meta: ObjectMeta::<ExecutionKind>::new(
+                self.key.name.clone(),
+                ctx.next_uid(),
+                ctx.now(),
+                NoOwner::new(),
+            ),
             spec: ExecutionSpec {
-                // TODO：应该给 meta 一个转换到 ObjectRef 的方法
-                flow_version: ObjectRef {
-                    kind: ObjectKind::FlowVersion,
-                    name: flow_version.meta.name.clone(),
-                    uid: flow_version.meta.uid,
-                },
+                flow_version: flow_version.meta.reference(),
                 input: self.input.clone(),
                 stop: None,
             },
@@ -347,20 +346,17 @@ impl ExecutionReconciler {
             // A finished run with no frame has no work left to open one for.
             return Ok(());
         }
-        let execution_ref = ObjectRef {
-            kind: ObjectKind::Execution,
-            name: execution.meta.name.clone(),
-            uid: execution.meta.uid,
-        };
+        let execution_ref =
+            ObjectRef::<ExecutionKind>::new(execution.meta.name.clone(), execution.meta.uid);
         info!(execution = %self.key, "opened the root fiber");
         let (uid, now) = (ctx.next_uid(), ctx.now());
         ctx.txn().create_fiber(Fiber {
             meta: ObjectMeta::new(
-                ObjectKey::new(ObjectKind::Fiber, execution.meta.name.clone()),
+                execution.meta.name.clone(),
                 uid,
                 now,
-            )
-            .with_owner(execution_ref.clone()),
+                FiberOwner::Execution(execution_ref.clone()),
+            ),
             spec: FiberSpec::root(execution_ref),
             status: FiberStatus {
                 state: ExecutionState::Running,
@@ -462,7 +458,10 @@ mod tests {
     use super::*;
 
     use crate::testing::{TestSeams, flow, handed_out, queue, stage_with_effects};
-    use spica_protocol::{Completion, Flow, FlowVersion, ObjectUid, Termination};
+    use spica_protocol::{
+        ActivityKind, Completion, FiberKind, Flow, FlowKind, FlowVersion, FlowVersionKind,
+        ObjectUid, Termination,
+    };
 
     /// A projection holding the rows a test starts from.
     async fn seeded(
@@ -514,19 +513,12 @@ mod tests {
     fn version_with(flow: &str, number: u64, definition: &str, now: i64) -> FlowVersion {
         let flow = flow_name(flow);
         FlowVersion::new(
-            ObjectMeta::new(
-                ObjectKey::new(
-                    ObjectKind::FlowVersion,
-                    ObjectName::generated_version(flow.base(), number),
-                ),
+            ObjectMeta::<FlowVersionKind>::new(
+                ObjectName::generated_version(flow.base(), number),
                 uid(&format!("uid-{flow}.v{number}")),
                 now,
-            )
-            .with_owner(ObjectRef {
-                kind: ObjectKind::Flow,
-                name: flow.clone(),
-                uid: uid(&format!("uid-{flow}")),
-            }),
+                ObjectRef::<FlowKind>::new(flow.clone(), uid(&format!("uid-{flow}"))),
+            ),
             number,
             definition,
         )
@@ -544,13 +536,14 @@ mod tests {
 
     fn execution(name: &str, version: &FlowVersion, input: Value, now: i64) -> Execution {
         Execution {
-            meta: ObjectMeta::new(execution_key(name), uid(&format!("uid-{name}")), now),
+            meta: ObjectMeta::<ExecutionKind>::new(
+                flow_name(name),
+                uid(&format!("uid-{name}")),
+                now,
+                NoOwner::new(),
+            ),
             spec: ExecutionSpec {
-                flow_version: ObjectRef {
-                    kind: ObjectKind::FlowVersion,
-                    name: version.meta.name.clone(),
-                    uid: version.meta.uid,
-                },
+                flow_version: version.meta.reference(),
                 input,
                 stop: None,
             },
@@ -562,18 +555,14 @@ mod tests {
 
     /// The root frame of `run`, the shape the run's own reconcile opens.
     fn fiber(run: &Execution) -> Fiber {
-        let owner = ObjectRef {
-            kind: ObjectKind::Execution,
-            name: run.meta.name.clone(),
-            uid: run.meta.uid,
-        };
+        let owner = ObjectRef::<ExecutionKind>::new(run.meta.name.clone(), run.meta.uid);
         Fiber {
-            meta: ObjectMeta::new(
-                ObjectKey::new(ObjectKind::Fiber, run.meta.name.clone()),
+            meta: ObjectMeta::<FiberKind>::new(
+                run.meta.name.clone(),
                 uid(&format!("uid-fiber-{}", run.meta.name)),
                 run.meta.created_at,
-            )
-            .with_owner(owner.clone()),
+                FiberOwner::Execution(owner.clone()),
+            ),
             spec: FiberSpec::root(owner),
             status: FiberStatus {
                 state: ExecutionState::Running,
@@ -644,12 +633,13 @@ mod tests {
         assert_eq!(execution.status.state, ExecutionState::Running);
         assert_eq!(execution.spec.input, json!({"order": "a"}));
         assert_eq!(
-            execution.spec.flow_version.name.as_str(),
+            execution.spec.flow_version.name().as_str(),
             "orders.v1",
             "without a version, the create pins the one the flow names"
         );
-        assert!(
-            execution.meta.owner.is_none(),
+        assert_eq!(
+            execution.meta.owner,
+            NoOwner::new(),
             "a run is not owned by the flow it runs"
         );
 
@@ -675,7 +665,7 @@ mod tests {
             panic!("the entry carries the Execution");
         };
         assert_eq!(
-            execution.spec.flow_version.name.as_str(),
+            execution.spec.flow_version.name().as_str(),
             "orders.v1",
             "an explicit version is pinned even when a newer one exists"
         );
@@ -798,11 +788,11 @@ mod tests {
             fiber.meta.key(),
             ObjectKey::new(ObjectKind::Fiber, run.meta.name.clone())
         );
-        assert_eq!(fiber.spec.execution.name, run.meta.name);
-        assert_eq!(fiber.spec.execution.uid, run.meta.uid);
+        assert_eq!(fiber.spec.execution.name(), &run.meta.name);
+        assert_eq!(fiber.spec.execution.uid(), run.meta.uid);
         assert_eq!(
-            fiber.meta.owner.as_ref().map(|owner| owner.uid),
-            Some(run.meta.uid),
+            fiber.meta.owner,
+            FiberOwner::Execution(ObjectRef::new(run.meta.name.clone(), run.meta.uid)),
             "the frame belongs to the run that opened it"
         );
         assert_eq!(fiber.status.state, ExecutionState::Running);
@@ -1250,22 +1240,15 @@ mod tests {
         let run = execution("run-1", &version, json!({}), 100);
         let activity_uid = uid("uid-run-1-Init");
         let activity = Activity {
-            meta: ObjectMeta::new(
-                ObjectKey::new(
-                    ObjectKind::Activity,
-                    ObjectName::generated_sequence(
-                        run.meta.name.base(),
-                        sequence("sequence-run-1-Init"),
-                    ),
+            meta: ObjectMeta::<ActivityKind>::new(
+                ObjectName::generated_sequence(
+                    run.meta.name.base(),
+                    sequence("sequence-run-1-Init"),
                 ),
                 activity_uid,
                 100,
-            )
-            .with_owner(ObjectRef {
-                kind: ObjectKind::Execution,
-                name: run.meta.name.clone(),
-                uid: run.meta.uid,
-            }),
+                ObjectRef::<FiberKind>::new(run.meta.name.clone(), uid("uid-fiber-run-1")),
+            ),
             spec: ActivitySpec {
                 state,
                 definition: Box::new(definition),

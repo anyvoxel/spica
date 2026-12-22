@@ -2,8 +2,8 @@ use serde_json::{Map, Value};
 use spica_asl::{CompiledTaskState, CompiledTaskTimeoutSeconds, MAX_TASK_SECONDS};
 use spica_jsonata::EvaluationContext;
 use spica_protocol::{
-    Activity, ActivityState, Continuation, Job, JobSpec, JobState, JobStatus, ObjectKey,
-    ObjectKind, ObjectMeta, ObjectName, ObjectRef, StopCause, Termination, TerminationCode,
+    Activity, ActivityState, Continuation, Job, JobKind, JobSpec, JobState, JobStatus, ObjectMeta,
+    ObjectName, StopCause, Termination, TerminationCode,
 };
 use tracing::{debug, info};
 
@@ -91,19 +91,12 @@ impl TaskStateReconciler {
         // TODO: `HeartbeatSeconds` is not implemented: a claim runs under the lease the worker chose, and
         // nothing extends it from the state's heartbeat interval.
         let job = Job {
-            meta: ObjectMeta::new(
-                ObjectKey::new(
-                    ObjectKind::Job,
-                    ObjectName::generated_sequence(execution.base(), ctx.next_sequence()),
-                ),
+            meta: ObjectMeta::<JobKind>::new(
+                ObjectName::generated_sequence(execution.base(), ctx.next_sequence()),
                 uid,
                 now,
-            )
-            .with_owner(ObjectRef {
-                kind: ObjectKind::Activity,
-                name: activity.meta.name.clone(),
-                uid: activity.meta.uid,
-            }),
+                activity.meta.reference(),
+            ),
             spec: JobSpec {
                 resource: task.resource.clone(),
                 arguments,

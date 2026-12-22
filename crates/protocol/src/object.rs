@@ -1,5 +1,7 @@
 use std::fmt;
+use std::marker::PhantomData;
 
+use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize};
 
 use crate::activity::Activity;
@@ -43,6 +45,109 @@ impl ObjectKind {
 impl fmt::Display for ObjectKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+/// The compile-time map from an object type to its [`ObjectKind`] and to what may own it.
+///
+/// [`ObjectMeta`] is parameterised by it, so a meta cannot be built for one kind and read back as
+/// another: the kind comes from the type rather than a stored, mutable field. `OwnedBy` fixes which
+/// kinds may stand in the owner slot, so a wrong owner is a compile error rather than a runtime check.
+pub trait ObjectKindMarker {
+    const KIND: ObjectKind;
+
+    /// What stands in this object's owner slot: a typed reference to the single owning kind, an
+    /// entity's own sum type, or [`NoOwner`] for a root object.
+    type OwnedBy: OwnerKindMarker;
+}
+
+/// What may stand in an owner slot, and how it crosses the wire.
+///
+/// A slot's optionality lives here: the wire's absent `owner` is admitted only by a slot that has no
+/// owner ([`NoOwner`]). An owned slot refuses it instead of trusting every later reader to check.
+pub trait OwnerKindMarker: Clone + fmt::Debug + PartialEq + Eq + Sized {
+    /// Fold the wire's optional `owner` into the slot.
+    fn from_wire(kind: ObjectKind, owner: Option<Self>) -> Result<Self, MissingOwner> {
+        owner.ok_or(MissingOwner {
+            kind,
+            slot: std::any::type_name::<Self>(),
+        })
+    }
+}
+
+/// A flat reference whose kind is not the one the slot it was read into admits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KindMismatch {
+    seen: ObjectKind,
+    expected: ObjectKind,
+    slot: &'static str,
+}
+
+impl fmt::Display for KindMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "reference kind mismatch: the payload carries kind {:?}, but this field admits only {:?} ({})",
+            self.seen, self.expected, self.slot,
+        )
+    }
+}
+
+impl std::error::Error for KindMismatch {}
+
+/// A payload that carries no `owner`, read into a slot that only ever holds one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissingOwner {
+    kind: ObjectKind,
+    slot: &'static str,
+}
+
+impl fmt::Display for MissingOwner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "owner is missing: a {:?} is always owned (its slot is {}), but the payload carries no `owner`",
+            self.kind, self.slot,
+        )
+    }
+}
+
+impl std::error::Error for MissingOwner {}
+
+/// The owner slot of a root object: no owner at all.
+///
+/// The absence is the slot's type rather than an empty `Option`, so reading a root's owner is
+/// impossible by construction instead of unwrapping to learn there is none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct NoOwner(());
+
+impl NoOwner {
+    pub fn new() -> Self {
+        Self(())
+    }
+}
+
+impl OwnerKindMarker for NoOwner {
+    fn from_wire(_kind: ObjectKind, owner: Option<Self>) -> Result<Self, MissingOwner> {
+        debug_assert!(
+            owner.is_none(),
+            "an owner cannot be read into an empty slot"
+        );
+        Ok(Self::new())
+    }
+}
+
+impl Serialize for NoOwner {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_unit()
+    }
+}
+
+impl<'de> Deserialize<'de> for NoOwner {
+    fn deserialize<D: serde::Deserializer<'de>>(_deserializer: D) -> Result<Self, D::Error> {
+        Err(serde::de::Error::custom(
+            "a root object cannot be owned: the payload carries an `owner`",
+        ))
     }
 }
 
@@ -376,9 +481,15 @@ impl ObjectKey {
     }
 }
 
-impl From<&ObjectRef> for ObjectKey {
-    fn from(reference: &ObjectRef) -> Self {
+impl From<&RawObjectRef> for ObjectKey {
+    fn from(reference: &RawObjectRef) -> Self {
         Self::new(reference.kind, reference.name.clone())
+    }
+}
+
+impl<K: ObjectKindMarker> From<&ObjectRef<K>> for ObjectKey {
+    fn from(reference: &ObjectRef<K>) -> Self {
+        Self::new(K::KIND, reference.name().clone())
     }
 }
 
@@ -392,20 +503,184 @@ impl fmt::Display for ObjectKey {
     }
 }
 
-/// A reference to another object: which one it is, and which incarnation it must still be.
+/// A reference whose kind is a value, not a type parameter.
 ///
-/// Resolution is by `uid`; `kind` and `name` keep the reference typed and readable, so a reference
-/// that was repointed at a recreated object is caught instead of followed.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ObjectRef {
+/// The wire and boundary between typed and erased references speak this form; fields whose kind is
+/// fixed by their meaning use [`ObjectRef`] instead, so reading a runtime kind is not possible there.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct RawObjectRef {
     pub kind: ObjectKind,
     pub name: ObjectName,
     pub uid: ObjectUid,
 }
 
-impl fmt::Display for ObjectRef {
+impl RawObjectRef {
+    pub fn new(kind: ObjectKind, name: ObjectName, uid: ObjectUid) -> Self {
+        Self { kind, name, uid }
+    }
+
+    /// Re-establish a reference's type after the caller has already dispatched on its kind.
+    pub fn typed<K: ObjectKindMarker>(self) -> ObjectRef<K> {
+        ObjectRef::try_from(self)
+            .expect("the caller matched the kind before re-typing the reference")
+    }
+}
+
+impl fmt::Display for RawObjectRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}/{}/{}", self.kind, self.name, self.uid)
+    }
+}
+
+/// A typed reference to an object of kind `K::KIND`: which one it is, and which incarnation it must
+/// still be.
+///
+/// Resolution is by `uid`; `name` locates it and `K` fixes its kind, so a field that names a single
+/// kind cannot be repointed at another kind without a compile error. The wire still carries `kind`,
+/// validated against `K` when decoded.
+pub struct ObjectRef<K: ObjectKindMarker> {
+    raw: RawObjectRef,
+    _kind: PhantomData<fn() -> K>,
+}
+
+impl<K: ObjectKindMarker> Clone for ObjectRef<K> {
+    fn clone(&self) -> Self {
+        Self {
+            raw: self.raw.clone(),
+            _kind: PhantomData,
+        }
+    }
+}
+
+impl<K: ObjectKindMarker> fmt::Debug for ObjectRef<K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple(std::any::type_name::<K>())
+            .field(&self.raw)
+            .finish()
+    }
+}
+
+impl<K: ObjectKindMarker> PartialEq for ObjectRef<K> {
+    fn eq(&self, other: &Self) -> bool {
+        self.raw == other.raw
+    }
+}
+
+impl<K: ObjectKindMarker> Eq for ObjectRef<K> {}
+
+impl<K: ObjectKindMarker> std::hash::Hash for ObjectRef<K> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.raw.hash(state);
+    }
+}
+
+impl<K: ObjectKindMarker> fmt::Display for ObjectRef<K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.raw, f)
+    }
+}
+
+impl<K: ObjectKindMarker> ObjectRef<K> {
+    /// Build a reference to an object of kind `K::KIND`; the kind cannot be passed wrong.
+    pub fn new(name: ObjectName, uid: ObjectUid) -> Self {
+        Self {
+            raw: RawObjectRef::new(K::KIND, name, uid),
+            _kind: PhantomData,
+        }
+    }
+
+    pub fn name(&self) -> &ObjectName {
+        &self.raw.name
+    }
+
+    pub fn uid(&self) -> ObjectUid {
+        self.raw.uid
+    }
+
+    /// Erase to the flat form at a deliberate seam (wire, flat storage keys).
+    pub fn into_raw(self) -> RawObjectRef {
+        self.raw
+    }
+}
+
+impl<K: ObjectKindMarker> TryFrom<RawObjectRef> for ObjectRef<K> {
+    type Error = KindMismatch;
+
+    fn try_from(raw: RawObjectRef) -> Result<Self, Self::Error> {
+        if raw.kind != K::KIND {
+            return Err(KindMismatch {
+                seen: raw.kind,
+                expected: K::KIND,
+                slot: std::any::type_name::<K>(),
+            });
+        }
+        Ok(Self {
+            raw,
+            _kind: PhantomData,
+        })
+    }
+}
+
+impl<K: ObjectKindMarker> Serialize for ObjectRef<K> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut state = serializer.serialize_struct("ObjectRef", 3)?;
+        state.serialize_field("kind", &K::KIND)?;
+        state.serialize_field("name", &self.raw.name)?;
+        state.serialize_field("uid", &self.raw.uid)?;
+        state.end()
+    }
+}
+
+impl<'de, K: ObjectKindMarker> Deserialize<'de> for ObjectRef<K> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let seen = RawObjectRef::deserialize(deserializer)?;
+        ObjectRef::try_from(seen).map_err(serde::de::Error::custom)
+    }
+}
+
+impl<K: ObjectKindMarker> OwnerKindMarker for ObjectRef<K> {}
+
+/// The wire anchor of an [`ObjectMeta`]'s kind: writes `K::KIND` and rejects a payload whose kind
+/// disagrees with the reading type.
+struct KindTag<K: ObjectKindMarker>(PhantomData<fn() -> K>);
+
+impl<K: ObjectKindMarker> Clone for KindTag<K> {
+    fn clone(&self) -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<K: ObjectKindMarker> fmt::Debug for KindTag<K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("KindTag").field(&K::KIND).finish()
+    }
+}
+
+impl<K: ObjectKindMarker> PartialEq for KindTag<K> {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl<K: ObjectKindMarker> Eq for KindTag<K> {}
+
+impl<K: ObjectKindMarker> Serialize for KindTag<K> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        K::KIND.serialize(serializer)
+    }
+}
+
+impl<'de, K: ObjectKindMarker> Deserialize<'de> for KindTag<K> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let seen = ObjectKind::deserialize(deserializer)?;
+        if seen != K::KIND {
+            return Err(serde::de::Error::custom(format!(
+                "object meta kind mismatch: the payload carries kind {seen:?}, but this meta is typed as {} and expects {:?}",
+                std::any::type_name::<K>(),
+                K::KIND,
+            )));
+        }
+        Ok(Self(PhantomData))
     }
 }
 
@@ -413,14 +688,20 @@ impl fmt::Display for ObjectRef {
 ///
 /// The address fields sit here directly, as §5.2 spells the meta out; an [`ObjectKey`] is derived on
 /// demand by [`key`](Self::key), so the two can never disagree about which object they describe.
+/// `K` fixes the object's kind and the type of its owner slot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ObjectMeta {
+#[serde(try_from = "MetaRepr<K>")]
+#[serde(bound(
+    serialize = "K::OwnedBy: Serialize",
+    deserialize = "K::OwnedBy: Deserialize<'de>"
+))]
+pub struct ObjectMeta<K: ObjectKindMarker> {
     /// The tenant the object belongs to. Standalone pins every object to `"default"` (§5.2).
     pub tenant: String,
     /// The namespace within the tenant. Standalone pins every object to `"default"` (§5.2).
     pub namespace: String,
-    /// Which family the object belongs to; a name is unique only within its kind and scope.
-    pub kind: ObjectKind,
+    /// The kind, emitted as `K::KIND` and validated against `K` on read.
+    kind: KindTag<K>,
     /// The object's name, unique within the tenant, namespace and kind.
     pub name: ObjectName,
     /// The engine-minted id of this incarnation: deleting and recreating the same name yields a new
@@ -436,25 +717,75 @@ pub struct ObjectMeta {
     /// is not being deleted.
     pub deletion_timestamp: Option<i64>,
     /// The object this one belongs to. Its uid is pinned, so a recreated owner is never mistaken for
-    /// the one this object was attached to.
-    pub owner: Option<ObjectRef>,
+    /// the one this object was attached to; a root object's slot is [`NoOwner`].
+    pub owner: K::OwnedBy,
 }
 
-impl ObjectMeta {
-    /// A fresh object: generation one, no owner, not being deleted.
-    pub fn new(key: ObjectKey, uid: ObjectUid, now: i64) -> Self {
+#[derive(Deserialize)]
+#[serde(bound(deserialize = "K::OwnedBy: Deserialize<'de>"))]
+struct MetaRepr<K: ObjectKindMarker> {
+    tenant: String,
+    namespace: String,
+    kind: KindTag<K>,
+    name: ObjectName,
+    uid: ObjectUid,
+    created_at: i64,
+    updated_at: i64,
+    generation: u64,
+    deletion_timestamp: Option<i64>,
+    #[serde(default)]
+    owner: Option<K::OwnedBy>,
+}
+
+impl<K: ObjectKindMarker> TryFrom<MetaRepr<K>> for ObjectMeta<K> {
+    type Error = MissingOwner;
+
+    fn try_from(repr: MetaRepr<K>) -> Result<Self, Self::Error> {
+        Ok(Self {
+            tenant: repr.tenant,
+            namespace: repr.namespace,
+            kind: repr.kind,
+            name: repr.name,
+            uid: repr.uid,
+            created_at: repr.created_at,
+            updated_at: repr.updated_at,
+            generation: repr.generation,
+            deletion_timestamp: repr.deletion_timestamp,
+            owner: K::OwnedBy::from_wire(K::KIND, repr.owner)?,
+        })
+    }
+}
+
+impl<K: ObjectKindMarker> ObjectMeta<K> {
+    /// A fresh object of kind `K`: generation one, not being deleted, owned by `owner` — the slot's
+    /// own type, so a wrong-kind owner does not compile and an owned slot cannot be left empty.
+    ///
+    /// ```compile_fail
+    /// use spica_protocol::{ActivityKind, JobKind, ObjectMeta, ObjectName, ObjectRef, ObjectUid};
+    ///
+    /// let name = ObjectName::new("work").expect("the name is valid");
+    /// let job = ObjectRef::<JobKind>::new(name.clone(), ObjectUid::from(1u128));
+    /// let activity = ObjectMeta::<ActivityKind>::new(name, ObjectUid::from(2u128), 100, job);
+    /// ```
+    pub fn new(name: ObjectName, uid: ObjectUid, now: i64, owner: K::OwnedBy) -> Self {
+        let key = ObjectKey::new(K::KIND, name);
         Self {
             tenant: key.tenant,
             namespace: key.namespace,
-            kind: key.kind,
+            kind: KindTag(PhantomData),
             name: key.name,
             uid,
             created_at: now,
             updated_at: now,
             generation: 1,
             deletion_timestamp: None,
-            owner: None,
+            owner,
         }
+    }
+
+    /// The kind this meta is typed as.
+    pub fn kind(&self) -> ObjectKind {
+        K::KIND
     }
 
     /// The address these fields describe, rebuilt on demand.
@@ -462,15 +793,14 @@ impl ObjectMeta {
         ObjectKey {
             tenant: self.tenant.clone(),
             namespace: self.namespace.clone(),
-            kind: self.kind,
+            kind: K::KIND,
             name: self.name.clone(),
         }
     }
 
-    /// Attach the owner this object belongs to.
-    pub fn with_owner(mut self, owner: ObjectRef) -> Self {
-        self.owner = Some(owner);
-        self
+    /// The typed reference to this object, for an owner slot or any other field naming its kind.
+    pub fn reference(&self) -> ObjectRef<K> {
+        ObjectRef::new(self.name.clone(), self.uid)
     }
 }
 
@@ -525,21 +855,28 @@ impl From<Job> for Object {
 }
 
 impl Object {
-    /// The metadata of whichever kind it is. Every variant carries one.
-    pub fn meta(&self) -> &ObjectMeta {
+    /// The address this object lives at.
+    pub fn key(&self) -> ObjectKey {
         match self {
-            Self::Flow(flow) => &flow.meta,
-            Self::FlowVersion(version) => &version.meta,
-            Self::Execution(execution) => &execution.meta,
-            Self::Fiber(fiber) => &fiber.meta,
-            Self::Activity(activity) => &activity.meta,
-            Self::Job(job) => &job.meta,
+            Self::Flow(flow) => flow.meta.key(),
+            Self::FlowVersion(version) => version.meta.key(),
+            Self::Execution(execution) => execution.meta.key(),
+            Self::Fiber(fiber) => fiber.meta.key(),
+            Self::Activity(activity) => activity.meta.key(),
+            Self::Job(job) => job.meta.key(),
         }
     }
 
-    /// The address this object lives at.
-    pub fn key(&self) -> ObjectKey {
-        self.meta().key()
+    /// The object's name. Every variant carries one in its meta.
+    pub fn name(&self) -> &ObjectName {
+        match self {
+            Self::Flow(flow) => &flow.meta.name,
+            Self::FlowVersion(version) => &version.meta.name,
+            Self::Execution(execution) => &execution.meta.name,
+            Self::Fiber(fiber) => &fiber.meta.name,
+            Self::Activity(activity) => &activity.meta.name,
+            Self::Job(job) => &job.meta.name,
+        }
     }
 }
 
@@ -547,17 +884,21 @@ impl Object {
 mod tests {
     use super::*;
 
+    use serde_json::{Value, json};
+
+    use crate::activity::ActivityKind;
+    use crate::flow::FlowKind;
+    use crate::flow_version::FlowVersionKind;
+
     /// A label at the length limit: 63 bytes.
     const LONGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
-    fn flow_meta(now: i64) -> ObjectMeta {
+    fn flow_meta(now: i64) -> ObjectMeta<FlowKind> {
         ObjectMeta::new(
-            ObjectKey::new(
-                ObjectKind::Flow,
-                ObjectName::new("flow-a").expect("the name is valid"),
-            ),
+            ObjectName::new("flow-a").expect("the name is valid"),
             ObjectUid::from(1u128),
             now,
+            NoOwner::new(),
         )
     }
 
@@ -654,14 +995,14 @@ mod tests {
 
         assert_eq!(meta.tenant, DEFAULT_TENANT);
         assert_eq!(meta.namespace, DEFAULT_NAMESPACE);
-        assert_eq!(meta.kind, ObjectKind::Flow);
+        assert_eq!(meta.kind(), ObjectKind::Flow);
         assert_eq!(meta.name.as_str(), "flow-a");
         assert_eq!(meta.uid, ObjectUid::from(1u128));
         assert_eq!(meta.created_at, 100);
         assert_eq!(meta.updated_at, 100);
         assert_eq!(meta.generation, 1);
         assert_eq!(meta.deletion_timestamp, None);
-        assert_eq!(meta.owner, None);
+        assert_eq!(meta.owner, NoOwner::new());
     }
 
     #[test]
@@ -670,26 +1011,128 @@ mod tests {
             ObjectKind::Flow,
             ObjectName::new("flow-a").expect("the name is valid"),
         );
-        let meta = ObjectMeta::new(key.clone(), ObjectUid::from(1u128), 100);
+        let meta = ObjectMeta::<FlowKind>::new(
+            ObjectName::new("flow-a").expect("the name is valid"),
+            ObjectUid::from(1u128),
+            100,
+            NoOwner::new(),
+        );
 
         assert_eq!(meta.key(), key);
         assert_eq!(meta.key().to_string(), "default/default/Flow/flow-a");
     }
 
     #[test]
-    fn a_meta_can_name_its_owner() {
-        let owner = ObjectRef {
-            kind: ObjectKind::Flow,
-            name: ObjectName::new("order").expect("the name is valid"),
-            uid: ObjectUid::from(9u128),
-        };
+    fn a_meta_carries_a_typed_owner() {
+        let owner = ObjectRef::<FlowKind>::new(
+            ObjectName::new("order").expect("the name is valid"),
+            ObjectUid::from(9u128),
+        );
+        let meta = ObjectMeta::<FlowVersionKind>::new(
+            ObjectName::generated_version(&PlainName::new("order").expect("the base is valid"), 1),
+            ObjectUid::from(10u128),
+            100,
+            owner.clone(),
+        );
 
-        let meta = flow_meta(100).with_owner(owner.clone());
-
-        assert_eq!(meta.owner, Some(owner.clone()));
+        assert_eq!(meta.owner, owner);
         assert_eq!(
             owner.to_string(),
             format!("Flow/order/{}", ObjectUid::from(9u128))
+        );
+    }
+
+    /// The wire shape stays flat: a root writes `"owner": null` and an owned object writes the full
+    /// reference, and reading it back validates both the meta kind and the owner kind.
+    #[test]
+    fn meta_json_round_trips_and_validates_kind_and_owner() {
+        let flow = flow_meta(100);
+        let encoded = serde_json::to_value(&flow).expect("the meta encodes");
+        assert_eq!(encoded["kind"], json!("Flow"));
+        assert_eq!(encoded["owner"], Value::Null);
+        assert_eq!(
+            serde_json::from_value::<ObjectMeta<FlowKind>>(encoded).expect("the meta decodes"),
+            flow
+        );
+
+        let owner = ObjectRef::<FlowKind>::new(
+            ObjectName::new("order").expect("the name is valid"),
+            ObjectUid::from(9u128),
+        );
+        let version = ObjectMeta::<FlowVersionKind>::new(
+            ObjectName::generated_version(&PlainName::new("order").expect("the base is valid"), 1),
+            ObjectUid::from(10u128),
+            100,
+            owner,
+        );
+        let encoded = serde_json::to_value(&version).expect("the version encodes");
+        assert_eq!(encoded["kind"], json!("FlowVersion"));
+        assert_eq!(encoded["owner"]["kind"], json!("Flow"));
+        assert_eq!(
+            serde_json::from_value::<ObjectMeta<FlowVersionKind>>(encoded).expect("it decodes"),
+            version
+        );
+    }
+
+    #[test]
+    fn meta_decode_rejects_a_missing_owner_on_an_owned_kind() {
+        let mut encoded = serde_json::to_value(ObjectMeta::<FlowVersionKind>::new(
+            ObjectName::generated_version(&PlainName::new("order").expect("the base is valid"), 1),
+            ObjectUid::from(10u128),
+            100,
+            ObjectRef::new(
+                ObjectName::new("order").expect("the name is valid"),
+                ObjectUid::from(9u128),
+            ),
+        ))
+        .expect("the meta encodes");
+        encoded["owner"] = Value::Null;
+
+        let error = serde_json::from_value::<ObjectMeta<FlowVersionKind>>(encoded)
+            .expect_err("an owned kind cannot read without an owner");
+        assert!(
+            error.to_string().contains("owner is missing"),
+            "the refusal says the owner is missing: {error}"
+        );
+    }
+
+    #[test]
+    fn meta_decode_rejects_a_wrong_kind_owner() {
+        let owner = RawObjectRef::new(
+            ObjectKind::Job,
+            ObjectName::new("order").expect("the name is valid"),
+            ObjectUid::from(9u128),
+        );
+        let mut encoded = serde_json::to_value(ObjectMeta::<FlowVersionKind>::new(
+            ObjectName::generated_version(&PlainName::new("order").expect("the base is valid"), 1),
+            ObjectUid::from(10u128),
+            100,
+            ObjectRef::new(
+                ObjectName::new("order").expect("the name is valid"),
+                ObjectUid::from(9u128),
+            ),
+        ))
+        .expect("the meta encodes");
+        encoded["owner"] = serde_json::to_value(owner).expect("the owner encodes");
+
+        let error = serde_json::from_value::<ObjectMeta<FlowVersionKind>>(encoded)
+            .expect_err("a wrong-kind owner cannot be read");
+        assert!(
+            error.to_string().contains("kind mismatch"),
+            "the refusal says the kind mismatched: {error}"
+        );
+    }
+
+    #[test]
+    fn meta_decode_rejects_a_payload_of_another_kind() {
+        let mut encoded = serde_json::to_value(flow_meta(100)).expect("the meta encodes");
+        encoded["kind"] = json!("Execution");
+
+        let error = serde_json::from_value::<ObjectMeta<FlowKind>>(encoded)
+            .expect_err("a meta cannot be read under the wrong kind");
+        assert!(
+            error.to_string().contains("object meta kind mismatch"),
+            "the refusal says the kind mismatched: {error}"
         );
     }
 
@@ -788,11 +1231,8 @@ mod tests {
             "default/default/FlowVersion/orders.v12"
         );
 
-        let reference = ObjectRef {
-            kind: ObjectKind::Activity,
-            name: activity.name.clone(),
-            uid: ObjectUid::from(7u128),
-        };
+        let reference =
+            ObjectRef::<ActivityKind>::new(activity.name.clone(), ObjectUid::from(7u128));
         assert_eq!(ObjectKey::from(&reference), activity);
     }
 

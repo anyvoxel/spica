@@ -409,19 +409,22 @@ mod tests {
 
     use crate::testing::{FixedClock, TestSeams, handed_out, queue, stage, stage_with_effects};
     use spica_protocol::{
-        Batch, JobSpec, JobStatus, ObjectMeta, ObjectName, ObjectUid, Termination,
+        ActivityKind, Batch, JobSpec, JobStatus, ObjectMeta, ObjectName, ObjectRef, ObjectUid,
+        Termination,
     };
 
     fn job_row(state: JobState) -> Job {
         let execution = ObjectName::new("run-1").expect("the fixture name is valid");
+        let activity = ObjectRef::<ActivityKind>::new(
+            ObjectName::generated_sequence(execution.base(), 6),
+            ObjectUid::from(6u128),
+        );
         Job {
             meta: ObjectMeta::new(
-                ObjectKey::new(
-                    ObjectKind::Job,
-                    ObjectName::generated_sequence(execution.base(), 7),
-                ),
+                ObjectName::generated_sequence(execution.base(), 7),
                 ObjectUid::from(7u128),
                 100,
+                activity,
             ),
             spec: JobSpec {
                 resource: "arn:aws:states:::lambda:invoke".to_string(),
