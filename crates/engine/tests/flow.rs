@@ -11,7 +11,7 @@ use spica_engine::{
     ObjectKind, ObjectName, ObjectUid,
 };
 
-use support::{TestDirs, open_log, open_storage, read_event};
+use support::{Point, TestDirs, open_log, open_storage, read_event, start};
 
 /// The definition every flow starts with.
 const INITIAL: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","End":true}}}"#;
@@ -504,4 +504,53 @@ async fn a_restart_rebuilds_flows_and_versions_from_the_log() {
             .collect::<Vec<_>>(),
         [(1, INITIAL), (2, SECOND)]
     );
+}
+
+/// The applier can apply a durable batch before its worker registers what it owes, because the log tail
+/// wakes it immediately. The flow must still be released so the next publish can run.
+#[test]
+fn a_batch_applied_before_its_worker_registers_still_releases_the_flow() {
+    let runtime = support::runtime();
+    runtime.block_on(async {
+        let dirs = TestDirs::open();
+        let (server, mut watcher) = start(dirs.log.path(), dirs.storage.path()).await;
+        let flow_key = ObjectKey::new(
+            ObjectKind::Flow,
+            ObjectName::new("orders").expect("the name is valid"),
+        );
+        server
+            .gate
+            .hold(Point::AfterAppend, Some(flow_key.clone()), 1);
+        server.gate.hold(Point::AfterApply, Some(flow_key), 1);
+
+        let create = tokio::spawn({
+            let engine = server.engine.clone();
+            async move { engine.create_flow("orders", INITIAL).await }
+        });
+
+        let after_append = watcher.next().await;
+        assert_eq!(after_append.point(), Point::AfterAppend);
+        let after_apply = watcher.next().await;
+        assert_eq!(after_apply.point(), Point::AfterApply);
+
+        // Finish the apply while the worker is still parked inside append, so `scheduler.applied` runs
+        // before the worker can return and register its append.
+        after_apply.release();
+        tokio::task::yield_now().await;
+
+        after_append.release();
+        create
+            .await
+            .expect("the create task finishes")
+            .expect("the flow is created");
+
+        let published = tokio::time::timeout(
+            Duration::from_secs(1),
+            server.engine.publish_flow_version("orders", SECOND),
+        )
+        .await
+        .expect("the publish request is not stranded behind the flow")
+        .expect("the publish succeeds");
+        assert_eq!(published.spec.version, 2);
+    });
 }

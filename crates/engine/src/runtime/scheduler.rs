@@ -60,6 +60,9 @@ struct State {
     /// What an appended batch still owes: the object its writer holds until the batch's last LSN has
     /// been applied. Keyed by that last LSN because the applier commits a batch as one unit.
     owed: HashMap<Lsn, ObjectKey>,
+    /// The highest batch-ending LSN the applier has applied. The applier can wake on the log's tail
+    /// notification and apply a batch before its writer registers what it owes.
+    applied_through: Lsn,
 }
 
 impl<L: LogStream + ?Sized + 'static> Scheduler<L> {
@@ -86,13 +89,21 @@ impl<L: LogStream + ?Sized + 'static> Scheduler<L> {
     /// A batch whose last record is durable at `last_lsn`, written by a task holding `key`: the object
     /// stays occupied until the whole batch has been applied.
     ///
-    /// Nothing is handed out here: the writer still holds its object, so this made nothing runnable.
-    // TODO: registration and [`applied`](Self::applied) run on different tasks with no ordering between
-    // them, so on a multi-threaded runtime `applied` can land first and this insert then occupies the
-    // object for good. Track the highest applied LSN and let this release at once when it is already
-    // past `last_lsn`.
-    pub(crate) fn appended(&self, last_lsn: Lsn, key: &ObjectKey) {
-        self.lock().owed.insert(last_lsn, key.clone());
+    /// If the applier already applied it, release the object at once; otherwise the late registration
+    /// would stay in `owed` forever with no future `applied` to remove it.
+    pub(crate) fn appended(self: &Arc<Self>, last_lsn: Lsn, key: &ObjectKey) {
+        let released = {
+            let mut state = self.lock();
+            if last_lsn <= state.applied_through {
+                state.release(key)
+            } else {
+                state.owed.insert(last_lsn, key.clone());
+                false
+            }
+        };
+        if released {
+            self.assign();
+        }
     }
 
     /// The batch ending at `last_lsn` is visible in the projection, so the task that wrote it is done
@@ -161,6 +172,7 @@ impl State {
     /// Give back the object the batch ending at `last_lsn` owes. `false` means it owed nothing, so
     /// nothing became runnable.
     fn applied(&mut self, last_lsn: Lsn) -> bool {
+        self.applied_through = self.applied_through.max(last_lsn);
         match self.owed.remove(&last_lsn) {
             Some(key) => self.running.remove(&key),
             None => false,
@@ -242,6 +254,31 @@ mod tests {
 
         scheduler.applied(Lsn::new(1));
         assert_eq!(handed_out(&runnable_tasks), Some(flow_key("c")));
+    }
+
+    /// The applier can wake on the log's tail notification and apply the batch before its writer
+    /// registers what it owes; the late registration must release the object so a waiting task can run.
+    #[test]
+    fn a_late_registration_after_apply_releases_the_object() {
+        let (scheduler, runnable_tasks, _seams) = scheduler();
+        scheduler.push(change("c"));
+        assert_eq!(handed_out(&runnable_tasks), Some(flow_key("c")));
+
+        scheduler.push(change("c"));
+        assert!(handed_out(&runnable_tasks).is_none());
+
+        scheduler.applied(Lsn::new(2));
+        assert!(
+            handed_out(&runnable_tasks).is_none(),
+            "the first task still owns the object until its writer registers the append"
+        );
+
+        scheduler.appended(Lsn::new(1), &flow_key("c"));
+        assert_eq!(
+            handed_out(&runnable_tasks),
+            Some(flow_key("c")),
+            "the late registration sees the batch was already applied and releases the object"
+        );
     }
 
     /// An entry nothing owes frees nothing: a position that was never appended for must not hand back an
