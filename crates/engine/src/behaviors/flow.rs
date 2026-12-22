@@ -199,22 +199,11 @@ impl Task for PublishFlowVersion {
 mod tests {
     use super::*;
 
-    use crate::runtime::SideEffects;
-    use crate::runtime::deps::Deps;
-    use crate::testing::{TestSeams, flow, flow_key};
+    use crate::testing::{TestSeams, flow, flow_key, stage_with_effects};
     use spica_protocol::flow_version::fnv1a_64;
-    use spica_protocol::{Batch, ChangeKind, Object, ObjectUid};
+    use spica_protocol::{ChangeKind, Object, ObjectUid};
 
     const PASS: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","End":true}}}"#;
-
-    async fn stage(task: &dyn Task, deps: &Deps) -> (Batch, SideEffects) {
-        let mut ctx = ReconcileCtx::new(deps);
-        task.reconcile(&mut ctx)
-            .await
-            .expect("the reconcile succeeds");
-        let side_effects = ctx.take_side_effects();
-        (ctx.into_batch(), side_effects)
-    }
 
     /// §5.3 supplementary constraint 1: the task reads what is there before deciding, so an absent Flow is
     /// created with a fresh incarnation of its own — and its first version in the same batch, so the
@@ -227,7 +216,7 @@ mod tests {
         let deps = TestSeams::open();
         let (reply, mut answer) = Reply::channel();
 
-        let (batch, side_effects) = stage(
+        let (batch, side_effects) = stage_with_effects(
             &CreateFlow {
                 key: flow_key("orders"),
                 definition: PASS.to_string(),
@@ -308,7 +297,7 @@ mod tests {
         txn.commit().await.expect("the write succeeds");
         let (reply, answer) = Reply::channel();
 
-        let (batch, side_effects) = stage(
+        let (batch, side_effects) = stage_with_effects(
             &CreateFlow {
                 key: flow_key("orders"),
                 definition: "{\"StartAt\":\"Init\",\"States\":{}}".to_string(),
@@ -341,7 +330,7 @@ mod tests {
         txn.commit().await.expect("the write succeeds");
         let (reply, answer) = Reply::channel();
 
-        let (batch, side_effects) = stage(
+        let (batch, side_effects) = stage_with_effects(
             &PublishFlowVersion {
                 key: flow_key("orders"),
                 definition: r#"{"StartAt":"After","States":{"After":{"Type":"Succeed"}}}"#
@@ -409,7 +398,7 @@ mod tests {
         let deps = TestSeams::open();
         let (reply, answer) = Reply::channel();
 
-        let (batch, side_effects) = stage(
+        let (batch, side_effects) = stage_with_effects(
             &PublishFlowVersion {
                 key: flow_key("orders"),
                 definition: PASS.to_string(),
@@ -446,7 +435,7 @@ mod tests {
         ] {
             let deps = seams.deps();
             let (reply, answer) = Reply::channel();
-            let (batch, side_effects) = stage(
+            let (batch, side_effects) = stage_with_effects(
                 &PublishFlowVersion {
                     key: flow_key("orders"),
                     definition: invalid.to_string(),
@@ -470,7 +459,7 @@ mod tests {
 
         let deps = TestSeams::open();
         let (reply, answer) = Reply::channel();
-        let (batch, side_effects) = stage(
+        let (batch, side_effects) = stage_with_effects(
             &CreateFlow {
                 key: flow_key("orders"),
                 definition: "{}".to_string(),

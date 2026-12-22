@@ -28,6 +28,10 @@ pub struct ActivitySpec {
     pub definition: Box<CompiledState>,
     /// The input snapshot it was started with, taken from its Execution.
     pub input: Value,
+
+    // TODO：缺少一个关联到哪个 Execution 的字段
+
+    // TODO：这个注释是有问题的，不应该是 taken from its Execution, 其次，Activity 是否不需要保存这个 variables 对象，直接从 Fiber 对象获取就可以？
     /// The variables in scope when it was activated, taken from its Execution. Together with `input` this
     /// is everything the state's expressions can read, fixed at entry.
     #[serde(default)]

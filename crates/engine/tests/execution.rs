@@ -1,19 +1,19 @@
 //! An Execution goes from a request to a row through the whole chain, so these tests drive the engine the
 //! way a caller does — ask, then read — instead of reaching into the runtime.
 
-mod support;
-
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
 use spica_engine::{
-    Activity, ActivityState, ChangeKind, Completion, Continuation, Ending, Engine, EngineBuilder,
-    Execution, ExecutionError, ExecutionState, Job, JobState, LogStream, Object, ObjectKind,
-    ObjectUid,
+    ActivityState, ChangeKind, Completion, Continuation, Ending, EngineBuilder, ExecutionError,
+    ExecutionState, JobState, LogStream, Object, ObjectKind, ObjectUid,
 };
 
-use support::{ActivityLookup, TestDirs, log_events, open_log, open_storage, read_event};
+use spica_testing::{
+    ActivityLookup, activity_until, engine, execution_gone, execution_until, flow_once_at,
+    job_until, log_events, open_log, open_storage, read_event,
+};
 
 /// A Pass that ends the run and passes its input through: an Execution of it hands its input to the
 /// Activity and reads that same input back as the run's output.
@@ -163,94 +163,6 @@ const PARALLEL_BRANCH_FAILS: &str = r#"{"StartAt":"Fan","States":{
     ],"End":true}
 }}"#;
 
-/// An engine over fresh durable seams, with the log it was built on and the directories they live in.
-async fn engine() -> (Engine, Arc<dyn LogStream>, TestDirs) {
-    let dirs = TestDirs::open();
-    let logstream = open_log(&dirs.log);
-    let engine = EngineBuilder::new(Arc::clone(&logstream), open_storage(&dirs.storage))
-        .build()
-        .await
-        .expect("the engine builds");
-    (engine, logstream, dirs)
-}
-
-/// Wait until the named Execution reads back in the state the run is expected to reach. A request answers
-/// once its write is durable, but the projection catches up a moment later, so what a caller waits on is
-/// still the state it produces.
-async fn execution_until(
-    engine: &Engine,
-    name: &str,
-    done: impl Fn(&Execution) -> bool,
-) -> Execution {
-    for _ in 0..500 {
-        if let Some(execution) = engine.get_execution(name).await.expect("the read succeeds")
-            && done(&execution)
-        {
-            return execution;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("the engine did not move the execution {name:?} to the expected state in time");
-}
-
-/// Wait until the named Activity reads back in the state the test is looking for.
-async fn activity_until(
-    engine: &Engine,
-    execution: &str,
-    state: &str,
-    done: impl Fn(&Activity) -> bool,
-) -> Activity {
-    for _ in 0..500 {
-        if let Some(activity) = engine
-            .activity(execution, state)
-            .await
-            .expect("the read succeeds")
-            && done(&activity)
-        {
-            return activity;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!(
-        "the engine did not move the activity {execution}.{state} to the expected state in time"
-    );
-}
-
-/// Wait until the named Execution owns a Job in the state the test is looking for.
-async fn job_until(engine: &Engine, execution: &str, done: impl Fn(&Job) -> bool) -> Job {
-    for _ in 0..500 {
-        for job in engine
-            .list_jobs(execution)
-            .await
-            .expect("the read succeeds")
-        {
-            if done(&job) {
-                return job;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("the engine did not create the job for {execution:?} in time");
-}
-
-/// Wait until the named Flow reads back at `latest_version`. A create answers once durable, but the
-/// projection catches up a moment later — and an execution resolves its flow from the projection, so a
-/// caller that creates one straight after the flow waits for the row the way any reader would.
-async fn flow_once_at(engine: &Engine, name: &str, latest_version: u64) {
-    for _ in 0..200 {
-        if engine
-            .get_flow(name)
-            .await
-            .expect("the read succeeds")
-            .is_some_and(|flow| flow.status.latest_version == latest_version)
-        {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("the engine did not move {name:?} to version {latest_version} in time");
-}
-
 /// How many Created entries for `run-1` the log carries. The run's own progress adds Modified entries, so
 /// counting the whole log would measure the runtime rather than the request under test.
 async fn run_creations(logstream: &Arc<dyn LogStream>) -> usize {
@@ -265,23 +177,6 @@ async fn run_creations(logstream: &Arc<dyn LogStream>) -> usize {
                 )
         })
         .count()
-}
-
-/// Wait until the named Execution is gone from the projection. A delete answers once its mark is durable,
-/// but the rows disappear later, as each object's own reconciler removes itself.
-async fn execution_gone(engine: &Engine, name: &str) {
-    for _ in 0..200 {
-        if engine
-            .get_execution(name)
-            .await
-            .expect("the read succeeds")
-            .is_none()
-        {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("the engine did not remove the execution {name:?} in time");
 }
 
 /// How many Deleted entries for one run, its frame and its Activities the log carries: one per object, and

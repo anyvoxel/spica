@@ -4,14 +4,18 @@
 
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 
+use async_channel::Receiver;
 use async_trait::async_trait;
+use serde_json::json;
 use tempfile::TempDir;
 
 use spica_logstream::LogStream;
 use spica_logstream_rocksdb::RocksDbLogStream;
 use spica_protocol::{
-    Event, Flow, FlowSpec, FlowStatus, ObjectKey, ObjectKind, ObjectMeta, ObjectName, ObjectUid,
+    Batch, Event, Flow, FlowSpec, FlowStatus, Job, JobSpec, JobState, JobStatus, ObjectKey,
+    ObjectKind, ObjectMeta, ObjectName, ObjectUid,
 };
 use spica_storage::Storage;
 use spica_storage_rocksdb::RocksDbStorage;
@@ -19,7 +23,9 @@ use spica_storage_rocksdb::RocksDbStorage;
 use crate::error::ExecutionError;
 use crate::request::Request;
 use crate::runtime::dispatch::TaskDispatcher;
-use crate::runtime::{Deps, Enqueuer, ReconcileCtx, Task};
+use crate::runtime::runnable_task::RunnableTask;
+use crate::runtime::scheduler::Scheduler;
+use crate::runtime::{Clock, Deps, Enqueuer, ReconcileCtx, SideEffects, Task};
 
 /// The seams a unit test runs on: a log and a projection over throwaway directories. Only the durable
 /// backends exist, so a test reads and writes through the same code a run does. RocksDB keeps its files
@@ -62,6 +68,14 @@ impl TestSeams {
     /// not outlive this one.
     pub(crate) fn deps(&self) -> Deps {
         self.deps.clone()
+    }
+
+    pub(crate) fn use_fixed_clock(&mut self, now: i64) -> Arc<FixedClock> {
+        let fixed = Arc::new(FixedClock::new(now));
+        let clock: Arc<dyn Clock> = fixed.clone();
+        self.clock = Arc::clone(&clock);
+        self.timer = Arc::new(spica_timer::Timer::new(clock));
+        fixed
     }
 }
 
@@ -131,5 +145,71 @@ impl TaskDispatcher for RaisesTasks {
 
     fn requested(&self, _request: &Request, _queue: &Enqueuer) -> bool {
         false
+    }
+}
+
+pub(crate) struct FixedClock(AtomicI64);
+
+impl FixedClock {
+    pub(crate) fn new(now: i64) -> Self {
+        Self(AtomicI64::new(now))
+    }
+
+    pub(crate) fn set(&self, now: i64) {
+        self.0.store(now, Ordering::SeqCst);
+    }
+}
+
+impl Clock for FixedClock {
+    fn now(&self) -> i64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+pub(crate) async fn stage_with_effects(task: &dyn Task, deps: &Deps) -> (Batch, SideEffects) {
+    let mut ctx = ReconcileCtx::new(deps);
+    task.reconcile(&mut ctx)
+        .await
+        .expect("the reconcile succeeds");
+    let side_effects = ctx.take_side_effects();
+    (ctx.into_batch(), side_effects)
+}
+
+pub(crate) async fn stage(task: &dyn Task, deps: &Deps) -> Batch {
+    stage_with_effects(task, deps).await.0
+}
+
+/// An enqueuer over seams nothing here reaches through, plus the queue the work it raises lands in.
+pub(crate) fn queue() -> (Enqueuer, Receiver<RunnableTask>, TestSeams) {
+    let deps = TestSeams::open();
+    let (scheduler, runnable_tasks) = Scheduler::new(deps.deps(), deps.logstream());
+    (Enqueuer::new(scheduler), runnable_tasks, deps)
+}
+
+pub(crate) fn handed_out(runnable_tasks: &Receiver<RunnableTask>) -> Option<ObjectKey> {
+    runnable_tasks
+        .try_recv()
+        .ok()
+        .map(|runnable| runnable.key().clone())
+}
+
+pub(crate) fn generated_job(sequence: u64) -> Job {
+    let base = ObjectName::new("run-1").expect("the fixture name is valid");
+    Job {
+        meta: ObjectMeta::new(
+            ObjectKey::new(
+                ObjectKind::Job,
+                ObjectName::generated_sequence(base.base(), sequence),
+            ),
+            ObjectUid::from(9u128),
+            100,
+        ),
+        spec: JobSpec {
+            resource: "pool".to_string(),
+            arguments: json!({}),
+        },
+        status: JobStatus {
+            state: JobState::Pending,
+        },
     }
 }

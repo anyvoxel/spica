@@ -26,10 +26,13 @@ pub struct FiberSpec {
     /// for a Map item overrides it with that item, so the same activation path serves a run and an item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<Value>,
+
+    // TODO：不应该叫做 slot，我觉得叫做 index 是可以的，另外，这个怎么没有 variables？
     /// The position of this frame in the array its owner assembles. Recorded on the frame rather than
     /// derived from its name, so results stay ordered however the children are read back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot: Option<u64>,
+
     /// The compiled entry state of a child frame opened by a Map item or Parallel branch. A root frame
     /// leaves this unset and starts at the compiled machine's `start_at`.
     #[serde(default, skip_serializing_if = "Option::is_none")]

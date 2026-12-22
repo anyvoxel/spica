@@ -1,8 +1,7 @@
-//! Seams that can hold a running engine at a chosen point, so a test can kill it there.
-//!
-//! The pause lives in decorators over the durable seams rather than in the engine: what a crash test needs
-//! is a task parked at an exact instant, and wrapping the two seams it calls is the whole mechanism. Nothing
-//! the engine ships knows it is being held.
+//! Test support for Spica's integration tests: durable seams, pausable decorators around them, and
+//! polling helpers over the engine's public API. The pause lives in decorators rather than in the engine:
+//! what a crash test needs is a task parked at an exact instant, and wrapping the two seams it calls is
+//! the whole mechanism. Nothing the engine ships knows it is being held.
 
 #![allow(dead_code)]
 
@@ -52,6 +51,7 @@ pub fn open_storage(dir: &tempfile::TempDir) -> Arc<dyn Storage> {
 
 /// Test-side lookup of an Activity by the state it ran: an address carries a uid, so a test scans the run's
 /// rows instead of deriving one. A loop can activate a state twice; the latest activation is the current one.
+#[allow(async_fn_in_trait)]
 pub trait ActivityLookup {
     async fn activity(
         &self,
@@ -615,8 +615,7 @@ pub struct Server {
 impl Server {
     /// How many records the log holds. It reads around the gate, since a test may count while a task is held.
     pub async fn entries(&self) -> u64 {
-        let TailState::Open(tail) = self.logstream.find_tail().await.expect("the tail reads");
-        tail.as_u64().saturating_sub(1)
+        entry_count(&self.logstream).await
     }
 }
 
@@ -723,4 +722,142 @@ pub fn reset_cursor(storage: &Path) {
         std::thread::sleep(Duration::from_millis(10));
     }
     panic!("the projection did not reopen for the cursor reset");
+}
+
+/// An engine over fresh durable seams, with the log it was built on and the directories they live in.
+pub async fn engine() -> (Engine, Arc<dyn LogStream>, TestDirs) {
+    let dirs = TestDirs::open();
+    let logstream = open_log(&dirs.log);
+    let engine = EngineBuilder::new(Arc::clone(&logstream), open_storage(&dirs.storage))
+        .build()
+        .await
+        .expect("the engine builds");
+    (engine, logstream, dirs)
+}
+
+/// An engine over the durable seams at `log` and `storage`, with the log handle a test reads back.
+pub async fn engine_over(log: &Path, storage: &Path) -> (Engine, Arc<dyn LogStream>) {
+    let logstream: Arc<dyn LogStream> = Arc::new(reopen(|| RocksDbLogStream::open(log)).await);
+    let projection: Arc<dyn Storage> = Arc::new(reopen(|| RocksDbStorage::open(storage)).await);
+    let engine = EngineBuilder::new(Arc::clone(&logstream), projection)
+        .build()
+        .await
+        .expect("the engine builds");
+    (engine, logstream)
+}
+
+/// How many records the log holds.
+pub async fn entry_count(logstream: &Arc<dyn LogStream>) -> u64 {
+    let TailState::Open(tail) = logstream.find_tail().await.expect("the tail reads");
+    tail.as_u64().saturating_sub(1)
+}
+
+/// Wait until `count` Flows read back. A request answers once its write is durable, but the projection
+/// catches up a moment later, so what a caller waits on is still the state it produces.
+pub async fn flows_once_there_are(engine: &Engine, count: usize) -> Vec<Flow> {
+    for _ in 0..200 {
+        let flows = engine.list_flows().await.expect("the read succeeds");
+        if flows.len() == count {
+            return flows;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the engine did not create {count} flows in time");
+}
+
+/// Wait until the named Flow reads back at all.
+pub async fn flow_until(engine: &Engine, name: &str) -> Flow {
+    for _ in 0..200 {
+        if let Some(flow) = engine.get_flow(name).await.expect("the read succeeds") {
+            return flow;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the engine did not create the flow {name:?} in time");
+}
+
+/// Wait until the named Flow points at `latest_version`.
+pub async fn flow_once_at(engine: &Engine, name: &str, latest_version: u64) -> Flow {
+    for _ in 0..200 {
+        if let Some(flow) = engine.get_flow(name).await.expect("the read succeeds")
+            && flow.status.latest_version == latest_version
+        {
+            return flow;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the engine did not move {name:?} to version {latest_version} in time");
+}
+
+/// Wait until the named Execution reads back in the state the run is expected to reach.
+pub async fn execution_until(
+    engine: &Engine,
+    name: &str,
+    done: impl Fn(&Execution) -> bool,
+) -> Execution {
+    for _ in 0..500 {
+        if let Some(execution) = engine.get_execution(name).await.expect("the read succeeds")
+            && done(&execution)
+        {
+            return execution;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the engine did not move the execution {name:?} to the expected state in time");
+}
+
+/// Wait until the named Execution is gone from the projection.
+pub async fn execution_gone(engine: &Engine, name: &str) {
+    for _ in 0..200 {
+        if engine
+            .get_execution(name)
+            .await
+            .expect("the read succeeds")
+            .is_none()
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the engine did not remove the execution {name:?} in time");
+}
+
+/// Wait until the named Activity reads back in the state the test is looking for.
+pub async fn activity_until(
+    engine: &Engine,
+    execution: &str,
+    state: &str,
+    done: impl Fn(&Activity) -> bool,
+) -> Activity {
+    for _ in 0..500 {
+        if let Some(activity) = engine
+            .activity(execution, state)
+            .await
+            .expect("the read succeeds")
+            && done(&activity)
+        {
+            return activity;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!(
+        "the engine did not move the activity {execution}.{state} to the expected state in time"
+    );
+}
+
+/// Wait until the named Execution owns a Job in the state the test is looking for.
+pub async fn job_until(engine: &Engine, execution: &str, done: impl Fn(&Job) -> bool) -> Job {
+    for _ in 0..500 {
+        for job in engine
+            .list_jobs(execution)
+            .await
+            .expect("the read succeeds")
+        {
+            if done(&job) {
+                return job;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the engine did not create the job for {execution:?} in time");
 }

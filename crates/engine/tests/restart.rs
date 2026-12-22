@@ -1,79 +1,11 @@
 //! A restart must recover the engine from its durable seams alone: the projection's rows are read back, the
 //! log is replayed from the cursor those rows reached, and appends continue where the log left off.
 
-use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
+use spica_engine::ExecutionState;
 
-use spica_engine::{Engine, EngineBuilder, Execution, ExecutionState, LogStream, Storage};
-use spica_logstream::TailState;
-use spica_logstream_rocksdb::RocksDbLogStream;
-use spica_storage_rocksdb::RocksDbStorage;
+use spica_testing::{engine_over, entry_count, execution_until, flow_until};
 
 const DEFINITION: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","End":true}}}"#;
-
-/// RocksDB releases a directory only once its last handle is dropped, and the runtime keeps its handles a
-/// moment after the engine it served is gone — so a reopen waits for the lock instead of assuming the
-/// shutdown has already run.
-async fn reopen<T, E: std::fmt::Display>(mut open: impl FnMut() -> Result<T, E>) -> T {
-    for _ in 0..500 {
-        if let Ok(seam) = open() {
-            return seam;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("the durable seams did not reopen in time");
-}
-
-/// An engine over the durable seams at `log` and `storage`, with the log handle a test reads back.
-async fn engine_over(log: &Path, storage: &Path) -> (Engine, Arc<dyn LogStream>) {
-    let logstream: Arc<dyn LogStream> = Arc::new(reopen(|| RocksDbLogStream::open(log)).await);
-    let projection: Arc<dyn Storage> = Arc::new(reopen(|| RocksDbStorage::open(storage)).await);
-    let engine = EngineBuilder::new(Arc::clone(&logstream), projection)
-        .build()
-        .await
-        .expect("the engine builds");
-    (engine, logstream)
-}
-
-/// Wait until the named Flow reads back at all: a request answers once its entry is durable, but the
-/// projection catches up a moment later.
-async fn flow_until(engine: &Engine, name: &str) {
-    for _ in 0..200 {
-        if engine
-            .get_flow(name)
-            .await
-            .expect("the read succeeds")
-            .is_some()
-        {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("the engine did not create the flow {name:?} in time");
-}
-
-/// Wait until the named Execution reads back in the state the run is expected to reach.
-async fn execution_until(
-    engine: &Engine,
-    name: &str,
-    done: impl Fn(&Execution) -> bool,
-) -> Execution {
-    for _ in 0..500 {
-        if let Some(execution) = engine.get_execution(name).await.expect("the read succeeds")
-            && done(&execution)
-        {
-            return execution;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("the engine did not move the execution {name:?} to the expected state in time");
-}
-
-async fn entry_count(logstream: &Arc<dyn LogStream>) -> u64 {
-    let TailState::Open(tail) = logstream.find_tail().await.expect("the tail reads");
-    tail.as_u64().saturating_sub(1)
-}
 
 /// The server a caller stopped must come back as it was, and the log it resumes must be the same history —
 /// replayed, not rewritten: a restart that appended its own replay would record every state twice.

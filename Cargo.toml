@@ -8,6 +8,7 @@ members = [
     "crates/protocol",
     "crates/storage",
     "crates/storage-rocksdb",
+    "crates/testing",
     "crates/timer",
 ]
 resolver = "2"
@@ -37,6 +38,7 @@ spica-logstream-rocksdb = { path = "crates/logstream-rocksdb" }
 spica-protocol = { path = "crates/protocol" }
 spica-storage = { path = "crates/storage" }
 spica-storage-rocksdb = { path = "crates/storage-rocksdb" }
+spica-testing = { path = "crates/testing" }
 spica-timer = { path = "crates/timer" }
 tempfile = "3"
 thiserror = "2"

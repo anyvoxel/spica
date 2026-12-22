@@ -125,7 +125,7 @@ mod tests {
 
     use crate::error::ExecutionError;
     use crate::runtime::Reply;
-    use crate::testing::{NoopTask, TestSeams, flow, flow_key};
+    use crate::testing::{NoopTask, TestSeams, flow, flow_key, handed_out};
     use spica_logstream::{Lsn, ReadEnd};
     use spica_protocol::{Flow, Object, decode_event};
 
@@ -238,14 +238,6 @@ mod tests {
         txn.set_cursor(0);
         txn.commit().await.expect("the write succeeds");
         seams
-    }
-
-    /// The object a runnable task was handed out for, which is what the scheduler occupying one looks like.
-    fn handed_out(runnable_tasks: &async_channel::Receiver<RunnableTask>) -> Option<ObjectKey> {
-        runnable_tasks
-            .try_recv()
-            .ok()
-            .map(|runnable| runnable.key().clone())
     }
 
     /// The row a `ForCaller` accepts with: what the payload holds only matters to `Reply`, so the fixture

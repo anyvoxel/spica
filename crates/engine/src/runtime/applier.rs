@@ -197,6 +197,7 @@ struct BatchBuffer {
     pending: Option<PendingBatch>,
 }
 
+// TODO：在 apply 的时候，其实不要求必须按照 batch 来应用？
 impl BatchBuffer {
     fn push(&mut self, entry: LogEntry) -> Result<Option<(Vec<Event>, Lsn)>, ExecutionError> {
         let lsn = entry.lsn;
@@ -268,13 +269,9 @@ mod tests {
     use crate::runtime::Task;
     use crate::runtime::runnable_task::RunnableTask;
     use crate::runtime::scheduler::Scheduler;
-    use crate::testing::{NoopTask, TestSeams, flow, flow_key};
-    use serde_json::json;
+    use crate::testing::{NoopTask, TestSeams, flow, flow_key, generated_job, handed_out};
     use spica_logstream::Lsn;
-    use spica_protocol::{
-        Event, Job, JobSpec, JobState, JobStatus, ObjectKey, ObjectKind, ObjectMeta, ObjectName,
-        ObjectUid, encode_batch,
-    };
+    use spica_protocol::{Event, encode_batch};
     use spica_storage::Storage;
 
     /// The chain's two seams, plus the scheduler over them and the queue its runnable tasks land in: an object
@@ -320,35 +317,6 @@ mod tests {
     /// A task for the Flow named `name`, the shape any change to one raises.
     fn change(name: &str) -> Box<dyn Task> {
         Box::new(NoopTask::new(flow_key(name)))
-    }
-
-    /// The object a runnable task was handed out for, which is what the scheduler occupying one looks like.
-    fn handed_out(runnable_tasks: &Receiver<RunnableTask>) -> Option<ObjectKey> {
-        runnable_tasks
-            .try_recv()
-            .ok()
-            .map(|runnable| runnable.key().clone())
-    }
-
-    fn generated_job(sequence: u64) -> Job {
-        let base = ObjectName::new("run-1").expect("the fixture name is valid");
-        Job {
-            meta: ObjectMeta::new(
-                ObjectKey::new(
-                    ObjectKind::Job,
-                    ObjectName::generated_sequence(base.base(), sequence),
-                ),
-                ObjectUid::from(9u128),
-                100,
-            ),
-            spec: JobSpec {
-                resource: "pool".to_string(),
-                arguments: json!({}),
-            },
-            status: JobStatus {
-                state: JobState::Pending,
-            },
-        }
     }
 
     async fn append_events(logstream: &Arc<dyn LogStream>, events: Vec<Event>) -> Lsn {

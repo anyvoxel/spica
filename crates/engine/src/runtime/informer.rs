@@ -62,8 +62,8 @@ mod tests {
     use crate::runtime::Reply;
     use crate::runtime::runnable_task::RunnableTask;
     use crate::runtime::scheduler::Scheduler;
-    use crate::testing::{RaisesTasks, TestSeams, flow, flow_key};
-    use spica_protocol::{Event, ObjectKey, ObjectName};
+    use crate::testing::{RaisesTasks, TestSeams, flow, flow_key, handed_out};
+    use spica_protocol::{Event, ObjectName};
 
     /// An informer over seams nothing here reaches through, plus the queue the work it raises lands in.
     fn informer(
@@ -73,14 +73,6 @@ mod tests {
         let (scheduler, runnable_tasks) = Scheduler::new(seams.deps(), seams.logstream());
         let informer = Informer::new(dispatchers, Enqueuer::new(scheduler));
         (informer, runnable_tasks, seams)
-    }
-
-    /// The object a runnable task was handed out for, which is what the dispatcher's task turned into.
-    fn handed_out(runnable_tasks: &Receiver<RunnableTask>) -> Option<ObjectKey> {
-        runnable_tasks
-            .try_recv()
-            .ok()
-            .map(|runnable| runnable.key().clone())
     }
 
     /// The informer is what turns an arrival into work: nothing outside it has to know that a change

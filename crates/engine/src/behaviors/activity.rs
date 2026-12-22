@@ -123,6 +123,7 @@ impl Task for ActivityReconciler {
             )
             .await;
         };
+        // TODO：这个应该放在类型的限制中
         if owner.kind != ObjectKind::Fiber {
             return states::terminate_inconsistent(
                 ctx,
@@ -157,6 +158,7 @@ impl Task for ActivityReconciler {
             debug!(activity = %self.key, fiber = %fiber_key, "the occupying fiber is being deleted");
             return Ok(());
         }
+        // TODO：这个没必要，检查每一层是否 ok，每个对象关注自己的，等待上层把操作传下来即可
         match machine::chain_is_active(ctx, &fiber).await {
             Ok(true) => {}
             // An owner on the chain is leaving: its mark is about to reach this Activity as well.
@@ -175,6 +177,7 @@ impl Task for ActivityReconciler {
 }
 
 impl ActivityReconciler {
+    // TODO：这里混合了太多东西，应该是每个不同的 State 的 Activity 的实现不同
     /// Converge a marked step towards deletion: mark every frame it owns and ask every job it owns to be
     /// removed, then remove the step itself once none are left. A child's own reconcile removes it, and its
     /// removal wakes this step to look again.
@@ -229,6 +232,7 @@ fn stop_cause(activity: &Activity) -> Option<StopCause> {
         })
 }
 
+// TODO：这里混合了太多东西，应该是每个不同的 State 的 Activity 的实现不同
 /// Carry out a stop on a step: end whatever work it has in flight, then record the end it settled on.
 ///
 /// The first look accepts the cause and moves the step to `Cancelling` or `Terminating`; the next one
@@ -306,6 +310,7 @@ async fn reconcile_stop(
     Ok(())
 }
 
+// TODO：这里混合了太多东西，应该是每个不同的 State 的 Activity 的实现不同
 /// Decide the step cannot go on and record its end.
 ///
 /// A step with no children of its own — every state but a Map, and a Map that failed before opening any —
@@ -335,6 +340,7 @@ pub(super) async fn terminate_activity(
     Ok(())
 }
 
+// TODO：这个函数的名称有点奇怪
 /// Every frame this step opened for its items, addressed by the step's own reference so a recreated step's
 /// children are not taken for this one's.
 pub(super) async fn owned_fibers(
@@ -378,7 +384,6 @@ pub(super) async fn owned_jobs(
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicI64, Ordering};
     use std::time::Duration;
 
     use serde_json::{Map, Value, json};
@@ -387,18 +392,13 @@ mod tests {
     use super::*;
 
     use crate::request::Request;
-    use crate::runtime::SideEffects;
-    use crate::runtime::deps::{Clock, Deps};
-    use crate::runtime::runnable_task::RunnableTask;
-    use crate::runtime::scheduler::Scheduler;
-    use crate::testing::TestSeams;
+    use crate::testing::{FixedClock, TestSeams, handed_out, queue, stage, stage_with_effects};
     use spica_protocol::{
-        Activity, ActivitySpec, ActivityState, ActivityStatus, Batch, ChangeKind, Completion,
+        Activity, ActivitySpec, ActivityState, ActivityStatus, ChangeKind, Completion,
         Continuation, Ending, Execution, ExecutionSpec, ExecutionState, ExecutionStatus, Fiber,
         FiberSpec, FiberStatus, FlowVersion, GeneratedSuffix, Job, JobSpec, JobState, JobStatus,
         ObjectKind, ObjectMeta, ObjectName, ObjectRef, ObjectUid, Termination, TerminationCode,
     };
-    use spica_timer::Timer;
 
     /// A Pass with a literal output, the only definition shape this stage can run.
     const PASS_OUTPUT: &str =
@@ -459,27 +459,6 @@ mod tests {
 
     /// A Task that must settle within 30 seconds of being activated.
     const TASK_TIMEOUT: &str = r#"{"StartAt":"Work","States":{"Work":{"Type":"Task","Resource":"take-orders","TimeoutSeconds":30,"End":true}}}"#;
-
-    async fn stage(task: &dyn Task, deps: &Deps) -> Batch {
-        stage_with_effects(task, deps).await.0
-    }
-
-    async fn stage_with_effects(task: &dyn Task, deps: &Deps) -> (Batch, SideEffects) {
-        let mut ctx = ReconcileCtx::new(deps);
-        task.reconcile(&mut ctx)
-            .await
-            .expect("the reconcile succeeds");
-        let side_effects = ctx.take_side_effects();
-        (ctx.into_batch(), side_effects)
-    }
-
-    struct FixedClock(AtomicI64);
-
-    impl Clock for FixedClock {
-        fn now(&self) -> i64 {
-            self.0.load(Ordering::SeqCst)
-        }
-    }
 
     fn name(value: &str) -> ObjectName {
         ObjectName::new(value).expect("the fixture name is valid")
@@ -740,10 +719,7 @@ mod tests {
         now: i64,
     ) -> (TestSeams, Arc<FixedClock>) {
         let mut deps = seeded(version, execution, frame, activity).await;
-        let fixed = Arc::new(FixedClock(AtomicI64::new(now)));
-        let clock: Arc<dyn Clock> = fixed.clone();
-        deps.clock = Arc::clone(&clock);
-        deps.timer = Arc::new(Timer::new(clock));
+        let fixed = deps.use_fixed_clock(now);
         (deps, fixed)
     }
 
@@ -802,29 +778,12 @@ mod tests {
         now: i64,
     ) -> (TestSeams, Arc<FixedClock>) {
         let mut deps = seeded_with_jobs(version, execution, frame, activity, jobs).await;
-        let fixed = Arc::new(FixedClock(AtomicI64::new(now)));
-        let clock: Arc<dyn Clock> = fixed.clone();
-        deps.clock = Arc::clone(&clock);
-        deps.timer = Arc::new(Timer::new(clock));
+        let fixed = deps.use_fixed_clock(now);
         (deps, fixed)
     }
 
     fn reconcile(key: ObjectKey) -> ActivityReconciler {
         ActivityReconciler { key }
-    }
-
-    /// An enqueuer over seams nothing here reaches through, plus the queue the work it raises lands in.
-    fn queue() -> (Enqueuer, async_channel::Receiver<RunnableTask>, TestSeams) {
-        let deps = TestSeams::open();
-        let (scheduler, runnable_tasks) = Scheduler::new(deps.deps(), deps.logstream());
-        (Enqueuer::new(scheduler), runnable_tasks, deps)
-    }
-
-    fn queued(runnable_tasks: &async_channel::Receiver<RunnableTask>) -> Option<ObjectKey> {
-        runnable_tasks
-            .try_recv()
-            .ok()
-            .map(|runnable| runnable.key().clone())
     }
 
     /// What a completed Activity produced, panicking if it never completed.
@@ -982,7 +941,7 @@ mod tests {
         );
 
         let key = activity.meta.key();
-        clock.0.store(110, Ordering::SeqCst);
+        clock.set(110);
         let request = tokio::time::timeout(Duration::from_secs(1), requests.recv())
             .await
             .expect("the timer wakes in time")
@@ -1529,7 +1488,7 @@ mod tests {
 
         ActivityTaskDispatcher.changed(&Event::modified(activity.clone()), &queue);
 
-        assert_eq!(queued(&runnable_tasks), Some(activity.meta.key()));
+        assert_eq!(handed_out(&runnable_tasks), Some(activity.meta.key()));
     }
 
     /// A cancelling Activity raises its reconciler: someone has to record the end it is heading for.
@@ -1543,7 +1502,7 @@ mod tests {
 
         ActivityTaskDispatcher.changed(&Event::modified(activity.clone()), &queue);
 
-        assert_eq!(queued(&runnable_tasks), Some(activity.meta.key()));
+        assert_eq!(handed_out(&runnable_tasks), Some(activity.meta.key()));
     }
 
     /// An Activity's own removal raises nothing: the row is gone, so there is nothing to reconcile.
@@ -1555,7 +1514,7 @@ mod tests {
 
         ActivityTaskDispatcher.changed(&Event::deleted(activity), &queue);
 
-        assert!(queued(&runnable_tasks).is_none());
+        assert!(handed_out(&runnable_tasks).is_none());
     }
 
     /// The owning run asked this Activity to stop: accepting is the Activity's own write, and the run reads
@@ -2020,11 +1979,11 @@ mod tests {
         let child = item(&run, &activity, 0, ExecutionState::Running);
 
         ActivityTaskDispatcher.changed(&Event::modified(child.clone()), &enqueuer);
-        assert_eq!(queued(&runnable_tasks), Some(activity.meta.key()));
+        assert_eq!(handed_out(&runnable_tasks), Some(activity.meta.key()));
 
         let (second, second_jobs, _seams) = queue();
         ActivityTaskDispatcher.changed(&Event::deleted(child), &second);
-        assert_eq!(queued(&second_jobs), Some(activity.meta.key()));
+        assert_eq!(handed_out(&second_jobs), Some(activity.meta.key()));
     }
 
     /// A Parallel opens one frame per branch, each owned by the step and carrying its branch index and the
@@ -2357,7 +2316,7 @@ mod tests {
         side_effects.flush();
 
         let key = activity.meta.key();
-        clock.0.store(130, Ordering::SeqCst);
+        clock.set(130);
         let request = tokio::time::timeout(Duration::from_secs(1), requests.recv())
             .await
             .expect("the timer wakes in time")
