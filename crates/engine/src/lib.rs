@@ -26,7 +26,7 @@
 //! state creates it, a worker claims it under a lease, and the state reads its outcome. A restart replays
 //! the log from the projection's cursor before synthesizing a Created
 //! event per object. Both seams are injected rather than built in: a caller supplies a [`LogStream`] and a
-//! [`Storage`], and the in-memory and RocksDB implementations live in their own crates.
+//! [`Storage`], and the RocksDB implementations live in their own crates.
 
 mod behaviors;
 mod engine;
@@ -49,7 +49,6 @@ pub use self::runtime::{
     SystemClock, Task, TaskDispatcher, UidGenerator, UlidGenerator,
 };
 pub use spica_logstream::LogStream;
-pub use spica_logstream_memory::InMemoryLogStream;
 pub use spica_protocol::{
     Activity, ActivityState, ActivityStatus, Batch, ChangeKind, Completion, Continuation, Ending,
     Event, Execution, ExecutionState, ExecutionStatus, Fiber, FiberSpec, FiberState, FiberStatus,
@@ -58,4 +57,3 @@ pub use spica_protocol::{
     TerminationCode,
 };
 pub use spica_storage::{Storage, Txn};
-pub use spica_storage_memory::InMemoryStorage;

@@ -27,19 +27,22 @@ use crate::runtime::scheduler::Scheduler;
 use crate::runtime::{Enqueuer, Reply};
 
 /// Builds a running [`Engine`] over a log stream and a projection.
-pub struct EngineBuilder {
-    logstream: Arc<dyn LogStream>,
+///
+/// The log is a type parameter so an engine built over one concrete backend keeps static dispatch; it
+/// defaults to `dyn LogStream`, so an erased handle remains a valid argument.
+pub struct EngineBuilder<L: LogStream + ?Sized + 'static = dyn LogStream> {
+    logstream: Arc<L>,
     storage: Arc<dyn Storage>,
     dispatchers: Vec<Arc<dyn TaskDispatcher>>,
     workers: usize,
 }
 
-impl EngineBuilder {
+impl<L: LogStream + ?Sized + 'static> EngineBuilder<L> {
     /// Wire the engine to its durable seams. The dispatchers the engine ships — the ones that answer Flow
     /// and Execution requests and queue the work that runs frames, Activities and Jobs — are installed here, and
     /// [`dispatcher`](EngineBuilder::dispatcher) adds to them: an engine that does not recognize a subject
     /// is an engine that cannot maintain it.
-    pub fn new(logstream: Arc<dyn LogStream>, storage: Arc<dyn Storage>) -> Self {
+    pub fn new(logstream: Arc<L>, storage: Arc<dyn Storage>) -> Self {
         Self {
             logstream,
             storage,

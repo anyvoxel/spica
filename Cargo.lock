@@ -1072,11 +1072,9 @@ dependencies = [
  "spica-asl",
  "spica-jsonata",
  "spica-logstream",
- "spica-logstream-memory",
  "spica-logstream-rocksdb",
  "spica-protocol",
  "spica-storage",
- "spica-storage-memory",
  "spica-storage-rocksdb",
  "spica-timer",
  "tempfile",
@@ -1100,15 +1098,6 @@ name = "spica-logstream"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "spica-protocol",
-]
-
-[[package]]
-name = "spica-logstream-memory"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "spica-logstream",
  "spica-protocol",
 ]
 
@@ -1143,19 +1132,6 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "spica-protocol",
-]
-
-[[package]]
-name = "spica-storage-memory"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "serde_json",
- "spica-asl",
- "spica-protocol",
- "spica-storage",
- "tokio",
- "tracing",
 ]
 
 [[package]]

@@ -411,12 +411,10 @@ mod tests {
     use crate::runtime::deps::{Clock, Deps};
     use crate::runtime::runnable_task::RunnableTask;
     use crate::runtime::scheduler::Scheduler;
-    use spica_logstream_memory::InMemoryLogStream;
+    use crate::testing::TestSeams;
     use spica_protocol::{
         Batch, JobSpec, JobStatus, ObjectMeta, ObjectName, ObjectUid, Termination,
     };
-    use spica_storage::Storage;
-    use spica_storage_memory::InMemoryStorage;
     use spica_timer::Timer;
 
     struct FixedClock(AtomicI64);
@@ -462,13 +460,12 @@ mod tests {
         }
     }
 
-    async fn seeded(job: Job, now: i64) -> (Deps, Arc<FixedClock>) {
-        let storage = Arc::new(InMemoryStorage::default());
-        let mut txn = storage.begin();
+    async fn seeded(job: Job, now: i64) -> (TestSeams, Arc<FixedClock>) {
+        let mut deps = TestSeams::open();
+        let mut txn = deps.storage().begin();
         txn.create_job(job);
         txn.set_cursor(0);
         txn.commit().await.expect("the write succeeds");
-        let mut deps = Deps::new(storage);
         let fixed = Arc::new(FixedClock(AtomicI64::new(now)));
         let clock: Arc<dyn Clock> = fixed.clone();
         deps.clock = Arc::clone(&clock);
@@ -500,12 +497,10 @@ mod tests {
     }
 
     /// An enqueuer over seams nothing here reaches through, plus the queue the work it raises lands in.
-    fn queue() -> (Enqueuer, async_channel::Receiver<RunnableTask>) {
-        let (scheduler, runnable_tasks) = Scheduler::new(
-            Deps::new(Arc::new(InMemoryStorage::default())),
-            Arc::new(InMemoryLogStream::default()),
-        );
-        (Enqueuer::new(scheduler), runnable_tasks)
+    fn queue() -> (Enqueuer, async_channel::Receiver<RunnableTask>, TestSeams) {
+        let deps = TestSeams::open();
+        let (scheduler, runnable_tasks) = Scheduler::new(deps.deps(), deps.logstream());
+        (Enqueuer::new(scheduler), runnable_tasks, deps)
     }
 
     fn queued(runnable_tasks: &async_channel::Receiver<RunnableTask>) -> Option<ObjectKey> {
@@ -829,7 +824,7 @@ mod tests {
             job_row(JobState::Pending),
             job_row(running("workers-a", 130)),
         ] {
-            let (enqueuer, runnable_tasks) = queue();
+            let (enqueuer, runnable_tasks, _seams) = queue();
             dispatcher.changed(&Event::modified(job.clone()), &enqueuer);
             assert_eq!(queued(&runnable_tasks), Some(job.meta.key()));
         }
@@ -837,7 +832,7 @@ mod tests {
         let settled = job_row(JobState::Completed {
             output: json!(null),
         });
-        let (enqueuer, runnable_tasks) = queue();
+        let (enqueuer, runnable_tasks, _seams) = queue();
         dispatcher.changed(&Event::modified(settled), &enqueuer);
         assert_eq!(
             queued(&runnable_tasks),
@@ -845,7 +840,7 @@ mod tests {
             "a settled job has no work left"
         );
 
-        let (enqueuer, runnable_tasks) = queue();
+        let (enqueuer, runnable_tasks, _seams) = queue();
         dispatcher.changed(
             &Event {
                 kind: ChangeKind::Deleted,
@@ -863,7 +858,7 @@ mod tests {
     /// A request aimed at a Job enters through its own key, and one aimed at another kind is left alone.
     #[tokio::test]
     async fn requests_reach_the_job_they_name_and_no_other() {
-        let (queue, runnable_tasks) = queue();
+        let (queue, runnable_tasks, _seams) = queue();
         let dispatcher = JobTaskDispatcher;
         let job = job_row(JobState::Pending);
         let key = job.meta.key();

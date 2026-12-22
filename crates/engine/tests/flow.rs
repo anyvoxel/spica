@@ -1,13 +1,17 @@
 //! A Flow goes from a request to a row through the whole chain, so these tests drive the engine the way a
 //! caller does — ask, then read — instead of reaching into the runtime.
 
+mod support;
+
 use std::sync::Arc;
 use std::time::Duration;
 
 use spica_engine::{
-    Engine, EngineBuilder, ExecutionError, Flow, FlowVersion, InMemoryLogStream, InMemoryStorage,
-    LogStream, Object, ObjectKey, ObjectKind, ObjectName, ObjectUid, Storage,
+    Engine, EngineBuilder, ExecutionError, Flow, FlowVersion, LogStream, Object, ObjectKey,
+    ObjectKind, ObjectName, ObjectUid,
 };
+
+use support::{TestDirs, open_log, open_storage};
 
 /// The definition every flow starts with.
 const INITIAL: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","End":true}}}"#;
@@ -18,15 +22,15 @@ const SECOND: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","Next"
 /// A third valid definition, distinct from the first two, for publish tests.
 const THIRD: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Succeed"}}}"#;
 
-/// An engine over fresh in-memory seams, with the log and the projection it was built on.
-async fn engine() -> (Engine, Arc<dyn LogStream>) {
-    let logstream: Arc<dyn LogStream> = Arc::new(InMemoryLogStream::default());
-    let storage: Arc<dyn Storage> = Arc::new(InMemoryStorage::default());
-    let engine = EngineBuilder::new(Arc::clone(&logstream), storage)
+/// An engine over fresh durable seams, with the log it was built on and the directories they live in.
+async fn engine() -> (Engine, Arc<dyn LogStream>, TestDirs) {
+    let dirs = TestDirs::open();
+    let logstream = open_log(&dirs.log);
+    let engine = EngineBuilder::new(Arc::clone(&logstream), open_storage(&dirs.storage))
         .build()
         .await
         .expect("the engine builds");
-    (engine, logstream)
+    (engine, logstream, dirs)
 }
 
 /// Wait until `count` Flows read back. A request answers once its write is durable, but the projection
@@ -68,7 +72,7 @@ async fn flow_once_at(engine: &Engine, name: &str, latest_version: u64) -> Flow 
 
 #[tokio::test]
 async fn a_created_flow_is_readable_with_its_first_version() {
-    let (engine, _) = engine().await;
+    let (engine, _, _dirs) = engine().await;
 
     let created = engine
         .create_flow("orders", INITIAL)
@@ -150,7 +154,7 @@ async fn a_created_flow_is_readable_with_its_first_version() {
 /// log — even though the projection may still lag behind it.
 #[tokio::test]
 async fn an_accepted_create_has_already_reached_the_log() {
-    let (engine, logstream) = engine().await;
+    let (engine, logstream, _dirs) = engine().await;
 
     let created = engine
         .create_flow("orders", INITIAL)
@@ -174,7 +178,7 @@ async fn an_accepted_create_has_already_reached_the_log() {
 
 #[tokio::test]
 async fn creating_the_same_flow_twice_keeps_the_first_incarnation() {
-    let (engine, logstream) = engine().await;
+    let (engine, logstream, _dirs) = engine().await;
     engine
         .create_flow("orders", INITIAL)
         .await
@@ -222,7 +226,7 @@ async fn creating_the_same_flow_twice_keeps_the_first_incarnation() {
 
 #[tokio::test]
 async fn a_name_that_is_not_a_label_is_refused() {
-    let (engine, _) = engine().await;
+    let (engine, _, _dirs) = engine().await;
 
     let error = engine
         .create_flow("Not A Label", INITIAL)
@@ -262,7 +266,7 @@ async fn a_name_that_is_not_a_label_is_refused() {
 
 #[tokio::test]
 async fn publishing_appends_a_version_and_moves_the_pointer() {
-    let (engine, logstream) = engine().await;
+    let (engine, logstream, _dirs) = engine().await;
     engine
         .create_flow("orders", INITIAL)
         .await
@@ -336,7 +340,7 @@ async fn publishing_appends_a_version_and_moves_the_pointer() {
 
 #[tokio::test]
 async fn versions_list_in_numeric_order() {
-    let (engine, _) = engine().await;
+    let (engine, _, _dirs) = engine().await;
     engine
         .create_flow("orders", INITIAL)
         .await
@@ -364,7 +368,7 @@ async fn versions_list_in_numeric_order() {
 
 #[tokio::test]
 async fn publishing_to_an_absent_flow_writes_nothing() {
-    let (engine, logstream) = engine().await;
+    let (engine, logstream, _dirs) = engine().await;
 
     let error = engine
         .publish_flow_version("ghost", INITIAL)
@@ -401,7 +405,7 @@ async fn publishing_to_an_absent_flow_writes_nothing() {
 /// leaves the flow's latest version where it was.
 #[tokio::test]
 async fn an_invalid_definition_is_refused_at_create_and_publish() {
-    let (engine, logstream) = engine().await;
+    let (engine, logstream, _dirs) = engine().await;
     let invalid = r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","Next":"Ghost"}}}"#;
 
     let error = engine
@@ -479,14 +483,14 @@ async fn an_invalid_definition_is_refused_at_create_and_publish() {
 
 #[tokio::test]
 async fn a_restart_rebuilds_flows_and_versions_from_the_log() {
-    let logstream: Arc<dyn LogStream> = Arc::new(InMemoryLogStream::default());
-    let engine = EngineBuilder::new(
-        Arc::clone(&logstream),
-        Arc::new(InMemoryStorage::default()) as Arc<dyn Storage>,
-    )
-    .build()
-    .await
-    .expect("the engine builds");
+    let log_dir = tempfile::tempdir().expect("a temporary directory is available");
+    let storage_dir = tempfile::tempdir().expect("a temporary directory is available");
+    let recovered_storage_dir = tempfile::tempdir().expect("a temporary directory is available");
+    let logstream = open_log(&log_dir);
+    let engine = EngineBuilder::new(Arc::clone(&logstream), open_storage(&storage_dir))
+        .build()
+        .await
+        .expect("the engine builds");
     engine
         .create_flow("orders", INITIAL)
         .await
@@ -501,7 +505,7 @@ async fn a_restart_rebuilds_flows_and_versions_from_the_log() {
 
     // A fresh projection: what comes back can only come from the log.
     let recovered =
-        EngineBuilder::new(Arc::clone(&logstream), Arc::new(InMemoryStorage::default()))
+        EngineBuilder::new(Arc::clone(&logstream), open_storage(&recovered_storage_dir))
             .build()
             .await
             .expect("the engine rebuilds from the log");

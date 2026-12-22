@@ -521,8 +521,6 @@ async fn owned_activities(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use serde_json::{Map, Value, json};
 
     use super::*;
@@ -530,14 +528,12 @@ mod tests {
     use crate::runtime::deps::Deps;
     use crate::runtime::runnable_task::RunnableTask;
     use crate::runtime::scheduler::Scheduler;
-    use spica_logstream_memory::InMemoryLogStream;
+    use crate::testing::TestSeams;
     use spica_protocol::{
         ActivityState, Batch, Completion, Continuation, Execution, ExecutionSpec, ExecutionState,
         ExecutionStatus, FiberSpec, FiberStatus, FlowVersion, GeneratedSuffix, ObjectName,
         ObjectUid,
     };
-    use spica_storage::Storage;
-    use spica_storage_memory::InMemoryStorage;
 
     /// A Pass that ends the run.
     const PASS_END: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","End":true}}}"#;
@@ -739,9 +735,9 @@ mod tests {
         run: &Execution,
         frame: &Fiber,
         activities: Vec<Activity>,
-    ) -> Deps {
-        let storage = Arc::new(InMemoryStorage::default());
-        let mut txn = storage.begin();
+    ) -> TestSeams {
+        let deps = TestSeams::open();
+        let mut txn = deps.storage().begin();
         txn.create_flow_version(version.clone());
         txn.create_execution(run.clone());
         txn.create_fiber(frame.clone());
@@ -750,7 +746,7 @@ mod tests {
         }
         txn.set_cursor(0);
         txn.commit().await.expect("the write succeeds");
-        Deps::new(storage)
+        deps
     }
 
     fn reconcile(frame: &Fiber) -> FiberReconciler {
@@ -760,12 +756,10 @@ mod tests {
     }
 
     /// An enqueuer over seams nothing here reaches through, plus the queue the work it raises lands in.
-    fn queue() -> (Enqueuer, async_channel::Receiver<RunnableTask>) {
-        let (scheduler, runnable_tasks) = Scheduler::new(
-            Deps::new(Arc::new(InMemoryStorage::default())),
-            Arc::new(InMemoryLogStream::default()),
-        );
-        (Enqueuer::new(scheduler), runnable_tasks)
+    fn queue() -> (Enqueuer, async_channel::Receiver<RunnableTask>, TestSeams) {
+        let deps = TestSeams::open();
+        let (scheduler, runnable_tasks) = Scheduler::new(deps.deps(), deps.logstream());
+        (Enqueuer::new(scheduler), runnable_tasks, deps)
     }
 
     fn queued(runnable_tasks: &async_channel::Receiver<RunnableTask>) -> Option<ObjectKey> {
@@ -1142,14 +1136,14 @@ mod tests {
         let version = version("orders", PASS_END);
         let run = execution(&version, json!({}));
         let frame = fiber(&run);
-        let storage = Arc::new(InMemoryStorage::default());
-        let mut txn = storage.begin();
+        let deps = TestSeams::open();
+        let mut txn = deps.storage().begin();
         txn.create_flow_version(version.clone());
         txn.create_fiber(frame.clone());
         txn.set_cursor(0);
         txn.commit().await.expect("the write succeeds");
 
-        let batch = stage(&reconcile(&frame), &Deps::new(storage)).await;
+        let batch = stage(&reconcile(&frame), &deps).await;
 
         let Object::Fiber(updated) = &batch.events()[0].object else {
             panic!("the entry carries the Fiber");
@@ -1488,7 +1482,7 @@ mod tests {
     /// left, and removing the frame is still work.
     #[test]
     fn a_marked_terminal_fiber_raises_its_reconciler() {
-        let (queue, runnable_tasks) = queue();
+        let (queue, runnable_tasks, _seams) = queue();
         let version = version("orders", PASS_END);
         let run = execution(&version, json!({}));
         let mut frame = fiber(&run);
@@ -1503,7 +1497,7 @@ mod tests {
     /// The frame's own removal raises nothing: it can no longer be read, and it owns nothing that could be.
     #[test]
     fn a_removed_fiber_raises_nothing() {
-        let (queue, runnable_tasks) = queue();
+        let (queue, runnable_tasks, _seams) = queue();
         let version = version("orders", PASS_END);
         let run = execution(&version, json!({}));
 
@@ -1516,7 +1510,7 @@ mod tests {
     /// marked frame learns its last child is gone.
     #[test]
     fn a_step_event_wakes_its_fiber() {
-        let (enqueuer, runnable_tasks) = queue();
+        let (enqueuer, runnable_tasks, _seams) = queue();
         let version = version("orders", PASS_END);
         let run = execution(&version, json!({}));
         let frame = fiber(&run);
@@ -1533,7 +1527,7 @@ mod tests {
 
         // The first job still holds the frame, so the removal is asked of a scheduler that has nothing else
         // waiting on this object.
-        let (second, second_jobs) = queue();
+        let (second, second_jobs, _seams) = queue();
         FiberTaskDispatcher.changed(&Event::deleted(done), &second);
         assert_eq!(queued(&second_jobs), Some(frame.meta.key()));
     }
@@ -1583,8 +1577,8 @@ mod tests {
                 variables: Map::new(),
             },
         };
-        let storage = Arc::new(InMemoryStorage::default());
-        let mut txn = storage.begin();
+        let deps = TestSeams::open();
+        let mut txn = deps.storage().begin();
         txn.create_flow_version(version.clone());
         txn.create_execution(run.clone());
         txn.create_fiber(root.clone());
@@ -1592,7 +1586,6 @@ mod tests {
         txn.create_fiber(child.clone());
         txn.set_cursor(0);
         txn.commit().await.expect("the write succeeds");
-        let deps = Deps::new(storage);
 
         let batch = stage(&reconcile(&child), &deps).await;
 
@@ -1640,8 +1633,8 @@ mod tests {
             json!({"order": "a"}),
             Some(path("Fan").branch(1).state("B")),
         );
-        let storage = Arc::new(InMemoryStorage::default());
-        let mut txn = storage.begin();
+        let deps = TestSeams::open();
+        let mut txn = deps.storage().begin();
         txn.create_flow_version(version.clone());
         txn.create_execution(run.clone());
         txn.create_fiber(root.clone());
@@ -1649,7 +1642,6 @@ mod tests {
         txn.create_fiber(child.clone());
         txn.set_cursor(0);
         txn.commit().await.expect("the write succeeds");
-        let deps = Deps::new(storage);
 
         let batch = stage(&reconcile(&child), &deps).await;
 
@@ -1697,8 +1689,8 @@ mod tests {
             json!({}),
             Some(path("Fan").branch(2).state("Missing")),
         );
-        let storage = Arc::new(InMemoryStorage::default());
-        let mut txn = storage.begin();
+        let deps = TestSeams::open();
+        let mut txn = deps.storage().begin();
         txn.create_flow_version(version.clone());
         txn.create_execution(run.clone());
         txn.create_fiber(root.clone());
@@ -1706,7 +1698,6 @@ mod tests {
         txn.create_fiber(child.clone());
         txn.set_cursor(0);
         txn.commit().await.expect("the write succeeds");
-        let deps = Deps::new(storage);
 
         let batch = stage(&reconcile(&child), &deps).await;
 

@@ -16,21 +16,21 @@ use crate::runtime::scheduler::Scheduler;
 /// It owns the cursor, because how far the projection has been caught up is its own bookkeeping. Recovery
 /// (§5.3 item 3) is not a mode of this type: replaying history has nobody to inform, so it is a separate
 /// operation that writes the projection and says nothing.
-pub(crate) struct EventApplier {
+pub(crate) struct EventApplier<L: LogStream + ?Sized + 'static = dyn LogStream> {
     deps: Deps,
-    logstream: Arc<dyn LogStream>,
+    logstream: Arc<L>,
     informer: Arc<Informer>,
-    scheduler: Arc<Scheduler>,
+    scheduler: Arc<Scheduler<L>>,
     /// The last log position applied to the projection. Positions count from 1, so 0 is "nothing yet".
     cursor: u64,
 }
 
-impl EventApplier {
+impl<L: LogStream + ?Sized + 'static> EventApplier<L> {
     pub(crate) fn new(
         deps: Deps,
-        logstream: Arc<dyn LogStream>,
+        logstream: Arc<L>,
         informer: Arc<Informer>,
-        scheduler: Arc<Scheduler>,
+        scheduler: Arc<Scheduler<L>>,
     ) -> Self {
         Self {
             deps,
@@ -154,15 +154,13 @@ mod tests {
     use crate::runtime::Task;
     use crate::runtime::runnable_task::RunnableTask;
     use crate::runtime::scheduler::Scheduler;
-    use crate::testing::{NoopTask, flow, flow_key};
+    use crate::testing::{NoopTask, TestSeams, flow, flow_key};
     use serde_json::json;
-    use spica_logstream_memory::InMemoryLogStream;
     use spica_protocol::{
         Event, Job, JobSpec, JobState, JobStatus, ObjectKey, ObjectKind, ObjectMeta, ObjectName,
         ObjectUid,
     };
     use spica_storage::Storage;
-    use spica_storage_memory::InMemoryStorage;
 
     /// The chain's two seams, plus the scheduler over them and the queue its runnable tasks land in: an object
     /// being occupied is a runnable task handed out for it, so a test watches the queue the pool would.
@@ -171,14 +169,17 @@ mod tests {
         storage: Arc<dyn Storage>,
         scheduler: Arc<Scheduler>,
         runnable_tasks: Receiver<RunnableTask>,
+        // The directories the two handles above point into.
+        _seams: TestSeams,
     }
 
     /// An applier wired to seams the test can watch, with no dispatchers: what these tests are about is the
     /// projection and what the scheduler is owed, not the work an entry raises.
     fn applier() -> (EventApplier, Seams) {
-        let logstream: Arc<dyn LogStream> = Arc::new(InMemoryLogStream::default());
-        let storage: Arc<dyn Storage> = Arc::new(InMemoryStorage::default());
-        let deps = Deps::new(Arc::clone(&storage));
+        let seams = TestSeams::open();
+        let logstream = seams.logstream();
+        let storage = seams.storage();
+        let deps = seams.deps();
         let (scheduler, runnable_tasks) = Scheduler::new(deps.clone(), Arc::clone(&logstream));
         let applier = EventApplier::new(
             deps,
@@ -196,6 +197,7 @@ mod tests {
                 storage,
                 scheduler,
                 runnable_tasks,
+                _seams: seams,
             },
         )
     }

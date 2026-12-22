@@ -41,12 +41,12 @@ use crate::runtime::runnable_task::{self, RunnableTask};
 /// Mechanism only, so no ASL semantics live here: ASL-level delay (Wait, retry intervals) is driven by a
 /// separate component, and this retry wait is engine mechanics that emits no event. The applier writes the
 /// projection, the log is the source of truth, and executors run tasks without understanding their types.
-pub(crate) struct Scheduler {
+pub(crate) struct Scheduler<L: LogStream + ?Sized + 'static = dyn LogStream> {
     state: Mutex<State>,
     /// Runnable tasks that may run now, taken from the other end by the pool.
     runnable: Sender<RunnableTask>,
     deps: Deps,
-    logstream: Arc<dyn LogStream>,
+    logstream: Arc<L>,
 }
 
 /// What the scheduler is tracking, all of it under one lock.
@@ -63,13 +63,10 @@ struct State {
     owed: HashMap<u64, ObjectKey>,
 }
 
-impl Scheduler {
+impl<L: LogStream + ?Sized + 'static> Scheduler<L> {
     /// A scheduler and the queue its runnable tasks land in. Both come out of here because how work is handed out is
     /// this type's business: the pool gets the queue, and whoever built the scheduler keeps nothing of it.
-    pub(crate) fn new(
-        deps: Deps,
-        logstream: Arc<dyn LogStream>,
-    ) -> (Arc<Self>, Receiver<RunnableTask>) {
+    pub(crate) fn new(deps: Deps, logstream: Arc<L>) -> (Arc<Self>, Receiver<RunnableTask>) {
         let (runnable, runnable_tasks) = async_channel::unbounded();
         let scheduler = Arc::new(Self {
             state: Mutex::new(State::default()),
@@ -176,9 +173,7 @@ impl State {
 mod tests {
     use async_channel::Receiver;
 
-    use crate::testing::{NoopTask, flow_key};
-    use spica_logstream_memory::InMemoryLogStream;
-    use spica_storage_memory::InMemoryStorage;
+    use crate::testing::{NoopTask, TestSeams, flow_key};
 
     use super::*;
 
@@ -188,11 +183,10 @@ mod tests {
     }
 
     /// A scheduler over seams the test never reaches through, and the queue it hands runnable tasks to.
-    fn scheduler() -> (Arc<Scheduler>, Receiver<RunnableTask>) {
-        Scheduler::new(
-            Deps::new(Arc::new(InMemoryStorage::default())),
-            Arc::new(InMemoryLogStream::default()),
-        )
+    fn scheduler() -> (Arc<Scheduler>, Receiver<RunnableTask>, TestSeams) {
+        let seams = TestSeams::open();
+        let (scheduler, runnable_tasks) = Scheduler::new(seams.deps(), seams.logstream());
+        (scheduler, runnable_tasks, seams)
     }
 
     /// What the scheduler handed out, by the object its runnable task runs for.
@@ -207,7 +201,7 @@ mod tests {
     /// while a later task could run.
     #[test]
     fn a_conflicting_task_waits_until_its_object_is_released() {
-        let (scheduler, runnable_tasks) = scheduler();
+        let (scheduler, runnable_tasks, _seams) = scheduler();
         scheduler.push(change("c"));
 
         assert_eq!(handed_out(&runnable_tasks), Some(flow_key("c")));
@@ -236,7 +230,7 @@ mod tests {
     /// is not — so what a task wrote keeps it occupied until the applier has applied that entry.
     #[test]
     fn a_task_holds_its_object_until_the_entry_it_wrote_is_applied() {
-        let (scheduler, runnable_tasks) = scheduler();
+        let (scheduler, runnable_tasks, _seams) = scheduler();
         scheduler.push(change("c"));
         assert_eq!(handed_out(&runnable_tasks), Some(flow_key("c")));
 
@@ -255,7 +249,7 @@ mod tests {
     /// object another task is still holding.
     #[test]
     fn an_entry_nothing_owes_gives_no_object_back() {
-        let (scheduler, runnable_tasks) = scheduler();
+        let (scheduler, runnable_tasks, _seams) = scheduler();
         scheduler.push(change("c"));
         assert!(handed_out(&runnable_tasks).is_some());
 

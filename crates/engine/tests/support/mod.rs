@@ -20,6 +20,34 @@ use spica_engine::{
 use spica_logstream_rocksdb::RocksDbLogStream;
 use spica_storage_rocksdb::RocksDbStorage;
 
+/// The directories an engine's seams live in. RocksDB keeps its files open, so the guard owns the
+/// directories and must outlive every handle and engine built on them.
+pub struct TestDirs {
+    pub log: tempfile::TempDir,
+    pub storage: tempfile::TempDir,
+}
+
+impl TestDirs {
+    pub fn open() -> Self {
+        Self {
+            log: tempfile::tempdir().expect("a temporary directory is available"),
+            storage: tempfile::tempdir().expect("a temporary directory is available"),
+        }
+    }
+}
+
+/// A log over the directory `dir`, which must outlive it. Concrete rather than erased, so a test that builds
+/// the engine also monomorphizes it over a real backend; a caller that needs the erased handle coerces it at
+/// its own return.
+pub fn open_log(dir: &tempfile::TempDir) -> Arc<RocksDbLogStream> {
+    Arc::new(RocksDbLogStream::open(dir.path()).expect("the log opens in a fresh directory"))
+}
+
+/// A projection over the directory `dir`, which must outlive it.
+pub fn open_storage(dir: &tempfile::TempDir) -> Arc<dyn Storage> {
+    Arc::new(RocksDbStorage::open(dir.path()).expect("the projection opens in a fresh directory"))
+}
+
 /// Test-side lookup of an Activity by the state it ran: an address carries a uid, so a test scans the run's
 /// rows instead of deriving one. A loop can activate a state twice; the latest activation is the current one.
 pub trait ActivityLookup {

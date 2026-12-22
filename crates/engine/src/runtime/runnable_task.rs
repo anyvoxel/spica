@@ -39,10 +39,10 @@ impl RunnableTask {
 ///
 /// The object is already occupied when this is called — taking it and deciding to run the task are one step
 /// under the scheduler's lock — so all that is left to say here is when it comes back.
-pub(crate) fn bind(
+pub(crate) fn bind<L: LogStream + ?Sized + 'static>(
     deps: &Deps,
-    logstream: &Arc<dyn LogStream>,
-    scheduler: &Arc<Scheduler>,
+    logstream: &Arc<L>,
+    scheduler: &Arc<Scheduler<L>>,
     task: Box<dyn Task>,
 ) -> RunnableTask {
     let key = task.key().clone();
@@ -116,11 +116,8 @@ mod tests {
 
     use crate::error::ExecutionError;
     use crate::runtime::Reply;
-    use crate::testing::{NoopTask, flow, flow_key};
-    use spica_logstream_memory::InMemoryLogStream;
+    use crate::testing::{NoopTask, TestSeams, flow, flow_key};
     use spica_protocol::{Flow, Object};
-    use spica_storage::Storage;
-    use spica_storage_memory::InMemoryStorage;
 
     /// A task that stages one update: the shape any task's write takes.
     struct Stages {
@@ -204,16 +201,16 @@ mod tests {
         }
     }
 
-    /// A projection holding the rows a test starts from.
-    async fn storage(flows: Vec<Flow>) -> Arc<InMemoryStorage> {
-        let storage = Arc::new(InMemoryStorage::default());
-        let mut txn = storage.begin();
+    /// The seams a test runs on, holding the rows it starts from.
+    async fn seams(flows: Vec<Flow>) -> TestSeams {
+        let seams = TestSeams::open();
+        let mut txn = seams.storage().begin();
         for flow in flows {
             txn.create_flow(flow);
         }
         txn.set_cursor(0);
         txn.commit().await.expect("the write succeeds");
-        storage
+        seams
     }
 
     /// The object a runnable task was handed out for, which is what the scheduler occupying one looks like.
@@ -234,9 +231,9 @@ mod tests {
     /// the append — durable is not yet visible — until the applier has applied that entry.
     #[tokio::test]
     async fn a_runnable_task_that_wrote_appends_and_keeps_its_object_until_the_entry_is_applied() {
-        let logstream: Arc<dyn LogStream> = Arc::new(InMemoryLogStream::default());
-        let deps = Deps::new(storage(vec![flow("c", 0)]).await);
-        let (scheduler, runnable_tasks) = Scheduler::new(deps.clone(), Arc::clone(&logstream));
+        let deps = seams(vec![flow("c", 0)]).await;
+        let logstream = deps.logstream();
+        let (scheduler, runnable_tasks) = Scheduler::new(deps.deps(), Arc::clone(&logstream));
         let staged = flow("c", 100);
 
         scheduler.push(Box::new(Stages {
@@ -281,9 +278,9 @@ mod tests {
     /// be blocked behind a task that is already done.
     #[tokio::test]
     async fn a_reconcile_that_failed_appends_nothing_and_gives_the_object_back() {
-        let logstream: Arc<dyn LogStream> = Arc::new(InMemoryLogStream::default());
-        let deps = Deps::new(storage(vec![flow("c", 0)]).await);
-        let (scheduler, runnable_tasks) = Scheduler::new(deps.clone(), Arc::clone(&logstream));
+        let deps = seams(vec![flow("c", 0)]).await;
+        let logstream = deps.logstream();
+        let (scheduler, runnable_tasks) = Scheduler::new(deps.deps(), Arc::clone(&logstream));
 
         scheduler.push(Box::new(Fails(flow_key("c"))));
         runnable_tasks
@@ -311,9 +308,9 @@ mod tests {
     /// nothing.
     #[tokio::test]
     async fn a_reconcile_with_nothing_to_stage_appends_nothing_and_gives_the_object_back() {
-        let logstream: Arc<dyn LogStream> = Arc::new(InMemoryLogStream::default());
-        let deps = Deps::new(storage(vec![flow("c", 0)]).await);
-        let (scheduler, runnable_tasks) = Scheduler::new(deps.clone(), Arc::clone(&logstream));
+        let deps = seams(vec![flow("c", 0)]).await;
+        let logstream = deps.logstream();
+        let (scheduler, runnable_tasks) = Scheduler::new(deps.deps(), Arc::clone(&logstream));
 
         scheduler.push(Box::new(NoopTask::new(flow_key("c"))));
         runnable_tasks
@@ -340,9 +337,9 @@ mod tests {
     /// The caller hears "yes" only after the entry its task staged is on the log — never before.
     #[tokio::test]
     async fn a_runnable_task_runs_its_side_effects_once_the_entry_is_appended() {
-        let logstream: Arc<dyn LogStream> = Arc::new(InMemoryLogStream::default());
-        let deps = Deps::new(storage(vec![flow("c", 0)]).await);
-        let (scheduler, runnable_tasks) = Scheduler::new(deps.clone(), Arc::clone(&logstream));
+        let deps = seams(vec![flow("c", 0)]).await;
+        let logstream = deps.logstream();
+        let (scheduler, runnable_tasks) = Scheduler::new(deps.deps(), Arc::clone(&logstream));
         let (reply, answer) = Reply::channel();
 
         scheduler.push(Box::new(ForCaller {
@@ -371,9 +368,9 @@ mod tests {
     /// reconcile is known to have written nothing.
     #[tokio::test]
     async fn a_refused_request_is_answered_even_though_nothing_is_appended() {
-        let logstream: Arc<dyn LogStream> = Arc::new(InMemoryLogStream::default());
-        let deps = Deps::new(storage(vec![flow("c", 0)]).await);
-        let (scheduler, runnable_tasks) = Scheduler::new(deps.clone(), Arc::clone(&logstream));
+        let deps = seams(vec![flow("c", 0)]).await;
+        let logstream = deps.logstream();
+        let (scheduler, runnable_tasks) = Scheduler::new(deps.deps(), Arc::clone(&logstream));
         let (reply, answer) = Reply::channel();
 
         scheduler.push(Box::new(ForCaller {
@@ -399,9 +396,9 @@ mod tests {
     /// sees the channel close, which is the same failure every abandoned path reports.
     #[tokio::test]
     async fn a_failed_reconcile_runs_no_side_effect() {
-        let logstream: Arc<dyn LogStream> = Arc::new(InMemoryLogStream::default());
-        let deps = Deps::new(storage(vec![flow("c", 0)]).await);
-        let (scheduler, runnable_tasks) = Scheduler::new(deps.clone(), Arc::clone(&logstream));
+        let deps = seams(vec![flow("c", 0)]).await;
+        let logstream = deps.logstream();
+        let (scheduler, runnable_tasks) = Scheduler::new(deps.deps(), Arc::clone(&logstream));
         let (reply, answer) = Reply::channel();
 
         scheduler.push(Box::new(ForCaller {

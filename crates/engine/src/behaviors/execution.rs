@@ -454,8 +454,6 @@ impl ExecutionReconciler {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use serde_json::{Map, json};
 
     use super::*;
@@ -464,11 +462,8 @@ mod tests {
     use crate::runtime::deps::Deps;
     use crate::runtime::runnable_task::RunnableTask;
     use crate::runtime::scheduler::Scheduler;
-    use crate::testing::flow;
-    use spica_logstream_memory::InMemoryLogStream;
+    use crate::testing::{TestSeams, flow};
     use spica_protocol::{Batch, Completion, Flow, FlowVersion, ObjectUid, Termination};
-    use spica_storage::Storage;
-    use spica_storage_memory::InMemoryStorage;
 
     async fn stage(task: &dyn Task, deps: &Deps) -> (Batch, SideEffects) {
         let mut ctx = ReconcileCtx::new(deps);
@@ -485,9 +480,9 @@ mod tests {
         versions: Vec<FlowVersion>,
         executions: Vec<Execution>,
         fibers: Vec<Fiber>,
-    ) -> Deps {
-        let storage = Arc::new(InMemoryStorage::default());
-        let mut txn = storage.begin();
+    ) -> TestSeams {
+        let deps = TestSeams::open();
+        let mut txn = deps.storage().begin();
         for flow in flows {
             txn.create_flow(flow);
         }
@@ -502,7 +497,7 @@ mod tests {
         }
         txn.set_cursor(0);
         txn.commit().await.expect("the write succeeds");
-        Deps::new(storage)
+        deps
     }
 
     fn flow_name(name: &str) -> ObjectName {
@@ -616,12 +611,10 @@ mod tests {
     }
 
     /// An enqueuer over seams nothing here reaches through, plus the queue the work it raises lands in.
-    fn queue() -> (Enqueuer, async_channel::Receiver<RunnableTask>) {
-        let (scheduler, runnable_tasks) = Scheduler::new(
-            Deps::new(Arc::new(InMemoryStorage::default())),
-            Arc::new(InMemoryLogStream::default()),
-        );
-        (Enqueuer::new(scheduler), runnable_tasks)
+    fn queue() -> (Enqueuer, async_channel::Receiver<RunnableTask>, TestSeams) {
+        let deps = TestSeams::open();
+        let (scheduler, runnable_tasks) = Scheduler::new(deps.deps(), deps.logstream());
+        (Enqueuer::new(scheduler), runnable_tasks, deps)
     }
 
     fn queued(runnable_tasks: &async_channel::Receiver<RunnableTask>) -> Option<ObjectKey> {
@@ -1214,7 +1207,7 @@ mod tests {
     /// left, and removing the run is still work.
     #[test]
     fn a_marked_terminal_execution_raises_its_reconciler() {
-        let (queue, runnable_tasks) = queue();
+        let (queue, runnable_tasks, _seams) = queue();
         let version = version("orders", 1, 100);
         let mut run = execution("run-1", &version, json!({}), 100);
         run.status.state = ExecutionState::Completed(Completion::Succeeded { output: json!({}) });
@@ -1228,7 +1221,7 @@ mod tests {
     /// The run's own removal raises nothing: it can no longer be read, and it owns nothing that could be.
     #[test]
     fn a_removed_execution_raises_nothing() {
-        let (queue, runnable_tasks) = queue();
+        let (queue, runnable_tasks, _seams) = queue();
         let version = version("orders", 1, 100);
         let run = execution("run-1", &version, json!({}), 100);
 
@@ -1241,7 +1234,7 @@ mod tests {
     /// marked run learns its frame is gone.
     #[test]
     fn a_fiber_event_wakes_its_execution() {
-        let (enqueuer, runnable_tasks) = queue();
+        let (enqueuer, runnable_tasks, _seams) = queue();
         let version = version("orders", 1, 100);
         let run = execution("run-1", &version, json!({}), 100);
         let frame = fiber(&run);
@@ -1251,7 +1244,7 @@ mod tests {
 
         // The first job still holds the run, so the removal is asked of a scheduler that has nothing else
         // waiting on this object.
-        let (second, second_jobs) = queue();
+        let (second, second_jobs, _seams) = queue();
         ExecutionTaskDispatcher.changed(&Event::deleted(frame), &second);
         assert_eq!(queued(&second_jobs), Some(execution_key("run-1")));
     }
@@ -1263,7 +1256,7 @@ mod tests {
             Activity, ActivitySpec, ActivityState, ActivityStatus, Continuation, Ending,
         };
 
-        let (queue, runnable_tasks) = queue();
+        let (queue, runnable_tasks, _seams) = queue();
         let version = version_with(
             "orders",
             1,
@@ -1324,7 +1317,7 @@ mod tests {
 
     #[test]
     fn a_cancelling_execution_raises_its_reconciler() {
-        let (queue, runnable_tasks) = queue();
+        let (queue, runnable_tasks, _seams) = queue();
         let version = version("orders", 1, 100);
         let mut run = execution("run-1", &version, json!({}), 100);
         run.status.state = ExecutionState::Cancelling;

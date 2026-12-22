@@ -9,11 +9,11 @@ use std::time::Duration;
 use serde_json::json;
 use spica_engine::{
     Activity, ActivityState, ChangeKind, Completion, Continuation, Ending, Engine, EngineBuilder,
-    Execution, ExecutionError, ExecutionState, InMemoryLogStream, InMemoryStorage, Job, JobState,
-    LogStream, Object, ObjectKind, ObjectUid, Storage,
+    Execution, ExecutionError, ExecutionState, Job, JobState, LogStream, Object, ObjectKind,
+    ObjectUid,
 };
 
-use support::ActivityLookup;
+use support::{ActivityLookup, TestDirs, open_log, open_storage};
 
 /// A Pass that ends the run and passes its input through: an Execution of it hands its input to the
 /// Activity and reads that same input back as the run's output.
@@ -163,15 +163,15 @@ const PARALLEL_BRANCH_FAILS: &str = r#"{"StartAt":"Fan","States":{
     ],"End":true}
 }}"#;
 
-/// An engine over fresh in-memory seams, with the log it was built on.
-async fn engine() -> (Engine, Arc<dyn LogStream>) {
-    let logstream: Arc<dyn LogStream> = Arc::new(InMemoryLogStream::default());
-    let storage: Arc<dyn Storage> = Arc::new(InMemoryStorage::default());
-    let engine = EngineBuilder::new(Arc::clone(&logstream), storage)
+/// An engine over fresh durable seams, with the log it was built on and the directories they live in.
+async fn engine() -> (Engine, Arc<dyn LogStream>, TestDirs) {
+    let dirs = TestDirs::open();
+    let logstream = open_log(&dirs.log);
+    let engine = EngineBuilder::new(Arc::clone(&logstream), open_storage(&dirs.storage))
         .build()
         .await
         .expect("the engine builds");
-    (engine, logstream)
+    (engine, logstream, dirs)
 }
 
 /// Wait until the named Execution reads back in the state the run is expected to reach. A request answers
@@ -331,7 +331,7 @@ async fn deletions_of(logstream: &Arc<dyn LogStream>, execution: &str) -> (usize
 /// incarnation, so the row itself carries only the version reference.
 #[tokio::test]
 async fn a_created_execution_names_the_version_it_runs() {
-    let (engine, _) = engine().await;
+    let (engine, _, _dirs) = engine().await;
     engine
         .create_flow("orders", INITIAL)
         .await
@@ -399,7 +399,7 @@ async fn a_created_execution_names_the_version_it_runs() {
 /// for that definition, not the newest one.
 #[tokio::test]
 async fn an_execution_pins_the_version_it_was_created_with() {
-    let (engine, _) = engine().await;
+    let (engine, _, _dirs) = engine().await;
     engine
         .create_flow("orders", INITIAL)
         .await
@@ -452,7 +452,7 @@ async fn an_execution_pins_the_version_it_was_created_with() {
 /// makes a Pass a run rather than a row.
 #[tokio::test]
 async fn a_run_hands_its_input_to_the_start_state_and_reads_its_output_back() {
-    let (engine, _) = engine().await;
+    let (engine, _, _dirs) = engine().await;
     engine
         .create_flow("orders", INITIAL)
         .await
@@ -510,7 +510,7 @@ async fn a_run_hands_its_input_to_the_start_state_and_reads_its_output_back() {
 /// A literal `Output` replaces the input: the run's result is the Activity's, not the input echoed back.
 #[tokio::test]
 async fn a_literal_output_replaces_the_input() {
-    let (engine, _) = engine().await;
+    let (engine, _, _dirs) = engine().await;
     engine
         .create_flow("orders", LITERAL)
         .await
@@ -537,7 +537,7 @@ async fn a_literal_output_replaces_the_input() {
 /// A JSONata `Output` is evaluated against the run's input, and what it produces is the run's output.
 #[tokio::test]
 async fn a_jsonata_output_is_evaluated_by_the_run() {
-    let (engine, _) = engine().await;
+    let (engine, _, _dirs) = engine().await;
     engine
         .create_flow("orders", JSONATA)
         .await
@@ -565,7 +565,7 @@ async fn a_jsonata_output_is_evaluated_by_the_run() {
 /// entered with back as the run's result.
 #[tokio::test]
 async fn a_succeed_state_ends_the_run_with_the_input_passed_through() {
-    let (engine, _) = engine().await;
+    let (engine, _, _dirs) = engine().await;
     engine
         .create_flow("orders", SUCCEED_STATE)
         .await
@@ -608,7 +608,7 @@ async fn a_succeed_state_ends_the_run_with_the_input_passed_through() {
 /// run's result.
 #[tokio::test]
 async fn a_succeed_output_is_evaluated_by_the_run() {
-    let (engine, _) = engine().await;
+    let (engine, _, _dirs) = engine().await;
     engine
         .create_flow("orders", SUCCEED_JSONATA)
         .await
@@ -640,7 +640,7 @@ async fn a_run_reaches_a_succeed_state_through_next() {
         "Init":{"Type":"Pass","Next":"Done"},
         "Done":{"Type":"Succeed"}
     }}"#;
-    let (engine, _) = engine().await;
+    let (engine, _, _dirs) = engine().await;
     engine
         .create_flow("orders", CHAIN)
         .await
@@ -680,7 +680,7 @@ async fn a_succeed_output_that_cannot_be_evaluated_fails_the_run() {
     const BROKEN: &str = r#"{"StartAt":"Init","States":{"Init":{
         "Type":"Succeed","Output":"{% $notAFunction() %}"
     }}}"#;
-    let (engine, _) = engine().await;
+    let (engine, _, _dirs) = engine().await;
     engine
         .create_flow("orders", BROKEN)
         .await
@@ -716,7 +716,7 @@ async fn a_run_follows_next_to_the_end() {
         "Init":{"Type":"Pass","Output":{"order":"{% $states.input.order %}"},"Next":"After"},
         "After":{"Type":"Pass","Output":{"memo":"{% $states.input.order & \"-done\" %}"},"End":true}
     }}"#;
-    let (engine, _) = engine().await;
+    let (engine, _, _dirs) = engine().await;
     engine
         .create_flow("orders", CHAIN)
         .await
@@ -770,7 +770,7 @@ async fn an_assignment_is_in_scope_for_the_states_that_follow() {
         "Init":{"Type":"Pass","Assign":{"memo":"{% $states.input.order & \"-memo\" %}"},"Next":"After"},
         "After":{"Type":"Pass","Output":{"memo":"{% $memo %}"},"End":true}
     }}"#;
-    let (engine, _) = engine().await;
+    let (engine, _, _dirs) = engine().await;
     engine
         .create_flow("orders", CHAIN)
         .await
@@ -830,7 +830,7 @@ async fn an_assignment_is_in_scope_for_the_states_that_follow() {
 /// it.
 #[tokio::test]
 async fn a_definition_the_engine_cannot_run_is_refused_at_publish() {
-    let (engine, _) = engine().await;
+    let (engine, _, _dirs) = engine().await;
     let invalid = r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","Next":"Ghost"}}}"#;
 
     let error = engine
@@ -859,7 +859,7 @@ async fn a_definition_the_engine_cannot_run_is_refused_at_publish() {
 /// result is what the run ends with.
 #[tokio::test]
 async fn a_task_state_runs_through_a_job() {
-    let (engine, _) = engine().await;
+    let (engine, _, _dirs) = engine().await;
     engine
         .create_flow("orders", TASK_STATE)
         .await
@@ -908,7 +908,7 @@ async fn a_task_state_runs_through_a_job() {
 /// output and assigned variable.
 #[tokio::test]
 async fn a_wait_state_suspends_until_its_deadline_then_continues() {
-    let (engine, _) = engine().await;
+    let (engine, _, _dirs) = engine().await;
     engine
         .create_flow("orders", WAIT_WITH_NEXT)
         .await
@@ -989,7 +989,7 @@ async fn a_wait_that_is_already_due_completes_without_suspending() {
         (WAIT_ZERO, json!({}), json!({"waited": true})),
         (WAIT_EXPRESSION, json!({"delay": 0}), json!({"delay": 0})),
     ] {
-        let (engine, _) = engine().await;
+        let (engine, _, _dirs) = engine().await;
         engine
             .create_flow("orders", definition)
             .await
@@ -1024,7 +1024,7 @@ async fn a_wait_that_is_already_due_completes_without_suspending() {
 /// Cancelling an execution while its Activity waits ends the wait without writing an outcome.
 #[tokio::test]
 async fn cancelling_an_execution_while_it_waits_cancels_its_activity() {
-    let (engine, _) = engine().await;
+    let (engine, _, _dirs) = engine().await;
     engine
         .create_flow("orders", WAIT_LONG)
         .await
@@ -1065,14 +1065,14 @@ async fn cancelling_an_execution_while_it_waits_cancels_its_activity() {
 /// at the recorded deadline.
 #[tokio::test]
 async fn a_restart_rearms_a_waiting_activity_from_its_deadline() {
-    let logstream: Arc<dyn LogStream> = Arc::new(InMemoryLogStream::default());
-    let engine = EngineBuilder::new(
-        Arc::clone(&logstream),
-        Arc::new(InMemoryStorage::default()) as Arc<dyn Storage>,
-    )
-    .build()
-    .await
-    .expect("the engine builds");
+    let log_dir = tempfile::tempdir().expect("a temporary directory is available");
+    let storage_dir = tempfile::tempdir().expect("a temporary directory is available");
+    let recovered_storage_dir = tempfile::tempdir().expect("a temporary directory is available");
+    let logstream = open_log(&log_dir);
+    let engine = EngineBuilder::new(Arc::clone(&logstream), open_storage(&storage_dir))
+        .build()
+        .await
+        .expect("the engine builds");
     engine
         .create_flow("orders", WAIT_ACROSS_RESTART)
         .await
@@ -1095,13 +1095,11 @@ async fn a_restart_rearms_a_waiting_activity_from_its_deadline() {
     drop(engine);
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    let recovered = EngineBuilder::new(
-        Arc::clone(&logstream),
-        Arc::new(InMemoryStorage::default()) as Arc<dyn Storage>,
-    )
-    .build()
-    .await
-    .expect("the engine rebuilds from the log");
+    let recovered =
+        EngineBuilder::new(Arc::clone(&logstream), open_storage(&recovered_storage_dir))
+            .build()
+            .await
+            .expect("the engine rebuilds from the log");
     let completed = execution_until(&recovered, "run-1", |execution| {
         matches!(execution.status.state, ExecutionState::Completed(_))
     })
@@ -1131,7 +1129,7 @@ async fn a_restart_rearms_a_waiting_activity_from_its_deadline() {
 /// completed step — the definition's verdict travels in the ending, not in the step's state.
 #[tokio::test]
 async fn a_fail_state_completes_the_run_as_a_failure_with_its_error_and_cause() {
-    let (engine, _) = engine().await;
+    let (engine, _, _dirs) = engine().await;
     engine
         .create_flow("orders", FAIL_STATE)
         .await
@@ -1179,7 +1177,7 @@ async fn a_fail_state_completes_the_run_as_a_failure_with_its_error_and_cause() 
 /// targets never run.
 #[tokio::test]
 async fn a_choice_picks_the_first_matching_rule() {
-    let (engine, _) = engine().await;
+    let (engine, _, _dirs) = engine().await;
     engine
         .create_flow("orders", CHOICE_FIRST_MATCH)
         .await
@@ -1227,7 +1225,7 @@ async fn a_choice_picks_the_first_matching_rule() {
 /// next state sees the rule's value.
 #[tokio::test]
 async fn a_matched_rule_assigns_instead_of_the_state() {
-    let (engine, _) = engine().await;
+    let (engine, _, _dirs) = engine().await;
     engine
         .create_flow("orders", CHOICE_RULE_ASSIGN)
         .await
@@ -1271,7 +1269,7 @@ async fn a_matched_rule_assigns_instead_of_the_state() {
 /// the `Default` path.
 #[tokio::test]
 async fn a_matched_rule_without_output_passes_the_input_through() {
-    let (engine, _) = engine().await;
+    let (engine, _, _dirs) = engine().await;
     engine
         .create_flow("orders", CHOICE_RULE_NO_OUTPUT)
         .await
@@ -1299,7 +1297,7 @@ async fn a_matched_rule_without_output_passes_the_input_through() {
 /// When no rule matches, the Default is taken and the state-level `Assign`/`Output` apply on the way.
 #[tokio::test]
 async fn a_choice_with_no_matching_rule_takes_the_default() {
-    let (engine, _) = engine().await;
+    let (engine, _, _dirs) = engine().await;
     engine
         .create_flow("orders", CHOICE_DEFAULT)
         .await
@@ -1335,7 +1333,7 @@ async fn a_choice_with_no_matching_rule_takes_the_default() {
 /// With no rule matching and no `Default`, the run fails with the error ASL defines for it.
 #[tokio::test]
 async fn a_choice_with_no_match_and_no_default_fails_the_run() {
-    let (engine, _) = engine().await;
+    let (engine, _, _dirs) = engine().await;
     engine
         .create_flow("orders", CHOICE_NO_MATCH)
         .await
@@ -1370,7 +1368,7 @@ async fn a_choice_with_no_match_and_no_default_fails_the_run() {
 /// A condition that yields something other than a boolean is an evaluation error, not a match.
 #[tokio::test]
 async fn a_choice_condition_that_is_not_a_boolean_fails_the_run() {
-    let (engine, _) = engine().await;
+    let (engine, _, _dirs) = engine().await;
     engine
         .create_flow("orders", CHOICE_NON_BOOLEAN)
         .await
@@ -1421,7 +1419,7 @@ async fn a_choice_definition_the_engine_cannot_run_is_refused_at_publish() {
     .into_iter()
     .enumerate()
     {
-        let (engine, _) = engine().await;
+        let (engine, _, _dirs) = engine().await;
         let flow = format!("orders-{index}");
         let error = engine
             .create_flow(&flow, definition)
@@ -1438,7 +1436,7 @@ async fn a_choice_definition_the_engine_cannot_run_is_refused_at_publish() {
 /// A `Map` runs its `ItemProcessor` once per item and the run ends with the results in item order.
 #[tokio::test]
 async fn a_map_runs_its_item_processor_for_every_item_and_returns_the_results() {
-    let (engine, _) = engine().await;
+    let (engine, _, _dirs) = engine().await;
     engine
         .create_flow("orders", MAP_ITEMS)
         .await
@@ -1464,7 +1462,7 @@ async fn a_map_runs_its_item_processor_for_every_item_and_returns_the_results() 
 /// cause.
 #[tokio::test]
 async fn a_map_fails_the_run_when_an_item_fails() {
-    let (engine, _) = engine().await;
+    let (engine, _, _dirs) = engine().await;
     engine
         .create_flow("orders", MAP_ITEM_FAILS)
         .await
@@ -1490,7 +1488,7 @@ async fn a_map_fails_the_run_when_an_item_fails() {
 /// A `Parallel` runs every branch and the run ends with their results in branch order.
 #[tokio::test]
 async fn a_parallel_runs_every_branch_and_returns_the_results() {
-    let (engine, _) = engine().await;
+    let (engine, _, _dirs) = engine().await;
     engine
         .create_flow("orders", PARALLEL_BRANCHES)
         .await
@@ -1521,7 +1519,7 @@ async fn a_parallel_runs_every_branch_and_returns_the_results() {
 /// A branch that fails fails the run with that branch's error and cause.
 #[tokio::test]
 async fn a_parallel_fails_the_run_when_a_branch_fails() {
-    let (engine, _) = engine().await;
+    let (engine, _, _dirs) = engine().await;
     engine
         .create_flow("orders", PARALLEL_BRANCH_FAILS)
         .await
@@ -1546,7 +1544,7 @@ async fn a_parallel_fails_the_run_when_a_branch_fails() {
 
 #[tokio::test]
 async fn creating_an_execution_of_an_absent_flow_is_refused() {
-    let (engine, logstream) = engine().await;
+    let (engine, logstream, _dirs) = engine().await;
 
     let error = engine
         .create_execution("run-1", "ghost", None, None)
@@ -1574,7 +1572,7 @@ async fn creating_an_execution_of_an_absent_flow_is_refused() {
 
 #[tokio::test]
 async fn a_version_that_was_never_published_is_refused() {
-    let (engine, logstream) = engine().await;
+    let (engine, logstream, _dirs) = engine().await;
     engine
         .create_flow("orders", INITIAL)
         .await
@@ -1606,7 +1604,7 @@ async fn a_version_that_was_never_published_is_refused() {
 
 #[tokio::test]
 async fn creating_the_same_execution_twice_keeps_the_first_run() {
-    let (engine, logstream) = engine().await;
+    let (engine, logstream, _dirs) = engine().await;
     engine
         .create_flow("orders", INITIAL)
         .await
@@ -1641,7 +1639,7 @@ async fn creating_the_same_execution_twice_keeps_the_first_run() {
 
 #[tokio::test]
 async fn a_name_that_is_not_a_label_is_refused() {
-    let (engine, logstream) = engine().await;
+    let (engine, logstream, _dirs) = engine().await;
 
     let error = engine
         .create_execution("Not A Label", "orders", None, None)
@@ -1669,14 +1667,14 @@ async fn a_name_that_is_not_a_label_is_refused() {
 
 #[tokio::test]
 async fn a_restart_rebuilds_executions_from_the_log() {
-    let logstream: Arc<dyn LogStream> = Arc::new(InMemoryLogStream::default());
-    let engine = EngineBuilder::new(
-        Arc::clone(&logstream),
-        Arc::new(InMemoryStorage::default()) as Arc<dyn Storage>,
-    )
-    .build()
-    .await
-    .expect("the engine builds");
+    let log_dir = tempfile::tempdir().expect("a temporary directory is available");
+    let storage_dir = tempfile::tempdir().expect("a temporary directory is available");
+    let recovered_storage_dir = tempfile::tempdir().expect("a temporary directory is available");
+    let logstream = open_log(&log_dir);
+    let engine = EngineBuilder::new(Arc::clone(&logstream), open_storage(&storage_dir))
+        .build()
+        .await
+        .expect("the engine builds");
     engine
         .create_flow("orders", INITIAL)
         .await
@@ -1704,7 +1702,7 @@ async fn a_restart_rebuilds_executions_from_the_log() {
 
     // A fresh projection: what comes back can only come from the log.
     let recovered =
-        EngineBuilder::new(Arc::clone(&logstream), Arc::new(InMemoryStorage::default()))
+        EngineBuilder::new(Arc::clone(&logstream), open_storage(&recovered_storage_dir))
             .build()
             .await
             .expect("the engine rebuilds from the log");
@@ -1739,7 +1737,7 @@ async fn a_restart_rebuilds_executions_from_the_log() {
 /// remove themselves — the run last, once the Activity it owned is gone.
 #[tokio::test]
 async fn deleting_an_execution_removes_it_and_its_activity() {
-    let (engine, logstream) = engine().await;
+    let (engine, logstream, _dirs) = engine().await;
     engine
         .create_flow("orders", INITIAL)
         .await
@@ -1790,7 +1788,7 @@ async fn deleting_an_execution_removes_it_and_its_activity() {
 /// There is nothing to mark when the run does not exist, and a refusal writes nothing.
 #[tokio::test]
 async fn deleting_an_absent_execution_is_refused() {
-    let (engine, logstream) = engine().await;
+    let (engine, logstream, _dirs) = engine().await;
 
     let error = engine
         .delete_execution("ghost")
@@ -1811,7 +1809,7 @@ async fn deleting_an_absent_execution_is_refused() {
 /// Once the old run is gone, its name is free: a recreated run is a new incarnation, not the old row.
 #[tokio::test]
 async fn a_deleted_execution_name_can_be_reused() {
-    let (engine, _) = engine().await;
+    let (engine, _, _dirs) = engine().await;
     engine
         .create_flow("orders", INITIAL)
         .await
@@ -1842,7 +1840,7 @@ async fn a_deleted_execution_name_can_be_reused() {
 /// is appended.
 #[tokio::test]
 async fn cancelling_an_absent_execution_is_refused() {
-    let (engine, logstream) = engine().await;
+    let (engine, logstream, _dirs) = engine().await;
 
     let error = engine
         .cancel_execution("ghost")
@@ -1864,7 +1862,7 @@ async fn cancelling_an_absent_execution_is_refused() {
 /// stands.
 #[tokio::test]
 async fn cancelling_a_finished_execution_is_refused() {
-    let (engine, _) = engine().await;
+    let (engine, _, _dirs) = engine().await;
     engine
         .create_flow("orders", INITIAL)
         .await

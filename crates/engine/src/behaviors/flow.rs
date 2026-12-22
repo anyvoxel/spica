@@ -197,17 +197,13 @@ impl Task for PublishFlowVersion {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::*;
 
     use crate::runtime::SideEffects;
     use crate::runtime::deps::Deps;
-    use crate::testing::{flow, flow_key};
+    use crate::testing::{TestSeams, flow, flow_key};
     use spica_protocol::flow_version::fnv1a_64;
     use spica_protocol::{Batch, ChangeKind, Object, ObjectUid};
-    use spica_storage::Storage;
-    use spica_storage_memory::InMemoryStorage;
 
     const PASS: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","End":true}}}"#;
 
@@ -228,7 +224,7 @@ mod tests {
     /// is durable, so the task stages the answer and lets the job settle it.
     #[tokio::test]
     async fn creating_an_absent_flow_stages_the_flow_and_its_first_version() {
-        let deps = Deps::new(Arc::new(InMemoryStorage::default()));
+        let deps = TestSeams::open();
         let (reply, mut answer) = Reply::channel();
 
         let (batch, side_effects) = stage(
@@ -305,12 +301,11 @@ mod tests {
     /// and nothing is staged — not even a second version.
     #[tokio::test]
     async fn creating_an_existing_flow_is_refused() {
-        let storage = Arc::new(InMemoryStorage::default());
-        let mut txn = storage.begin();
+        let deps = TestSeams::open();
+        let mut txn = deps.storage().begin();
         txn.create_flow(flow("orders", 100));
         txn.set_cursor(0);
         txn.commit().await.expect("the write succeeds");
-        let deps = Deps::new(storage);
         let (reply, answer) = Reply::channel();
 
         let (batch, side_effects) = stage(
@@ -339,12 +334,11 @@ mod tests {
     /// flow naming a version that is not there.
     #[tokio::test]
     async fn publishing_stages_a_new_version_and_moves_the_pointer_together() {
-        let storage = Arc::new(InMemoryStorage::default());
-        let mut txn = storage.begin();
+        let deps = TestSeams::open();
+        let mut txn = deps.storage().begin();
         txn.create_flow(flow("orders", 100));
         txn.set_cursor(0);
         txn.commit().await.expect("the write succeeds");
-        let deps = Deps::new(storage);
         let (reply, answer) = Reply::channel();
 
         let (batch, side_effects) = stage(
@@ -412,7 +406,7 @@ mod tests {
     /// and the task refuses rather than inventing one.
     #[tokio::test]
     async fn publishing_to_an_absent_flow_is_refused() {
-        let deps = Deps::new(Arc::new(InMemoryStorage::default()));
+        let deps = TestSeams::open();
         let (reply, answer) = Reply::channel();
 
         let (batch, side_effects) = stage(
@@ -440,8 +434,8 @@ mod tests {
     /// An invalid definition is refused before anything is staged, for creation and publishing alike.
     #[tokio::test]
     async fn creating_or_publishing_an_invalid_definition_is_refused() {
-        let storage: Arc<dyn Storage> = Arc::new(InMemoryStorage::default());
-        let mut txn = storage.begin();
+        let seams = TestSeams::open();
+        let mut txn = seams.storage().begin();
         txn.create_flow(flow("orders", 100));
         txn.set_cursor(0);
         txn.commit().await.expect("the write succeeds");
@@ -450,7 +444,7 @@ mod tests {
             "{}",
             r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","Next":"Ghost"}}}"#,
         ] {
-            let deps = Deps::new(Arc::clone(&storage));
+            let deps = seams.deps();
             let (reply, answer) = Reply::channel();
             let (batch, side_effects) = stage(
                 &PublishFlowVersion {
@@ -474,7 +468,7 @@ mod tests {
             assert!(matches!(error, ExecutionError::InvalidRequest(_)));
         }
 
-        let deps = Deps::new(Arc::new(InMemoryStorage::default()));
+        let deps = TestSeams::open();
         let (reply, answer) = Reply::channel();
         let (batch, side_effects) = stage(
             &CreateFlow {

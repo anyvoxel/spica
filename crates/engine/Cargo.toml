@@ -18,10 +18,7 @@ spica-asl.workspace = true
 spica-jsonata.workspace = true
 spica-logstream.workspace = true
 spica-storage.workspace = true
-# The in-memory backends are re-exported so a caller can start an engine without choosing one.
-spica-logstream-memory.workspace = true
 spica-protocol.workspace = true
-spica-storage-memory.workspace = true
 spica-timer.workspace = true
 # The applier polls the log; a log backend that can say when it has an entry replaces the timer, not tokio.
 tokio = { workspace = true, features = ["time"] }
@@ -30,7 +27,8 @@ ulid.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-# The restart test runs the same engine over real directories, so the durable backend is built, not mocked.
+# Every test runs the engine over the durable backends in throwaway directories: the only backends are the
+# real ones, so a test exercises what production reads and writes.
 spica-logstream-rocksdb.workspace = true
 spica-storage-rocksdb.workspace = true
 # The crash tests clear the projection's cursor directly, which is the recovery a projection that lost rows
