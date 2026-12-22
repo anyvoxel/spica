@@ -45,11 +45,13 @@ impl RocksDbLogStream {
     }
 }
 
+// TODO：不要是自由函数，修改为 RocksDbLogStream 的方法？
 fn cf(db: &DB) -> &ColumnFamily {
     db.cf_handle(ENTRIES)
         .expect("the log opens every column family it names")
 }
 
+// TODO：不要是自由函数，修改为 RocksDbLogStream 的方法？
 fn last_lsn(db: &DB) -> Result<Lsn, LogError> {
     let Some(entry) = db.iterator_cf(cf(db), IteratorMode::End).next() else {
         return Ok(Lsn::INVALID);

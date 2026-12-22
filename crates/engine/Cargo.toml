@@ -27,6 +27,7 @@ ulid.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+spica-testing.workspace = true
 # Every test runs the engine over the durable backends in throwaway directories: the only backends are the
 # real ones, so a test exercises what production reads and writes.
 spica-logstream-rocksdb.workspace = true

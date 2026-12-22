@@ -139,6 +139,7 @@ struct JobReconciler {
 }
 
 enum JobAction {
+    // TODO：这个 Converge 看起来有点奇怪
     /// Re-read the row: release a lease that ran out, or re-arm the wake that will.
     Converge,
     /// End the job before any worker settles it.
@@ -399,7 +400,6 @@ fn positive_deadline(now: i64, lease_seconds: i64) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicI64, Ordering};
     use std::time::Duration;
 
     use serde_json::json;
@@ -407,23 +407,10 @@ mod tests {
 
     use super::*;
 
-    use crate::runtime::SideEffects;
-    use crate::runtime::deps::{Clock, Deps};
-    use crate::runtime::runnable_task::RunnableTask;
-    use crate::runtime::scheduler::Scheduler;
-    use crate::testing::TestSeams;
+    use crate::testing::{FixedClock, TestSeams, handed_out, queue, stage, stage_with_effects};
     use spica_protocol::{
         Batch, JobSpec, JobStatus, ObjectMeta, ObjectName, ObjectUid, Termination,
     };
-    use spica_timer::Timer;
-
-    struct FixedClock(AtomicI64);
-
-    impl Clock for FixedClock {
-        fn now(&self) -> i64 {
-            self.0.load(Ordering::SeqCst)
-        }
-    }
 
     fn job_row(state: JobState) -> Job {
         let execution = ObjectName::new("run-1").expect("the fixture name is valid");
@@ -466,24 +453,8 @@ mod tests {
         txn.create_job(job);
         txn.set_cursor(0);
         txn.commit().await.expect("the write succeeds");
-        let fixed = Arc::new(FixedClock(AtomicI64::new(now)));
-        let clock: Arc<dyn Clock> = fixed.clone();
-        deps.clock = Arc::clone(&clock);
-        deps.timer = Arc::new(Timer::new(clock));
+        let fixed = deps.use_fixed_clock(now);
         (deps, fixed)
-    }
-
-    async fn stage_with_effects(task: &JobReconciler, deps: &Deps) -> (Batch, SideEffects) {
-        let mut ctx = ReconcileCtx::new(deps);
-        task.reconcile(&mut ctx)
-            .await
-            .expect("the reconcile succeeds");
-        let side_effects = ctx.take_side_effects();
-        (ctx.into_batch(), side_effects)
-    }
-
-    async fn stage(task: &JobReconciler, deps: &Deps) -> Batch {
-        stage_with_effects(task, deps).await.0
     }
 
     /// The row one entry wrote, panicking unless the batch holds exactly one Job event.
@@ -494,20 +465,6 @@ mod tests {
             panic!("the entry carries the Job");
         };
         (&events[0].kind, job)
-    }
-
-    /// An enqueuer over seams nothing here reaches through, plus the queue the work it raises lands in.
-    fn queue() -> (Enqueuer, async_channel::Receiver<RunnableTask>, TestSeams) {
-        let deps = TestSeams::open();
-        let (scheduler, runnable_tasks) = Scheduler::new(deps.deps(), deps.logstream());
-        (Enqueuer::new(scheduler), runnable_tasks, deps)
-    }
-
-    fn queued(runnable_tasks: &async_channel::Receiver<RunnableTask>) -> Option<ObjectKey> {
-        runnable_tasks
-            .try_recv()
-            .ok()
-            .map(|runnable| runnable.key().clone())
     }
 
     /// A claim writes the Running state and answers the worker with the row it wrote.
@@ -635,7 +592,7 @@ mod tests {
         );
         side_effects.flush();
 
-        clock.0.store(130, Ordering::SeqCst);
+        clock.set(130);
         let key = job.meta.key();
         let request = tokio::time::timeout(Duration::from_secs(1), requests.recv())
             .await
@@ -826,7 +783,7 @@ mod tests {
         ] {
             let (enqueuer, runnable_tasks, _seams) = queue();
             dispatcher.changed(&Event::modified(job.clone()), &enqueuer);
-            assert_eq!(queued(&runnable_tasks), Some(job.meta.key()));
+            assert_eq!(handed_out(&runnable_tasks), Some(job.meta.key()));
         }
 
         let settled = job_row(JobState::Completed {
@@ -835,7 +792,7 @@ mod tests {
         let (enqueuer, runnable_tasks, _seams) = queue();
         dispatcher.changed(&Event::modified(settled), &enqueuer);
         assert_eq!(
-            queued(&runnable_tasks),
+            handed_out(&runnable_tasks),
             None,
             "a settled job has no work left"
         );
@@ -849,7 +806,7 @@ mod tests {
             &enqueuer,
         );
         assert_eq!(
-            queued(&runnable_tasks),
+            handed_out(&runnable_tasks),
             None,
             "a removed job cannot be looked at"
         );
@@ -873,7 +830,7 @@ mod tests {
             },
             &queue,
         ));
-        assert_eq!(queued(&runnable_tasks), Some(key.clone()));
+        assert_eq!(handed_out(&runnable_tasks), Some(key.clone()));
 
         assert!(!dispatcher.requested(
             &Request::StopObject {
@@ -885,6 +842,6 @@ mod tests {
             },
             &queue,
         ));
-        assert_eq!(queued(&runnable_tasks), None);
+        assert_eq!(handed_out(&runnable_tasks), None);
     }
 }

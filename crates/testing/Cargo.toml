@@ -1,0 +1,17 @@
+[package]
+name = "spica-testing"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+async-trait.workspace = true
+rocksdb.workspace = true
+spica-engine.workspace = true
+spica-logstream.workspace = true
+spica-logstream-rocksdb.workspace = true
+spica-protocol.workspace = true
+spica-storage.workspace = true
+spica-storage-rocksdb.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["time"] }

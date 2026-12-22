@@ -1,17 +1,19 @@
 //! A Flow goes from a request to a row through the whole chain, so these tests drive the engine the way a
 //! caller does — ask, then read — instead of reaching into the runtime.
 
-mod support;
-
 use std::sync::Arc;
 use std::time::Duration;
 
 use spica_engine::{
-    Engine, EngineBuilder, ExecutionError, Flow, FlowVersion, LogStream, Object, ObjectKey,
-    ObjectKind, ObjectName, ObjectUid,
+    EngineBuilder, ExecutionError, FlowVersion, Object, ObjectKey, ObjectKind, ObjectName,
+    ObjectUid,
 };
 
-use support::{Point, TestDirs, open_log, open_storage, read_event, start};
+use spica_testing as support;
+use spica_testing::{
+    Point, TestDirs, engine, flow_once_at, flow_until, flows_once_there_are, open_log,
+    open_storage, read_event, start,
+};
 
 /// The definition every flow starts with.
 const INITIAL: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","End":true}}}"#;
@@ -21,54 +23,6 @@ const SECOND: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","Next"
 
 /// A third valid definition, distinct from the first two, for publish tests.
 const THIRD: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Succeed"}}}"#;
-
-/// An engine over fresh durable seams, with the log it was built on and the directories they live in.
-async fn engine() -> (Engine, Arc<dyn LogStream>, TestDirs) {
-    let dirs = TestDirs::open();
-    let logstream = open_log(&dirs.log);
-    let engine = EngineBuilder::new(Arc::clone(&logstream), open_storage(&dirs.storage))
-        .build()
-        .await
-        .expect("the engine builds");
-    (engine, logstream, dirs)
-}
-
-/// Wait until `count` Flows read back. A request answers once its write is durable, but the projection
-/// catches up a moment later, so what a caller waits on is still the state it produces.
-async fn flows_once_there_are(engine: &Engine, count: usize) -> Vec<Flow> {
-    for _ in 0..200 {
-        let flows = engine.list_flows().await.expect("the read succeeds");
-        if flows.len() == count {
-            return flows;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("the engine did not create {count} flows in time");
-}
-
-/// Wait until the named Flow reads back.
-async fn flow_once_there(engine: &Engine, name: &str) -> Flow {
-    for _ in 0..200 {
-        if let Some(flow) = engine.get_flow(name).await.expect("the read succeeds") {
-            return flow;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("the engine did not create the flow {name:?} in time");
-}
-
-/// Wait until the named Flow points at `latest_version`.
-async fn flow_once_at(engine: &Engine, name: &str, latest_version: u64) -> Flow {
-    for _ in 0..200 {
-        if let Some(flow) = engine.get_flow(name).await.expect("the read succeeds")
-            && flow.status.latest_version == latest_version
-        {
-            return flow;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("the engine did not move {name:?} to version {latest_version} in time");
-}
 
 #[tokio::test]
 async fn a_created_flow_is_readable_with_its_first_version() {
@@ -180,7 +134,7 @@ async fn creating_the_same_flow_twice_keeps_the_first_incarnation() {
         .create_flow("orders", INITIAL)
         .await
         .expect("the request is accepted");
-    let created = flow_once_there(&engine, "orders").await;
+    let created = flow_until(&engine, "orders").await;
 
     let error = engine
         .create_flow("orders", SECOND)
@@ -264,7 +218,7 @@ async fn publishing_appends_a_version_and_moves_the_pointer() {
         .create_flow("orders", INITIAL)
         .await
         .expect("the request is accepted");
-    flow_once_there(&engine, "orders").await;
+    flow_until(&engine, "orders").await;
 
     let second_publish = engine
         .publish_flow_version("orders", SECOND)
@@ -334,7 +288,7 @@ async fn versions_list_in_numeric_order() {
         .create_flow("orders", INITIAL)
         .await
         .expect("the request is accepted");
-    flow_once_there(&engine, "orders").await;
+    flow_until(&engine, "orders").await;
 
     for _ in 2..=11 {
         engine
@@ -422,7 +376,7 @@ async fn an_invalid_definition_is_refused_at_create_and_publish() {
         .create_flow("orders", INITIAL)
         .await
         .expect("the valid create is accepted");
-    flow_once_there(&engine, "orders").await;
+    flow_until(&engine, "orders").await;
 
     let error = engine
         .publish_flow_version("orders", invalid)
@@ -472,7 +426,7 @@ async fn a_restart_rebuilds_flows_and_versions_from_the_log() {
         .create_flow("orders", INITIAL)
         .await
         .expect("the request is accepted");
-    flow_once_there(&engine, "orders").await;
+    flow_until(&engine, "orders").await;
     engine
         .publish_flow_version("orders", SECOND)
         .await

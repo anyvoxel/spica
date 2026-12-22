@@ -137,6 +137,7 @@ impl TaskStateReconciler {
     ) -> Result<(), ExecutionError> {
         match &job.status.state {
             JobState::Pending | JobState::Running { .. } => {
+                // TODO：这里为什么要有一个 wait_until？
                 let Some(deadline) = activity.status.wait_until else {
                     debug!(activity = %activity.meta.key(), job = %job.meta.key(), "a task waits for a worker");
                     return Ok(());

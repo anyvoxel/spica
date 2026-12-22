@@ -150,6 +150,7 @@ impl Task for CreateExecution {
         let execution = Execution {
             meta: ObjectMeta::new(self.key.clone(), ctx.next_uid(), ctx.now()),
             spec: ExecutionSpec {
+                // TODO：应该给 meta 一个转换到 ObjectRef 的方法
                 flow_version: ObjectRef {
                     kind: ObjectKind::FlowVersion,
                     name: flow_version.meta.name.clone(),
@@ -243,6 +244,7 @@ impl Task for CancelExecution {
         let refusal = if execution.meta.deletion_timestamp.is_some() {
             Some(format!("the execution {} is being deleted", self.key))
         } else if execution.spec.stop.is_some() {
+            // TODO：stop 的时候应该在某个情况下是支持 cancel 的？
             Some(format!("the execution {} is already stopping", self.key))
         } else if !matches!(execution.status.state, ExecutionState::Running) {
             Some(format!(
@@ -319,6 +321,7 @@ impl Task for ExecutionReconciler {
 }
 
 impl ExecutionReconciler {
+    // TODO：open_root 这个名称太奇怪了
     /// Open the frame a running run has not got yet, or, when the run was already asked to stop, record the
     /// end that stop implies: there is no frame to hand it to, so the run is the whole subtree.
     ///
@@ -458,21 +461,8 @@ mod tests {
 
     use super::*;
 
-    use crate::runtime::SideEffects;
-    use crate::runtime::deps::Deps;
-    use crate::runtime::runnable_task::RunnableTask;
-    use crate::runtime::scheduler::Scheduler;
-    use crate::testing::{TestSeams, flow};
-    use spica_protocol::{Batch, Completion, Flow, FlowVersion, ObjectUid, Termination};
-
-    async fn stage(task: &dyn Task, deps: &Deps) -> (Batch, SideEffects) {
-        let mut ctx = ReconcileCtx::new(deps);
-        task.reconcile(&mut ctx)
-            .await
-            .expect("the reconcile succeeds");
-        let side_effects = ctx.take_side_effects();
-        (ctx.into_batch(), side_effects)
-    }
+    use crate::testing::{TestSeams, flow, handed_out, queue, stage_with_effects};
+    use spica_protocol::{Completion, Flow, FlowVersion, ObjectUid, Termination};
 
     /// A projection holding the rows a test starts from.
     async fn seeded(
@@ -610,20 +600,6 @@ mod tests {
         }
     }
 
-    /// An enqueuer over seams nothing here reaches through, plus the queue the work it raises lands in.
-    fn queue() -> (Enqueuer, async_channel::Receiver<RunnableTask>, TestSeams) {
-        let deps = TestSeams::open();
-        let (scheduler, runnable_tasks) = Scheduler::new(deps.deps(), deps.logstream());
-        (Enqueuer::new(scheduler), runnable_tasks, deps)
-    }
-
-    fn queued(runnable_tasks: &async_channel::Receiver<RunnableTask>) -> Option<ObjectKey> {
-        runnable_tasks
-            .try_recv()
-            .ok()
-            .map(|runnable| runnable.key().clone())
-    }
-
     /// §5.3 supplementary constraint 1: the task reads what is there and stages exactly one row — the
     /// Execution, pinned to the version the Flow names at the moment the create is decided, and carrying the
     /// input the caller started it with.
@@ -638,7 +614,7 @@ mod tests {
         .await;
         let (reply, mut answer) = Reply::channel();
 
-        let (batch, side_effects) = stage(
+        let (batch, side_effects) = stage_with_effects(
             &CreateExecution {
                 key: execution_key("run-1"),
                 flow: flow_name("orders"),
@@ -693,7 +669,7 @@ mod tests {
         )
         .await;
 
-        let (batch, _) = stage(&create("run-1", "orders", Some(1)), &deps).await;
+        let (batch, _) = stage_with_effects(&create("run-1", "orders", Some(1)), &deps).await;
 
         let Object::Execution(execution) = &batch.events()[0].object else {
             panic!("the entry carries the Execution");
@@ -717,7 +693,7 @@ mod tests {
         .await;
         let (reply, mut answer) = Reply::channel();
 
-        let (batch, side_effects) = stage(
+        let (batch, side_effects) = stage_with_effects(
             &CreateExecution {
                 key: execution_key("run-1"),
                 flow: flow_name("orders"),
@@ -745,7 +721,7 @@ mod tests {
         let deps = seeded(Vec::new(), Vec::new(), Vec::new(), Vec::new()).await;
         let (reply, mut answer) = Reply::channel();
 
-        let (batch, side_effects) = stage(
+        let (batch, side_effects) = stage_with_effects(
             &CreateExecution {
                 key: execution_key("run-1"),
                 flow: flow_name("ghost"),
@@ -776,7 +752,7 @@ mod tests {
         .await;
         let (reply, mut answer) = Reply::channel();
 
-        let (batch, side_effects) = stage(
+        let (batch, side_effects) = stage_with_effects(
             &CreateExecution {
                 key: execution_key("run-1"),
                 flow: flow_name("orders"),
@@ -810,7 +786,7 @@ mod tests {
         )
         .await;
 
-        let (batch, _) = stage(&reconcile("run-1"), &deps).await;
+        let (batch, _) = stage_with_effects(&reconcile("run-1"), &deps).await;
 
         let events = batch.events();
         assert_eq!(events.len(), 1, "opening the frame is one entry");
@@ -848,7 +824,7 @@ mod tests {
         )
         .await;
 
-        let (batch, _) = stage(&reconcile("run-1"), &deps).await;
+        let (batch, _) = stage_with_effects(&reconcile("run-1"), &deps).await;
 
         assert!(
             batch.events().is_empty(),
@@ -874,7 +850,7 @@ mod tests {
         )
         .await;
 
-        let (batch, _) = stage(&reconcile("run-1"), &deps).await;
+        let (batch, _) = stage_with_effects(&reconcile("run-1"), &deps).await;
 
         let events = batch.events();
         assert_eq!(events.len(), 1, "the run's outcome is one entry");
@@ -909,7 +885,7 @@ mod tests {
         )
         .await;
 
-        let (batch, _) = stage(&reconcile("run-1"), &deps).await;
+        let (batch, _) = stage_with_effects(&reconcile("run-1"), &deps).await;
 
         let Object::Execution(execution) = &batch.events()[0].object else {
             panic!("the entry carries the Execution");
@@ -939,7 +915,7 @@ mod tests {
         )
         .await;
 
-        let (batch, _) = stage(&reconcile("run-1"), &deps).await;
+        let (batch, _) = stage_with_effects(&reconcile("run-1"), &deps).await;
 
         let Object::Execution(execution) = &batch.events()[0].object else {
             panic!("the entry carries the Execution");
@@ -970,7 +946,7 @@ mod tests {
         )
         .await;
 
-        let (batch, _) = stage(&reconcile("run-1"), &deps).await;
+        let (batch, _) = stage_with_effects(&reconcile("run-1"), &deps).await;
 
         assert!(
             batch.events().is_empty(),
@@ -993,7 +969,7 @@ mod tests {
         )
         .await;
 
-        let (batch, _) = stage(&reconcile("run-1"), &deps).await;
+        let (batch, _) = stage_with_effects(&reconcile("run-1"), &deps).await;
 
         let events = batch.events();
         assert_eq!(
@@ -1036,7 +1012,7 @@ mod tests {
         )
         .await;
 
-        let (batch, _) = stage(&reconcile("run-1"), &deps).await;
+        let (batch, _) = stage_with_effects(&reconcile("run-1"), &deps).await;
 
         assert!(
             batch.events().is_empty(),
@@ -1063,14 +1039,14 @@ mod tests {
         )
         .await;
 
-        let (batch, _) = stage(&reconcile("run-1"), &deps).await;
+        let (batch, _) = stage_with_effects(&reconcile("run-1"), &deps).await;
 
         let Object::Execution(execution) = &batch.events()[0].object else {
             panic!("the entry carries the Execution");
         };
         assert_eq!(execution.status.state, ExecutionState::Cancelled);
 
-        let (batch, _) = stage(&reconcile("run-2"), &deps).await;
+        let (batch, _) = stage_with_effects(&reconcile("run-2"), &deps).await;
 
         let Object::Execution(execution) = &batch.events()[0].object else {
             panic!("the entry carries the Execution");
@@ -1099,7 +1075,7 @@ mod tests {
         )
         .await;
 
-        let (batch, _) = stage(&reconcile("run-1"), &deps).await;
+        let (batch, _) = stage_with_effects(&reconcile("run-1"), &deps).await;
 
         let events = batch.events();
         assert_eq!(events.len(), 2, "the frame's cause and the run's state");
@@ -1137,7 +1113,7 @@ mod tests {
         )
         .await;
 
-        let (batch, _) = stage(&reconcile("run-1"), &deps).await;
+        let (batch, _) = stage_with_effects(&reconcile("run-1"), &deps).await;
 
         let events = batch.events();
         assert_eq!(events.len(), 1, "marking the frame is one entry");
@@ -1169,7 +1145,7 @@ mod tests {
         )
         .await;
 
-        let (batch, _) = stage(&reconcile("run-1"), &deps).await;
+        let (batch, _) = stage_with_effects(&reconcile("run-1"), &deps).await;
 
         assert!(
             batch.events().is_empty(),
@@ -1192,7 +1168,7 @@ mod tests {
         )
         .await;
 
-        let (batch, _) = stage(&reconcile("run-1"), &deps).await;
+        let (batch, _) = stage_with_effects(&reconcile("run-1"), &deps).await;
 
         let events = batch.events();
         assert_eq!(events.len(), 1, "removing itself is one entry");
@@ -1215,7 +1191,7 @@ mod tests {
 
         ExecutionTaskDispatcher.changed(&Event::modified(run.clone()), &queue);
 
-        assert_eq!(queued(&runnable_tasks), Some(execution_key("run-1")));
+        assert_eq!(handed_out(&runnable_tasks), Some(execution_key("run-1")));
     }
 
     /// The run's own removal raises nothing: it can no longer be read, and it owns nothing that could be.
@@ -1227,7 +1203,7 @@ mod tests {
 
         ExecutionTaskDispatcher.changed(&Event::deleted(run), &queue);
 
-        assert!(queued(&runnable_tasks).is_none());
+        assert!(handed_out(&runnable_tasks).is_none());
     }
 
     /// A frame's change wakes the run that owns it, and a frame's removal does too — that event is how a
@@ -1240,13 +1216,13 @@ mod tests {
         let frame = fiber(&run);
 
         ExecutionTaskDispatcher.changed(&Event::modified(frame.clone()), &enqueuer);
-        assert_eq!(queued(&runnable_tasks), Some(execution_key("run-1")));
+        assert_eq!(handed_out(&runnable_tasks), Some(execution_key("run-1")));
 
         // The first job still holds the run, so the removal is asked of a scheduler that has nothing else
         // waiting on this object.
         let (second, second_jobs, _seams) = queue();
         ExecutionTaskDispatcher.changed(&Event::deleted(frame), &second);
-        assert_eq!(queued(&second_jobs), Some(execution_key("run-1")));
+        assert_eq!(handed_out(&second_jobs), Some(execution_key("run-1")));
     }
 
     /// A step's changes belong to the frame that activated it, so the run is not woken by them.
@@ -1310,7 +1286,7 @@ mod tests {
         ExecutionTaskDispatcher.changed(&Event::modified(activity), &queue);
 
         assert!(
-            queued(&runnable_tasks).is_none(),
+            handed_out(&runnable_tasks).is_none(),
             "the run does not own the step"
         );
     }
@@ -1324,7 +1300,7 @@ mod tests {
 
         ExecutionTaskDispatcher.changed(&Event::modified(run), &queue);
 
-        assert_eq!(queued(&runnable_tasks), Some(execution_key("run-1")));
+        assert_eq!(handed_out(&runnable_tasks), Some(execution_key("run-1")));
     }
 
     /// Deleting marks the run and answers with the marked row; the rows disappear later.
@@ -1340,7 +1316,7 @@ mod tests {
         .await;
         let (reply, mut answer) = Reply::channel();
 
-        let (batch, side_effects) = stage(
+        let (batch, side_effects) = stage_with_effects(
             &DeleteExecution {
                 key: execution_key("run-1"),
                 reply,
@@ -1372,7 +1348,7 @@ mod tests {
         .await;
         let (reply, mut answer) = Reply::channel();
 
-        let (batch, side_effects) = stage(
+        let (batch, side_effects) = stage_with_effects(
             &DeleteExecution {
                 key: execution_key("run-1"),
                 reply,
@@ -1394,7 +1370,7 @@ mod tests {
         let deps = seeded(Vec::new(), Vec::new(), Vec::new(), Vec::new()).await;
         let (reply, mut answer) = Reply::channel();
 
-        let (batch, side_effects) = stage(
+        let (batch, side_effects) = stage_with_effects(
             &DeleteExecution {
                 key: execution_key("ghost"),
                 reply,
@@ -1425,7 +1401,7 @@ mod tests {
         .await;
         let (reply, mut answer) = Reply::channel();
 
-        let (batch, side_effects) = stage(
+        let (batch, side_effects) = stage_with_effects(
             &CancelExecution {
                 key: execution_key("run-1"),
                 reply,
@@ -1457,7 +1433,7 @@ mod tests {
         let deps = seeded(Vec::new(), Vec::new(), Vec::new(), Vec::new()).await;
         let (reply, mut answer) = Reply::channel();
 
-        let (batch, side_effects) = stage(
+        let (batch, side_effects) = stage_with_effects(
             &CancelExecution {
                 key: execution_key("ghost"),
                 reply,
@@ -1488,7 +1464,7 @@ mod tests {
         .await;
         let (reply, mut answer) = Reply::channel();
 
-        let (batch, side_effects) = stage(
+        let (batch, side_effects) = stage_with_effects(
             &CancelExecution {
                 key: execution_key("run-1"),
                 reply,
@@ -1519,7 +1495,7 @@ mod tests {
         .await;
         let (reply, mut answer) = Reply::channel();
 
-        let (batch, side_effects) = stage(
+        let (batch, side_effects) = stage_with_effects(
             &CancelExecution {
                 key: execution_key("run-1"),
                 reply,
@@ -1550,7 +1526,7 @@ mod tests {
         .await;
         let (reply, mut answer) = Reply::channel();
 
-        let (batch, side_effects) = stage(
+        let (batch, side_effects) = stage_with_effects(
             &CancelExecution {
                 key: execution_key("run-1"),
                 reply,

@@ -139,6 +139,7 @@ impl MapStateReconciler {
         complete_failed_step(ctx, activity, error, cause)
     }
 
+    // TODO：这个函数的名称有点奇怪
     /// Translate the state's items into one child frame each, or complete the state at once when there are
     /// none. Each frame carries its item as its input and its index as its slot, so the item runs the
     /// processor like a run runs a definition and its result keeps its place.

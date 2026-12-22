@@ -116,6 +116,7 @@ impl FiberReconciler {
         };
         let activity_key = ObjectKey::from(&current);
         let Some(activity) = ctx.txn().get_activity(&activity_key).await? else {
+            // TODO：同上，这里为什么要 terminate fiber？
             return self
                 .terminate_fiber(
                     ctx,
@@ -127,6 +128,7 @@ impl FiberReconciler {
                 .await;
         };
         if activity.meta.uid != current.uid {
+            // TODO：为什么这里反而要 terminate fiber？
             return self
                 .terminate_fiber(
                     ctx,
@@ -263,6 +265,7 @@ impl FiberReconciler {
         Ok(())
     }
 
+    // TODO：这个函数的名称很奇怪，而且实现貌似有点问题
     /// Follow what a completed step recorded: its assignments join the frame's scope, then either the frame
     /// ends with the step's output or the step that runs next is activated.
     async fn complete_step(
@@ -525,26 +528,15 @@ mod tests {
 
     use super::*;
 
-    use crate::runtime::deps::Deps;
-    use crate::runtime::runnable_task::RunnableTask;
-    use crate::runtime::scheduler::Scheduler;
-    use crate::testing::TestSeams;
+    use crate::testing::{TestSeams, handed_out, queue, stage};
     use spica_protocol::{
-        ActivityState, Batch, Completion, Continuation, Execution, ExecutionSpec, ExecutionState,
+        ActivityState, Completion, Continuation, Execution, ExecutionSpec, ExecutionState,
         ExecutionStatus, FiberSpec, FiberStatus, FlowVersion, GeneratedSuffix, ObjectName,
         ObjectUid,
     };
 
     /// A Pass that ends the run.
     const PASS_END: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","End":true}}}"#;
-
-    async fn stage(task: &dyn Task, deps: &Deps) -> Batch {
-        let mut ctx = ReconcileCtx::new(deps);
-        task.reconcile(&mut ctx)
-            .await
-            .expect("the reconcile succeeds");
-        ctx.into_batch()
-    }
 
     fn name(value: &str) -> ObjectName {
         ObjectName::new(value).expect("the fixture name is valid")
@@ -753,20 +745,6 @@ mod tests {
         FiberReconciler {
             key: frame.meta.key(),
         }
-    }
-
-    /// An enqueuer over seams nothing here reaches through, plus the queue the work it raises lands in.
-    fn queue() -> (Enqueuer, async_channel::Receiver<RunnableTask>, TestSeams) {
-        let deps = TestSeams::open();
-        let (scheduler, runnable_tasks) = Scheduler::new(deps.deps(), deps.logstream());
-        (Enqueuer::new(scheduler), runnable_tasks, deps)
-    }
-
-    fn queued(runnable_tasks: &async_channel::Receiver<RunnableTask>) -> Option<ObjectKey> {
-        runnable_tasks
-            .try_recv()
-            .ok()
-            .map(|runnable| runnable.key().clone())
     }
 
     /// A frame that has not started activates its `StartAt` step, owned by this frame's incarnation and
@@ -1491,7 +1469,7 @@ mod tests {
 
         FiberTaskDispatcher.changed(&Event::modified(frame.clone()), &queue);
 
-        assert_eq!(queued(&runnable_tasks), Some(frame.meta.key()));
+        assert_eq!(handed_out(&runnable_tasks), Some(frame.meta.key()));
     }
 
     /// The frame's own removal raises nothing: it can no longer be read, and it owns nothing that could be.
@@ -1503,7 +1481,7 @@ mod tests {
 
         FiberTaskDispatcher.changed(&Event::deleted(fiber(&run)), &queue);
 
-        assert!(queued(&runnable_tasks).is_none());
+        assert!(handed_out(&runnable_tasks).is_none());
     }
 
     /// A step's change wakes the frame that owns it, and a step's removal does too — that event is how a
@@ -1523,13 +1501,13 @@ mod tests {
         );
 
         FiberTaskDispatcher.changed(&Event::modified(done.clone()), &enqueuer);
-        assert_eq!(queued(&runnable_tasks), Some(frame.meta.key()));
+        assert_eq!(handed_out(&runnable_tasks), Some(frame.meta.key()));
 
         // The first job still holds the frame, so the removal is asked of a scheduler that has nothing else
         // waiting on this object.
         let (second, second_jobs, _seams) = queue();
         FiberTaskDispatcher.changed(&Event::deleted(done), &second);
-        assert_eq!(queued(&second_jobs), Some(frame.meta.key()));
+        assert_eq!(handed_out(&second_jobs), Some(frame.meta.key()));
     }
 
     /// A child frame opened by a Map runs the state's `ItemProcessor`, and starts from its own item rather

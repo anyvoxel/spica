@@ -190,35 +190,10 @@ mod tests {
 
     use crate::runtime::Enqueuer;
     use crate::runtime::scheduler::Scheduler;
-    use crate::testing::{RaisesTasks, TestSeams, flow, flow_key};
-    use serde_json::json;
+    use crate::testing::{RaisesTasks, TestSeams, flow, flow_key, generated_job};
     use spica_logstream::LogStream;
-    use spica_protocol::{
-        Job, JobSpec, JobState, JobStatus, ObjectKey, ObjectKind, ObjectMeta, ObjectName,
-        ObjectUid, encode_batch,
-    };
+    use spica_protocol::encode_batch;
     use spica_storage::Storage;
-
-    fn generated_job(sequence: u64) -> Job {
-        let base = ObjectName::new("run-1").expect("the fixture name is valid");
-        Job {
-            meta: ObjectMeta::new(
-                ObjectKey::new(
-                    ObjectKind::Job,
-                    ObjectName::generated_sequence(base.base(), sequence),
-                ),
-                ObjectUid::from(9u128),
-                100,
-            ),
-            spec: JobSpec {
-                resource: "pool".to_string(),
-                arguments: json!({}),
-            },
-            status: JobStatus {
-                state: JobState::Pending,
-            },
-        }
-    }
 
     /// A controller over seams the test can watch, plus the queue its runnable tasks land in: raising work
     /// hands it to the pool, so what a restart raised is what turns up there.

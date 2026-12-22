@@ -3,17 +3,17 @@
 //! by holding a seam and tearing the runtime down while the held task is still parked — and then restart over
 //! the same directories.
 
-mod support;
-
 use std::path::Path;
 use std::time::Duration;
 
 use spica_engine::{
-    Activity, ActivityState, Execution, ExecutionError, ExecutionState, ObjectKey, ObjectKind,
-    ObjectName, StopCause,
+    ActivityState, ExecutionError, ExecutionState, ObjectKey, ObjectKind, ObjectName, StopCause,
 };
 
-use support::{ActivityLookup, Gate, Point, Server};
+use spica_testing as support;
+use spica_testing::{
+    ActivityLookup, Gate, Point, Server, activity_until, execution_until, flow_until,
+};
 
 /// The definition every run starts with: one Pass state that ends, which is the shortest run that still goes
 /// through an Activity and back.
@@ -34,69 +34,6 @@ fn version_key(flow: &str, version: u64) -> ObjectKey {
     )
 }
 
-/// Wait until the named Flow reads back at all: a request answers once its entry is durable, but the
-/// projection catches up a moment later.
-async fn flow_until(server: &Server, flow: &str) {
-    for _ in 0..200 {
-        if server
-            .engine
-            .get_flow(flow)
-            .await
-            .expect("the read succeeds")
-            .is_some()
-        {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("the engine did not create the flow {flow:?} in time");
-}
-
-/// Wait until the named Execution reads back in the state the test is looking for.
-async fn execution_until(
-    server: &Server,
-    execution: &str,
-    done: impl Fn(&Execution) -> bool,
-) -> Execution {
-    for _ in 0..500 {
-        if let Some(row) = server
-            .engine
-            .get_execution(execution)
-            .await
-            .expect("the read succeeds")
-            && done(&row)
-        {
-            return row;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("the engine did not move the execution {execution:?} to the expected state in time");
-}
-
-/// Wait until the named Activity reads back in the state a deletion test is looking for.
-async fn activity_until(
-    server: &Server,
-    execution: &str,
-    state: &str,
-    done: impl Fn(&Activity) -> bool,
-) {
-    for _ in 0..500 {
-        if let Some(row) = server
-            .engine
-            .activity(execution, state)
-            .await
-            .expect("the read succeeds")
-            && done(&row)
-        {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!(
-        "the engine did not move the activity {execution}.{state} to the expected state in time"
-    );
-}
-
 /// A run driven to completion, the state the deletion tests start from.
 async fn completed_run(server: &Server, flow: &str, run: &str) {
     server
@@ -104,7 +41,7 @@ async fn completed_run(server: &Server, flow: &str, run: &str) {
         .create_execution(run, flow, None, None)
         .await
         .expect("the run is created");
-    execution_until(server, run, |row| {
+    execution_until(&server.engine, run, |row| {
         matches!(row.status.state, ExecutionState::Completed(_))
     })
     .await;
@@ -175,7 +112,7 @@ fn a_run_whose_creation_was_applied_before_the_crash_finishes_after_a_restart() 
             .create_flow("orders", DEFINITION)
             .await
             .expect("the flow is created");
-        flow_until(&server, "orders").await;
+        flow_until(&server.engine, "orders").await;
 
         server
             .gate
@@ -188,7 +125,7 @@ fn a_run_whose_creation_was_applied_before_the_crash_finishes_after_a_restart() 
         let hit = watcher.next().await;
 
         assert_eq!(hit.point(), Point::AfterApply);
-        execution_until(&server, "run-1", |run| {
+        execution_until(&server.engine, "run-1", |run| {
             run.status.state == ExecutionState::Running
         })
         .await;
@@ -206,7 +143,7 @@ fn a_run_whose_creation_was_applied_before_the_crash_finishes_after_a_restart() 
     let runtime = support::runtime();
     runtime.block_on(async {
         let (server, _watcher) = support::start(log.path(), storage.path()).await;
-        execution_until(&server, "run-1", |run| {
+        execution_until(&server.engine, "run-1", |run| {
             matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
@@ -243,7 +180,7 @@ fn a_run_whose_completion_was_never_appended_finishes_after_a_restart() {
             .create_flow("orders", DEFINITION)
             .await
             .expect("the flow is created");
-        flow_until(&server, "orders").await;
+        flow_until(&server.engine, "orders").await;
 
         // The first batch naming the Activity creates it; the second is its completion.
         server
@@ -269,7 +206,7 @@ fn a_run_whose_completion_was_never_appended_finishes_after_a_restart() {
             .expect("the read succeeds")
             .expect("the activity is there");
         assert_eq!(activity.status.state, ActivityState::Running);
-        execution_until(&server, "run-1", |run| {
+        execution_until(&server.engine, "run-1", |run| {
             run.status.state == ExecutionState::Running
         })
         .await;
@@ -282,7 +219,7 @@ fn a_run_whose_completion_was_never_appended_finishes_after_a_restart() {
     let runtime = support::runtime();
     runtime.block_on(async {
         let (server, _watcher) = support::start(log.path(), storage.path()).await;
-        execution_until(&server, "run-1", |run| {
+        execution_until(&server.engine, "run-1", |run| {
             matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
@@ -309,7 +246,7 @@ fn a_run_whose_completion_was_applied_before_the_crash_finishes_after_a_restart(
             .create_flow("orders", DEFINITION)
             .await
             .expect("the flow is created");
-        flow_until(&server, "orders").await;
+        flow_until(&server.engine, "orders").await;
 
         server
             .gate
@@ -337,7 +274,7 @@ fn a_run_whose_completion_was_applied_before_the_crash_finishes_after_a_restart(
             activity.status.state,
             ActivityState::Completed { .. }
         ));
-        execution_until(&server, "run-1", |run| {
+        execution_until(&server.engine, "run-1", |run| {
             run.status.state == ExecutionState::Running
         })
         .await;
@@ -350,7 +287,7 @@ fn a_run_whose_completion_was_applied_before_the_crash_finishes_after_a_restart(
     let runtime = support::runtime();
     runtime.block_on(async {
         let (server, _watcher) = support::start(log.path(), storage.path()).await;
-        execution_until(&server, "run-1", |run| {
+        execution_until(&server.engine, "run-1", |run| {
             matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
@@ -377,13 +314,13 @@ fn a_deletion_whose_mark_was_applied_before_the_crash_completes_after_a_restart(
             .create_flow("orders", DEFINITION)
             .await
             .expect("the flow is created");
-        flow_until(&server, "orders").await;
+        flow_until(&server.engine, "orders").await;
         server
             .engine
             .create_execution("run-1", "orders", None, None)
             .await
             .expect("the run is created");
-        execution_until(&server, "run-1", |run| {
+        execution_until(&server.engine, "run-1", |run| {
             matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
@@ -399,7 +336,7 @@ fn a_deletion_whose_mark_was_applied_before_the_crash_completes_after_a_restart(
         let hit = watcher.next().await;
 
         assert_eq!(hit.point(), Point::AfterApply);
-        execution_until(&server, "run-1", |run| {
+        execution_until(&server.engine, "run-1", |run| {
             run.meta.deletion_timestamp.is_some()
         })
         .await;
@@ -436,7 +373,7 @@ fn a_create_whose_answer_was_lost_is_refused_when_retried() {
             .create_flow("orders", DEFINITION)
             .await
             .expect("the flow is created");
-        flow_until(&server, "orders").await;
+        flow_until(&server.engine, "orders").await;
 
         // The command parks inside the append, so its reply is never flushed: exactly what a caller sees when
         // the process dies before it answers.
@@ -465,7 +402,7 @@ fn a_create_whose_answer_was_lost_is_refused_when_retried() {
     let runtime = support::runtime();
     runtime.block_on(async {
         let (server, _watcher) = support::start(log.path(), storage.path()).await;
-        execution_until(&server, "run-1", |run| {
+        execution_until(&server.engine, "run-1", |run| {
             matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
@@ -502,7 +439,7 @@ fn a_publish_whose_answer_was_lost_adds_another_version_when_retried() {
             .create_flow("orders", DEFINITION)
             .await
             .expect("the flow is created");
-        flow_until(&server, "orders").await;
+        flow_until(&server.engine, "orders").await;
 
         server
             .gate
@@ -568,13 +505,13 @@ fn a_lost_projection_is_rebuilt_from_the_log() {
             .create_flow("orders", DEFINITION)
             .await
             .expect("the flow is created");
-        flow_until(&server, "orders").await;
+        flow_until(&server.engine, "orders").await;
         server
             .engine
             .create_execution("run-1", "orders", None, None)
             .await
             .expect("the run is created");
-        execution_until(&server, "run-1", |run| {
+        execution_until(&server.engine, "run-1", |run| {
             matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
@@ -587,7 +524,7 @@ fn a_lost_projection_is_rebuilt_from_the_log() {
     let runtime = support::runtime();
     runtime.block_on(async {
         let (server, _watcher) = support::start(log.path(), empty.path()).await;
-        execution_until(&server, "run-1", |run| {
+        execution_until(&server.engine, "run-1", |run| {
             matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
@@ -635,13 +572,13 @@ fn a_partially_lost_projection_is_rebuilt_by_replaying_from_the_start() {
             .create_flow("orders", DEFINITION)
             .await
             .expect("the flow is created");
-        flow_until(&server, "orders").await;
+        flow_until(&server.engine, "orders").await;
         server
             .engine
             .create_execution("run-1", "orders", None, None)
             .await
             .expect("the run is created");
-        execution_until(&server, "run-1", |run| {
+        execution_until(&server.engine, "run-1", |run| {
             matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
@@ -655,7 +592,7 @@ fn a_partially_lost_projection_is_rebuilt_by_replaying_from_the_start() {
     let runtime = support::runtime();
     runtime.block_on(async {
         let (server, _watcher) = support::start(log.path(), storage.path()).await;
-        execution_until(&server, "run-1", |run| {
+        execution_until(&server.engine, "run-1", |run| {
             matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
@@ -692,7 +629,7 @@ fn a_run_whose_activity_creation_was_never_appended_finishes_after_a_restart() {
             .create_flow("orders", DEFINITION)
             .await
             .expect("the flow is created");
-        flow_until(&server, "orders").await;
+        flow_until(&server.engine, "orders").await;
 
         server
             .gate
@@ -728,7 +665,7 @@ fn a_run_whose_activity_creation_was_never_appended_finishes_after_a_restart() {
     let runtime = support::runtime();
     runtime.block_on(async {
         let (server, _watcher) = support::start(log.path(), storage.path()).await;
-        execution_until(&server, "run-1", |run| {
+        execution_until(&server.engine, "run-1", |run| {
             matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
@@ -755,7 +692,7 @@ fn a_run_whose_activity_creation_was_appended_but_never_applied_finishes_after_a
             .create_flow("orders", DEFINITION)
             .await
             .expect("the flow is created");
-        flow_until(&server, "orders").await;
+        flow_until(&server.engine, "orders").await;
 
         server
             .gate
@@ -783,7 +720,7 @@ fn a_run_whose_activity_creation_was_appended_but_never_applied_finishes_after_a
     let runtime = support::runtime();
     runtime.block_on(async {
         let (server, _watcher) = support::start(log.path(), storage.path()).await;
-        execution_until(&server, "run-1", |run| {
+        execution_until(&server.engine, "run-1", |run| {
             matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
@@ -820,7 +757,7 @@ fn a_run_whose_activity_creation_was_applied_before_the_crash_finishes_after_a_r
             .create_flow("orders", DEFINITION)
             .await
             .expect("the flow is created");
-        flow_until(&server, "orders").await;
+        flow_until(&server.engine, "orders").await;
 
         server
             .gate
@@ -833,7 +770,7 @@ fn a_run_whose_activity_creation_was_applied_before_the_crash_finishes_after_a_r
         let hit = watcher.next().await;
 
         assert_eq!(hit.point(), Point::AfterApply);
-        activity_until(&server, "run-1", "Init", |activity| {
+        activity_until(&server.engine, "run-1", "Init", |activity| {
             activity.status.state == ActivityState::Running
         })
         .await;
@@ -847,7 +784,7 @@ fn a_run_whose_activity_creation_was_applied_before_the_crash_finishes_after_a_r
     let runtime = support::runtime();
     runtime.block_on(async {
         let (server, _watcher) = support::start(log.path(), storage.path()).await;
-        execution_until(&server, "run-1", |run| {
+        execution_until(&server.engine, "run-1", |run| {
             matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
@@ -881,7 +818,7 @@ fn a_run_that_was_completed_before_the_crash_is_not_advanced_again() {
             .create_flow("orders", DEFINITION)
             .await
             .expect("the flow is created");
-        flow_until(&server, "orders").await;
+        flow_until(&server.engine, "orders").await;
 
         // The run's second appearance on the log is its completion: the first is its creation.
         server
@@ -896,7 +833,7 @@ fn a_run_that_was_completed_before_the_crash_is_not_advanced_again() {
 
         assert_eq!(hit.point(), Point::AfterApply);
         assert_eq!(hit.position(), 9);
-        execution_until(&server, "run-1", |run| {
+        execution_until(&server.engine, "run-1", |run| {
             matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
@@ -909,7 +846,7 @@ fn a_run_that_was_completed_before_the_crash_is_not_advanced_again() {
     let runtime = support::runtime();
     runtime.block_on(async {
         let (server, _watcher) = support::start(log.path(), storage.path()).await;
-        execution_until(&server, "run-1", |run| {
+        execution_until(&server.engine, "run-1", |run| {
             matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
@@ -995,7 +932,7 @@ fn a_delete_whose_answer_was_lost_is_refused_when_retried() {
             .create_flow("orders", DEFINITION)
             .await
             .expect("the flow is created");
-        flow_until(&server, "orders").await;
+        flow_until(&server.engine, "orders").await;
         completed_run(&server, "orders", "run-1").await;
 
         server
@@ -1073,7 +1010,7 @@ fn a_deletion_whose_activity_was_removed_before_the_crash_completes_after_a_rest
             .create_flow("orders", DEFINITION)
             .await
             .expect("the flow is created");
-        flow_until(&server, "orders").await;
+        flow_until(&server.engine, "orders").await;
         completed_run(&server, "orders", "run-1").await;
 
         // The Activity appears twice in the deletion: its mark, then its removal.
@@ -1099,7 +1036,7 @@ fn a_deletion_whose_activity_was_removed_before_the_crash_completes_after_a_rest
             "the Activity is removed in the projection"
         );
         assert!(
-            execution_until(&server, "run-1", |run| {
+            execution_until(&server.engine, "run-1", |run| {
                 run.meta.deletion_timestamp.is_some()
             })
             .await
@@ -1141,7 +1078,7 @@ fn a_deletion_of_a_running_run_finishes_after_a_restart() {
             .create_flow("orders", DEFINITION)
             .await
             .expect("the flow is created");
-        flow_until(&server, "orders").await;
+        flow_until(&server.engine, "orders").await;
 
         // Hold the Activity's completion: the run stays Running and its job keeps the Activity occupied.
         server
@@ -1163,7 +1100,7 @@ fn a_deletion_of_a_running_run_finishes_after_a_restart() {
             .expect("the deletion is requested");
         // The run's frame marks the Activity, but the Activity's own job cannot remove it while the completion
         // is held, so every mark is durable and nothing has been removed.
-        activity_until(&server, "run-1", "Init", |activity| {
+        activity_until(&server.engine, "run-1", "Init", |activity| {
             activity.meta.deletion_timestamp.is_some()
         })
         .await;
@@ -1206,7 +1143,7 @@ fn a_crash_during_recovery_resumes_the_replay() {
             .create_flow("orders", DEFINITION)
             .await
             .expect("the flow is created");
-        flow_until(&server, "orders").await;
+        flow_until(&server.engine, "orders").await;
 
         server
             .gate
@@ -1249,7 +1186,7 @@ fn a_crash_during_recovery_resumes_the_replay() {
     let runtime = support::runtime();
     runtime.block_on(async {
         let (server, _watcher) = support::start(log.path(), storage.path()).await;
-        execution_until(&server, "run-1", |run| {
+        execution_until(&server.engine, "run-1", |run| {
             matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
@@ -1277,7 +1214,7 @@ fn a_restart_recovers_every_run_and_survives_being_recovered_again() {
                 .create_flow(flow, DEFINITION)
                 .await
                 .expect("the flow is created");
-            flow_until(&server, flow).await;
+            flow_until(&server.engine, flow).await;
         }
         for (flow, run) in [
             ("orders-a", "run-a"),
@@ -1295,7 +1232,7 @@ fn a_restart_recovers_every_run_and_survives_being_recovered_again() {
     let server = runtime.block_on(async {
         let (server, _watcher) = support::start(log.path(), storage.path()).await;
         for run in ["run-a", "run-b", "run-c"] {
-            execution_until(&server, run, |row| {
+            execution_until(&server.engine, run, |row| {
                 matches!(row.status.state, ExecutionState::Completed(_))
             })
             .await;
@@ -1313,7 +1250,7 @@ fn a_restart_recovers_every_run_and_survives_being_recovered_again() {
     runtime.block_on(async {
         let (server, _watcher) = support::start(log.path(), storage.path()).await;
         for run in ["run-a", "run-b", "run-c"] {
-            execution_until(&server, run, |row| {
+            execution_until(&server.engine, run, |row| {
                 matches!(row.status.state, ExecutionState::Completed(_))
             })
             .await;
@@ -1364,7 +1301,7 @@ fn a_failed_commit_exits_the_process_and_a_restart_continues() {
     let runtime = support::runtime();
     runtime.block_on(async {
         let (server, _watcher) = support::start(log.path(), storage.path()).await;
-        execution_until(&server, "run-1", |run| {
+        execution_until(&server.engine, "run-1", |run| {
             matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
@@ -1397,7 +1334,7 @@ fn failed_commit_child() {
             .create_flow("orders", DEFINITION)
             .await
             .expect("the flow is created");
-        flow_until(&server, "orders").await;
+        flow_until(&server.engine, "orders").await;
         server
             .engine
             .create_execution("run-1", "orders", None, None)
@@ -1425,7 +1362,7 @@ fn a_cancel_whose_mark_was_applied_before_the_crash_ends_the_run_after_a_restart
             .create_flow("orders", DEFINITION)
             .await
             .expect("the flow is created");
-        flow_until(&server, "orders").await;
+        flow_until(&server.engine, "orders").await;
 
         // Hold the Activity's completion so the run and its child are both still Running when the cancel
         // arrives: a cancel with nothing to stop would end the run before the crash could matter.
@@ -1451,7 +1388,7 @@ fn a_cancel_whose_mark_was_applied_before_the_crash_ends_the_run_after_a_restart
         let mark = watcher.next().await;
         assert_eq!(mark.point(), Point::AfterApply);
         assert_eq!(mark.position(), 7);
-        let row = execution_until(&server, "run-1", |run| run.spec.stop.is_some()).await;
+        let row = execution_until(&server.engine, "run-1", |run| run.spec.stop.is_some()).await;
         assert_eq!(
             row.status.state,
             ExecutionState::Running,
@@ -1467,7 +1404,7 @@ fn a_cancel_whose_mark_was_applied_before_the_crash_ends_the_run_after_a_restart
     let runtime = support::runtime();
     runtime.block_on(async {
         let (server, _watcher) = support::start(log.path(), storage.path()).await;
-        execution_until(&server, "run-1", |run| {
+        execution_until(&server.engine, "run-1", |run| {
             run.status.state == ExecutionState::Cancelled
         })
         .await;
@@ -1510,7 +1447,7 @@ fn a_cancel_whose_mark_was_never_appended_is_lost_with_the_crash() {
             .create_flow("orders", DEFINITION)
             .await
             .expect("the flow is created");
-        flow_until(&server, "orders").await;
+        flow_until(&server.engine, "orders").await;
 
         server
             .gate
@@ -1548,7 +1485,7 @@ fn a_cancel_whose_mark_was_never_appended_is_lost_with_the_crash() {
     let runtime = support::runtime();
     runtime.block_on(async {
         let (server, _watcher) = support::start(log.path(), storage.path()).await;
-        execution_until(&server, "run-1", |run| {
+        execution_until(&server.engine, "run-1", |run| {
             matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
@@ -1590,7 +1527,7 @@ fn a_cancel_whose_mark_was_appended_but_never_applied_ends_the_run_after_a_resta
             .create_flow("orders", DEFINITION)
             .await
             .expect("the flow is created");
-        flow_until(&server, "orders").await;
+        flow_until(&server.engine, "orders").await;
 
         server
             .gate
@@ -1649,7 +1586,7 @@ fn a_cancel_whose_mark_was_appended_but_never_applied_ends_the_run_after_a_resta
             "the retry is refused instead of appending a second mark: {error:?}"
         );
 
-        execution_until(&server, "run-1", |run| {
+        execution_until(&server.engine, "run-1", |run| {
             run.status.state == ExecutionState::Cancelled
         })
         .await;
@@ -1679,7 +1616,7 @@ fn a_cancel_whose_mark_reached_its_activity_before_the_crash_ends_the_run_after_
             .create_flow("orders", DEFINITION)
             .await
             .expect("the flow is created");
-        flow_until(&server, "orders").await;
+        flow_until(&server.engine, "orders").await;
 
         server
             .gate
@@ -1741,7 +1678,7 @@ fn a_cancel_whose_mark_reached_its_activity_before_the_crash_ends_the_run_after_
     let runtime = support::runtime();
     runtime.block_on(async {
         let (server, _watcher) = support::start(log.path(), storage.path()).await;
-        execution_until(&server, "run-1", |run| {
+        execution_until(&server.engine, "run-1", |run| {
             run.status.state == ExecutionState::Cancelled
         })
         .await;

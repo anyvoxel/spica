@@ -61,6 +61,7 @@ pub enum Request {
         reply: Reply<Execution>,
     },
 
+    // TODO：内部 Request，应该重新命名
     /// A waiting Activity's deadline has passed; the timer asks for it to be reconciled again. The timer is
     /// the only sender, so there is no caller to answer.
     WakeActivity { activity: ObjectKey },
@@ -94,15 +95,18 @@ pub enum Request {
         reply: Reply<Job>,
     },
 
+    // TODO：内部 Reqeust，应该重新命名
     /// A claimed Job's lease has run out; the timer asks for it to be reconciled again so the job can be
     /// released back to `Pending`. The timer is the only sender, so there is no caller to answer.
     WakeJob { job: ObjectKey },
 
+    // TODO：删除这个 Request
     /// A frame or step asks for the object at `key` to stop. The intent is not durable by itself: the object's
     /// own reconciler records the stop, so a crash before it does is replayed by the parent looking again and
     /// asking again.
     StopObject { key: ObjectKey, cause: StopCause },
 
+    // TODO：删除这个 Request
     /// A parent asks for the object at `key` to be deleted. Like [`StopObject`](Request::StopObject), the
     /// mark is written by the object's own reconciler, from an intent the parent re-derives on every look.
     DeleteObject { key: ObjectKey },

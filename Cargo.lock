@@ -1111,6 +1111,7 @@ dependencies = [
  "spica-protocol",
  "spica-storage",
  "spica-storage-rocksdb",
+ "spica-testing",
  "spica-timer",
  "tempfile",
  "tokio",
@@ -1186,6 +1187,22 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "spica-testing"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "rocksdb",
+ "spica-engine",
+ "spica-logstream",
+ "spica-logstream-rocksdb",
+ "spica-protocol",
+ "spica-storage",
+ "spica-storage-rocksdb",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

@@ -110,6 +110,7 @@ fn evaluate_expression(
     Ok(Value::from(&result))
 }
 
+// TODO：这个看起来应该是 asl 中的一个领域知识，不应该直接放在这里？
 /// Whether a string is entirely a JSONata expression. This is the whole grammar ASL gives the wrapper,
 /// so the crate carries its own copy: it is not worth a dependency on the state model that also spells
 /// the same rule.

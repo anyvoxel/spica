@@ -184,7 +184,7 @@ impl State {
 mod tests {
     use async_channel::Receiver;
 
-    use crate::testing::{NoopTask, TestSeams, flow_key};
+    use crate::testing::{NoopTask, TestSeams, flow_key, handed_out};
 
     use super::*;
 
@@ -198,14 +198,6 @@ mod tests {
         let seams = TestSeams::open();
         let (scheduler, runnable_tasks) = Scheduler::new(seams.deps(), seams.logstream());
         (scheduler, runnable_tasks, seams)
-    }
-
-    /// What the scheduler handed out, by the object its runnable task runs for.
-    fn handed_out(runnable_tasks: &Receiver<RunnableTask>) -> Option<ObjectKey> {
-        runnable_tasks
-            .try_recv()
-            .ok()
-            .map(|runnable| runnable.key().clone())
     }
 
     /// §5.3's exclusion rule: a task whose object is occupied must wait, even at the head of the queue
