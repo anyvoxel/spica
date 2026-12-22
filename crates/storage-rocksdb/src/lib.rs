@@ -13,7 +13,7 @@ use tracing::debug;
 
 use spica_protocol::{
     Activity, Batch, Event, Execution, ExecutionError, Fiber, Flow, FlowVersion, Job, ObjectKey,
-    ObjectMeta,
+    ObjectKindMarker, ObjectMeta,
 };
 use spica_storage::{Storage, Txn};
 
@@ -331,7 +331,11 @@ impl RocksDbTxn {
     /// Deletion is sticky: a parent marks the Activity it owns through the parent's transaction, so an update
     /// computed before that mark must not clear it. The uid guard cannot catch this — both writes name the
     /// same incarnation.
-    fn keep_deletion_timestamp(&self, meta: &mut ObjectMeta, committed: Option<i64>) {
+    fn keep_deletion_timestamp<K: ObjectKindMarker>(
+        &self,
+        meta: &mut ObjectMeta<K>,
+        committed: Option<i64>,
+    ) {
         if committed.is_some() {
             meta.deletion_timestamp = committed;
         }
@@ -733,9 +737,9 @@ mod tests {
     use serde_json::{Map, json};
 
     use spica_protocol::{
-        ActivitySpec, ActivityState, ActivityStatus, ExecutionSpec, ExecutionState,
-        ExecutionStatus, JobClaim, JobSpec, JobState, JobStatus, ObjectKind, ObjectName, ObjectRef,
-        ObjectUid,
+        ActivityKind, ActivitySpec, ActivityState, ActivityStatus, ExecutionKind, ExecutionSpec,
+        ExecutionState, ExecutionStatus, FiberKind, FlowVersionKind, JobClaim, JobKind, JobSpec,
+        JobState, JobStatus, NoOwner, ObjectKind, ObjectName, ObjectRef, ObjectUid,
     };
 
     fn key(name: &str) -> ObjectKey {
@@ -747,13 +751,17 @@ mod tests {
 
     fn execution(name: &str, uid: u64) -> Execution {
         Execution {
-            meta: ObjectMeta::new(key(name), ObjectUid::from(u128::from(uid)), 100),
+            meta: ObjectMeta::<ExecutionKind>::new(
+                ObjectName::new(name).expect("the fixture name is valid"),
+                ObjectUid::from(u128::from(uid)),
+                100,
+                NoOwner::new(),
+            ),
             spec: ExecutionSpec {
-                flow_version: ObjectRef {
-                    kind: ObjectKind::FlowVersion,
-                    name: ObjectName::new("f").expect("the fixture name is valid"),
-                    uid: ObjectUid::from(2u128),
-                },
+                flow_version: ObjectRef::<FlowVersionKind>::new(
+                    ObjectName::new("f").expect("the fixture name is valid"),
+                    ObjectUid::from(2u128),
+                ),
                 input: json!({}),
                 stop: None,
             },
@@ -782,20 +790,14 @@ mod tests {
 
     fn activity(execution: &Execution, state: &str) -> Activity {
         let uid = ObjectUid::from(100u128);
+        let fiber = ObjectRef::<FiberKind>::new(execution.meta.name.clone(), execution.meta.uid);
         Activity {
-            meta: ObjectMeta::new(
-                ObjectKey::new(
-                    ObjectKind::Activity,
-                    ObjectName::generated_sequence(execution.meta.name.base(), 7),
-                ),
+            meta: ObjectMeta::<ActivityKind>::new(
+                ObjectName::generated_sequence(execution.meta.name.base(), 7),
                 uid,
                 100,
-            )
-            .with_owner(ObjectRef {
-                kind: ObjectKind::Execution,
-                name: execution.meta.name.clone(),
-                uid: execution.meta.uid,
-            }),
+                fiber,
+            ),
             spec: ActivitySpec {
                 state: spica_asl::StatePath::root().state(state),
                 definition: Box::new(compiled_state(state)),
@@ -832,18 +834,12 @@ mod tests {
     }
 
     fn job(uid: u64) -> Job {
+        let execution = ObjectName::new("run-1").expect("the fixture name is valid");
+        let name = ObjectName::generated_sequence(execution.base(), uid);
+        let activity =
+            ObjectRef::<ActivityKind>::new(name.clone(), ObjectUid::from(u128::from(uid)));
         Job {
-            meta: ObjectMeta::new(
-                {
-                    let execution = ObjectName::new("run-1").expect("the fixture name is valid");
-                    ObjectKey::new(
-                        ObjectKind::Job,
-                        ObjectName::generated_sequence(execution.base(), uid),
-                    )
-                },
-                ObjectUid::from(u128::from(uid)),
-                100,
-            ),
+            meta: ObjectMeta::<JobKind>::new(name, ObjectUid::from(u128::from(uid)), 100, activity),
             spec: JobSpec {
                 resource: "pool".to_string(),
                 arguments: json!({}),

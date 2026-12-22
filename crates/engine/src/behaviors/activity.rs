@@ -2,8 +2,8 @@ use async_trait::async_trait;
 use tracing::{debug, info};
 
 use spica_protocol::{
-    Activity, ActivityState, ChangeKind, Event, Fiber, Job, Object, ObjectKey, ObjectKind,
-    ObjectRef, StopCause, Termination,
+    Activity, ActivityState, ChangeKind, Event, Fiber, FiberOwner, Job, Object, ObjectKey,
+    StopCause, Termination,
 };
 
 use super::machine::{self, MachineError};
@@ -36,9 +36,7 @@ impl TaskDispatcher for ActivityTaskDispatcher {
             // A step owns no frame's progress, but the frames it opened — one per Map item — are what it
             // aggregates, and their removal is what tells a marked step its last child is gone.
             Object::Fiber(fiber) => {
-                if let Some(owner) = &fiber.meta.owner
-                    && owner.kind == ObjectKind::Activity
-                {
+                if let FiberOwner::Activity(owner) = &fiber.meta.owner {
                     queue.enqueue(Box::new(ActivityReconciler {
                         key: ObjectKey::from(owner),
                     }));
@@ -48,13 +46,9 @@ impl TaskDispatcher for ActivityTaskDispatcher {
             // A step that handed work to a worker reads the Job's outcome from there, so the Job's changes
             // are what wake it — a settlement, a release, and its removal alike.
             Object::Job(job) => {
-                if let Some(owner) = &job.meta.owner
-                    && owner.kind == ObjectKind::Activity
-                {
-                    queue.enqueue(Box::new(ActivityReconciler {
-                        key: ObjectKey::from(owner),
-                    }));
-                }
+                queue.enqueue(Box::new(ActivityReconciler {
+                    key: ObjectKey::from(&job.meta.owner),
+                }));
             }
         }
     }
@@ -115,26 +109,7 @@ impl Task for ActivityReconciler {
         if activity.status.state != ActivityState::Running {
             return Ok(());
         }
-        let Some(owner) = activity.meta.owner.clone() else {
-            return states::terminate_inconsistent(
-                ctx,
-                activity,
-                "the activity names no fiber".to_string(),
-            )
-            .await;
-        };
-        // TODO：这个应该放在类型的限制中
-        if owner.kind != ObjectKind::Fiber {
-            return states::terminate_inconsistent(
-                ctx,
-                activity,
-                format!(
-                    "the activity is owned by a {}, but an activity belongs to a fiber",
-                    owner.kind
-                ),
-            )
-            .await;
-        }
+        let owner = activity.meta.owner.clone();
         let fiber_key = ObjectKey::from(&owner);
         let Some(fiber) = ctx.txn().get_fiber(&fiber_key).await? else {
             return states::terminate_inconsistent(
@@ -144,7 +119,7 @@ impl Task for ActivityReconciler {
             )
             .await;
         };
-        if fiber.meta.uid != owner.uid {
+        if fiber.meta.uid != owner.uid() {
             return states::terminate_inconsistent(
                 ctx,
                 activity,
@@ -347,17 +322,15 @@ pub(super) async fn owned_fibers(
     ctx: &mut ReconcileCtx,
     activity: &Activity,
 ) -> Result<Vec<Fiber>, ExecutionError> {
-    let owner = ObjectRef {
-        kind: ObjectKind::Activity,
-        name: activity.meta.name.clone(),
-        uid: activity.meta.uid,
-    };
+    let owner = activity.meta.reference();
     Ok(ctx
         .txn()
         .list_fibers()
         .await?
         .into_iter()
-        .filter(|fiber| fiber.meta.owner.as_ref() == Some(&owner))
+        .filter(
+            |fiber| matches!(&fiber.meta.owner, FiberOwner::Activity(parent) if parent == &owner),
+        )
         .collect())
 }
 
@@ -367,17 +340,13 @@ pub(super) async fn owned_jobs(
     ctx: &mut ReconcileCtx,
     activity: &Activity,
 ) -> Result<Vec<Job>, ExecutionError> {
-    let owner = ObjectRef {
-        kind: ObjectKind::Activity,
-        name: activity.meta.name.clone(),
-        uid: activity.meta.uid,
-    };
+    let owner = activity.meta.reference();
     Ok(ctx
         .txn()
         .list_jobs()
         .await?
         .into_iter()
-        .filter(|job| job.meta.owner.as_ref() == Some(&owner))
+        .filter(|job| job.meta.owner == owner)
         .collect())
 }
 
@@ -394,10 +363,11 @@ mod tests {
     use crate::request::Request;
     use crate::testing::{FixedClock, TestSeams, handed_out, queue, stage, stage_with_effects};
     use spica_protocol::{
-        Activity, ActivitySpec, ActivityState, ActivityStatus, ChangeKind, Completion,
-        Continuation, Ending, Execution, ExecutionSpec, ExecutionState, ExecutionStatus, Fiber,
-        FiberSpec, FiberStatus, FlowVersion, GeneratedSuffix, Job, JobSpec, JobState, JobStatus,
-        ObjectKind, ObjectMeta, ObjectName, ObjectRef, ObjectUid, Termination, TerminationCode,
+        Activity, ActivityKind, ActivitySpec, ActivityState, ActivityStatus, ChangeKind,
+        Completion, Continuation, Ending, Execution, ExecutionKind, ExecutionSpec, ExecutionState,
+        ExecutionStatus, Fiber, FiberKind, FiberOwner, FiberSpec, FiberStatus, FlowKind,
+        FlowVersion, FlowVersionKind, GeneratedSuffix, Job, JobKind, JobSpec, JobState, JobStatus,
+        NoOwner, ObjectMeta, ObjectName, ObjectRef, ObjectUid, Termination, TerminationCode,
     };
 
     /// A Pass with a literal output, the only definition shape this stage can run.
@@ -468,19 +438,12 @@ mod tests {
     fn version(flow: &str, definition: &str) -> FlowVersion {
         let flow = name(flow);
         FlowVersion::new(
-            ObjectMeta::new(
-                ObjectKey::new(
-                    ObjectKind::FlowVersion,
-                    ObjectName::generated_version(flow.base(), 1),
-                ),
+            ObjectMeta::<FlowVersionKind>::new(
+                ObjectName::generated_version(flow.base(), 1),
                 ObjectUid::from(1u128),
                 100,
-            )
-            .with_owner(ObjectRef {
-                kind: ObjectKind::Flow,
-                name: flow.clone(),
-                uid: ObjectUid::from(2u128),
-            }),
+                ObjectRef::<FlowKind>::new(flow.clone(), ObjectUid::from(2u128)),
+            ),
             1,
             definition,
         )
@@ -489,17 +452,14 @@ mod tests {
 
     fn execution(version: &FlowVersion, input: Value) -> Execution {
         Execution {
-            meta: ObjectMeta::new(
-                ObjectKey::new(ObjectKind::Execution, name("run-1")),
+            meta: ObjectMeta::<ExecutionKind>::new(
+                name("run-1"),
                 ObjectUid::from(3u128),
                 100,
+                NoOwner::new(),
             ),
             spec: ExecutionSpec {
-                flow_version: ObjectRef {
-                    kind: ObjectKind::FlowVersion,
-                    name: version.meta.name.clone(),
-                    uid: version.meta.uid,
-                },
+                flow_version: version.meta.reference(),
                 input,
                 stop: None,
             },
@@ -511,18 +471,15 @@ mod tests {
 
     /// The root frame of `run`, the shape the run's own reconcile opens.
     fn fiber(execution: &Execution) -> Fiber {
-        let owner = ObjectRef {
-            kind: ObjectKind::Execution,
-            name: execution.meta.name.clone(),
-            uid: execution.meta.uid,
-        };
+        let owner =
+            ObjectRef::<ExecutionKind>::new(execution.meta.name.clone(), execution.meta.uid);
         Fiber {
-            meta: ObjectMeta::new(
-                ObjectKey::new(ObjectKind::Fiber, execution.meta.name.clone()),
+            meta: ObjectMeta::<FiberKind>::new(
+                execution.meta.name.clone(),
                 ObjectUid::from(4u128),
                 100,
-            )
-            .with_owner(owner.clone()),
+                FiberOwner::Execution(owner.clone()),
+            ),
             spec: FiberSpec::root(owner),
             status: FiberStatus {
                 state: ExecutionState::Running,
@@ -548,19 +505,12 @@ mod tests {
             .cloned()
             .expect("the fixture state is compiled");
         Activity {
-            meta: ObjectMeta::new(
-                ObjectKey::new(
-                    ObjectKind::Activity,
-                    ObjectName::generated_sequence(execution.meta.name.base(), 5),
-                ),
+            meta: ObjectMeta::<ActivityKind>::new(
+                ObjectName::generated_sequence(execution.meta.name.base(), 5),
                 uid,
                 100,
-            )
-            .with_owner(ObjectRef {
-                kind: ObjectKind::Fiber,
-                name: ObjectKey::new(ObjectKind::Fiber, execution.meta.name.clone()).name,
-                uid: frame.meta.uid,
-            }),
+                frame.meta.reference(),
+            ),
             spec: ActivitySpec {
                 state: path,
                 definition: Box::new(definition),
@@ -598,25 +548,14 @@ mod tests {
     fn item(execution: &Execution, activity: &Activity, slot: u64, state: ExecutionState) -> Fiber {
         let uid = ObjectUid::from(u128::from(100 + slot));
         Fiber {
-            meta: ObjectMeta::new(
-                ObjectKey::new(
-                    ObjectKind::Fiber,
-                    ObjectName::generated_sequence(execution.meta.name.base(), 100 + slot),
-                ),
+            meta: ObjectMeta::<FiberKind>::new(
+                ObjectName::generated_sequence(execution.meta.name.base(), 100 + slot),
                 uid,
                 100,
-            )
-            .with_owner(ObjectRef {
-                kind: ObjectKind::Activity,
-                name: activity.meta.name.clone(),
-                uid: activity.meta.uid,
-            }),
+                FiberOwner::Activity(activity.meta.reference()),
+            ),
             spec: FiberSpec {
-                execution: ObjectRef {
-                    kind: ObjectKind::Execution,
-                    name: execution.meta.name.clone(),
-                    uid: execution.meta.uid,
-                },
+                execution: execution.meta.reference(),
                 input: Some(json!({ "n": slot })),
                 slot: Some(slot),
                 start_at: child_start_at(activity, slot),
@@ -641,25 +580,14 @@ mod tests {
     ) -> Fiber {
         let uid = ObjectUid::from(u128::from(200 + slot));
         Fiber {
-            meta: ObjectMeta::new(
-                ObjectKey::new(
-                    ObjectKind::Fiber,
-                    ObjectName::generated_sequence(execution.meta.name.base(), 200 + slot),
-                ),
+            meta: ObjectMeta::<FiberKind>::new(
+                ObjectName::generated_sequence(execution.meta.name.base(), 200 + slot),
                 uid,
                 100,
-            )
-            .with_owner(ObjectRef {
-                kind: ObjectKind::Activity,
-                name: activity.meta.name.clone(),
-                uid: activity.meta.uid,
-            }),
+                FiberOwner::Activity(activity.meta.reference()),
+            ),
             spec: FiberSpec {
-                execution: ObjectRef {
-                    kind: ObjectKind::Execution,
-                    name: execution.meta.name.clone(),
-                    uid: execution.meta.uid,
-                },
+                execution: execution.meta.reference(),
                 input: Some(input),
                 slot: Some(slot),
                 start_at: child_start_at(activity, slot),
@@ -726,19 +654,12 @@ mod tests {
     /// A job the step created, owned by it and offering a worker pool.
     fn job(activity: &Activity, uid: u64, state: JobState) -> Job {
         Job {
-            meta: ObjectMeta::new(
-                ObjectKey::new(
-                    ObjectKind::Job,
-                    ObjectName::generated_sequence(name("run-1").base(), uid),
-                ),
+            meta: ObjectMeta::<JobKind>::new(
+                ObjectName::generated_sequence(name("run-1").base(), uid),
                 ObjectUid::from(u128::from(uid)),
                 100,
-            )
-            .with_owner(ObjectRef {
-                kind: ObjectKind::Activity,
-                name: activity.meta.name.clone(),
-                uid: activity.meta.uid,
-            }),
+                activity.meta.reference(),
+            ),
             spec: JobSpec {
                 resource: "take-orders".to_string(),
                 arguments: json!({"order": "a"}),
@@ -1700,12 +1621,8 @@ mod tests {
             assert_eq!(child.spec.slot, Some(slot as u64));
             assert_eq!(child.spec.input, Some(json!({ "n": slot })));
             assert_eq!(
-                child.meta.owner.as_ref(),
-                Some(&ObjectRef {
-                    kind: ObjectKind::Activity,
-                    name: activity.meta.name.clone(),
-                    uid: activity.meta.uid,
-                }),
+                child.meta.owner,
+                FiberOwner::Activity(activity.meta.reference()),
                 "the step owns the frame it opened"
             );
             assert_eq!(child.meta.name.base(), run.meta.name.base());
@@ -2011,12 +1928,8 @@ mod tests {
                 "every branch starts from the state's input"
             );
             assert_eq!(
-                child.meta.owner.as_ref(),
-                Some(&ObjectRef {
-                    kind: ObjectKind::Activity,
-                    name: activity.meta.name.clone(),
-                    uid: activity.meta.uid,
-                }),
+                child.meta.owner,
+                FiberOwner::Activity(activity.meta.reference()),
                 "the step owns the frame it opened"
             );
         }
@@ -2247,10 +2160,7 @@ mod tests {
         assert_eq!(job.status.state, JobState::Pending);
         assert_eq!(job.spec.resource, "take-orders");
         assert_eq!(job.spec.arguments, json!({"order": "a"}));
-        let owner = job.meta.owner.as_ref().expect("the job names its step");
-        assert_eq!(owner.kind, ObjectKind::Activity);
-        assert_eq!(owner.name, activity.meta.name);
-        assert_eq!(owner.uid, activity.meta.uid);
+        assert_eq!(job.meta.owner, activity.meta.reference());
     }
 
     /// `Arguments` are evaluated when the job is created, so a worker receives the request already shaped.

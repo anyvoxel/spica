@@ -1,6 +1,15 @@
 use serde::{Deserialize, Serialize};
 
-use crate::object::ObjectMeta;
+use crate::object::{NoOwner, ObjectKind, ObjectKindMarker, ObjectMeta};
+
+/// The [`ObjectKindMarker`] tying a [`Flow`]'s meta to [`ObjectKind::Flow`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlowKind;
+
+impl ObjectKindMarker for FlowKind {
+    const KIND: ObjectKind = ObjectKind::Flow;
+    type OwnedBy = NoOwner;
+}
 
 /// A Flow: the definition layer's named entity (§5.2), which points at the version it currently runs.
 ///
@@ -10,7 +19,7 @@ use crate::object::ObjectMeta;
 /// never names a version that does not exist.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Flow {
-    pub meta: ObjectMeta,
+    pub meta: ObjectMeta<FlowKind>,
     pub spec: FlowSpec,
     pub status: FlowStatus,
 }

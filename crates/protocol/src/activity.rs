@@ -2,8 +2,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use spica_asl::{CompiledState, StatePath};
 
-use crate::object::ObjectMeta;
+use crate::fiber::FiberKind;
+use crate::object::{ObjectKind, ObjectKindMarker, ObjectMeta, ObjectRef};
 use crate::stop::{StopCause, Termination};
+
+/// The [`ObjectKindMarker`] tying an [`Activity`]'s meta to [`ObjectKind::Activity`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActivityKind;
+
+impl ObjectKindMarker for ActivityKind {
+    const KIND: ObjectKind = ObjectKind::Activity;
+    type OwnedBy = ObjectRef<FiberKind>;
+}
 
 /// One state activated by an Execution (§5.2): the unit a run makes progress through.
 ///
@@ -12,7 +22,7 @@ use crate::stop::{StopCause, Termination};
 /// what activation decided, `status` is what running the state recorded.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Activity {
-    pub meta: ObjectMeta,
+    pub meta: ObjectMeta<ActivityKind>,
     pub spec: ActivitySpec,
     pub status: ActivityStatus,
 }
@@ -179,7 +189,8 @@ mod tests {
     use serde_json::{Map, json};
 
     use super::*;
-    use crate::object::{ObjectKey, ObjectKind, ObjectName, ObjectUid};
+    use crate::fiber::FiberKind;
+    use crate::object::{ObjectName, ObjectUid};
     use spica_asl::{CompiledPassState, CompiledTransition};
 
     fn path(name: &str) -> StatePath {
@@ -197,17 +208,16 @@ mod tests {
     fn running_activity() -> Activity {
         let uid = ObjectUid::from(1u128);
         let execution = ObjectName::new("run-1").expect("the fixture name is valid");
+        let fiber = ObjectRef::<FiberKind>::new(execution.clone(), ObjectUid::from(2u128));
         Activity {
             meta: ObjectMeta::new(
-                ObjectKey::new(
-                    ObjectKind::Activity,
-                    ObjectName::generated_sequence(
-                        execution.as_plain().expect("the fixture name is plain"),
-                        7,
-                    ),
+                ObjectName::generated_sequence(
+                    execution.as_plain().expect("the fixture name is plain"),
+                    7,
                 ),
                 uid,
                 100,
+                fiber,
             ),
             spec: ActivitySpec {
                 state: path("Init"),

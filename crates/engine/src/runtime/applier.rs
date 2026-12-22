@@ -172,7 +172,7 @@ impl<L: LogStream + ?Sized + 'static> EventApplier<L> {
         }
         if let Some(sequence) = events
             .iter()
-            .filter_map(|event| match event.object.meta().name.suffix() {
+            .filter_map(|event| match event.object.name().suffix() {
                 Some(GeneratedSuffix::Sequence(sequence)) => Some(sequence),
                 _ => None,
             })

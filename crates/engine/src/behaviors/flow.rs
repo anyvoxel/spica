@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 
 use spica_protocol::{
-    Event, Flow, FlowSpec, FlowStatus, FlowVersion, ObjectKey, ObjectKind, ObjectMeta, ObjectName,
-    ObjectRef,
+    Event, Flow, FlowKind, FlowSpec, FlowStatus, FlowVersion, FlowVersionKind, NoOwner, ObjectKey,
+    ObjectKind, ObjectMeta, ObjectName, ObjectRef,
 };
 
 use crate::error::ExecutionError;
@@ -89,25 +89,23 @@ impl Task for CreateFlow {
         }
         let now = ctx.now();
         let flow = Flow {
-            meta: ObjectMeta::new(self.key.clone(), ctx.next_uid(), now),
+            meta: ObjectMeta::<FlowKind>::new(
+                self.key.name.clone(),
+                ctx.next_uid(),
+                now,
+                NoOwner::new(),
+            ),
             spec: FlowSpec {},
             status: FlowStatus { latest_version: 1 },
         };
         // The version is built from the flow it belongs to, so the owner it names is this incarnation.
         let version = match FlowVersion::new(
-            ObjectMeta::new(
-                ObjectKey::new(
-                    ObjectKind::FlowVersion,
-                    ObjectName::generated_version(self.key.name.base(), 1),
-                ),
+            ObjectMeta::<FlowVersionKind>::new(
+                ObjectName::generated_version(self.key.name.base(), 1),
                 ctx.next_uid(),
                 now,
-            )
-            .with_owner(ObjectRef {
-                kind: ObjectKind::Flow,
-                name: self.key.name.clone(),
-                uid: flow.meta.uid,
-            }),
+                ObjectRef::new(self.key.name.clone(), flow.meta.uid),
+            ),
             1,
             self.definition.clone(),
         ) {
@@ -158,19 +156,12 @@ impl Task for PublishFlowVersion {
         // One batch shares one timestamp: the version and the pointer it moves describe one publish.
         let now = ctx.now();
         let next = match FlowVersion::new(
-            ObjectMeta::new(
-                ObjectKey::new(
-                    ObjectKind::FlowVersion,
-                    ObjectName::generated_version(flow.meta.name.base(), version),
-                ),
+            ObjectMeta::<FlowVersionKind>::new(
+                ObjectName::generated_version(flow.meta.name.base(), version),
                 ctx.next_uid(),
                 now,
-            )
-            .with_owner(ObjectRef {
-                kind: ObjectKind::Flow,
-                name: flow.meta.name.clone(),
-                uid: flow.meta.uid,
-            }),
+                flow.meta.reference(),
+            ),
             version,
             self.definition.clone(),
         ) {
@@ -266,10 +257,9 @@ mod tests {
         assert_eq!(version.spec.version, 1);
         assert_eq!(version.spec.definition, PASS);
         assert_eq!(version.spec.checksum, fnv1a_64(PASS));
-        let owner = version.meta.owner.as_ref().expect("v1 belongs to its flow");
-        assert_eq!(owner.kind, ObjectKind::Flow);
-        assert_eq!(owner.name, flow.meta.name);
-        assert_eq!(owner.uid, flow.meta.uid, "the owner is this incarnation");
+        let owner = &version.meta.owner;
+        assert_eq!(owner.name(), &flow.meta.name);
+        assert_eq!(owner.uid(), flow.meta.uid, "the owner is this incarnation");
 
         side_effects.flush();
         let answered = answer
@@ -357,16 +347,16 @@ mod tests {
             fnv1a_64(r#"{"StartAt":"After","States":{"After":{"Type":"Succeed"}}}"#)
         );
         assert_eq!(version.meta.name.as_str(), "orders.v2");
-        let owner = version.meta.owner.as_ref().expect("v2 belongs to its flow");
-        assert_eq!(owner.kind, ObjectKind::Flow);
-        assert_eq!(owner.name.as_str(), "orders");
+        let owner = &version.meta.owner;
+        assert_eq!(owner.name().as_str(), "orders");
 
         assert_eq!(events[1].kind, ChangeKind::Modified);
         let Object::Flow(flow) = &events[1].object else {
             panic!("the pointer update follows its version");
         };
         assert_eq!(
-            owner.uid, flow.meta.uid,
+            owner.uid(),
+            flow.meta.uid,
             "the owner is the existing incarnation"
         );
         assert_eq!(flow.status.latest_version, 2);

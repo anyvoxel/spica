@@ -76,14 +76,13 @@ async fn a_created_flow_is_readable_with_its_first_version() {
     assert_eq!(version.spec.version, 1);
     assert_eq!(version.spec.definition, INITIAL);
     assert_eq!(version.meta.name.as_str(), "orders.v1");
-    let owner = version
-        .meta
-        .owner
-        .as_ref()
-        .expect("a version belongs to its flow");
-    assert_eq!(owner.kind, ObjectKind::Flow);
-    assert_eq!(owner.name.as_str(), "orders");
-    assert_eq!(owner.uid, orders.meta.uid, "the owner is this incarnation");
+    let owner = &version.meta.owner;
+    assert_eq!(owner.name().as_str(), "orders");
+    assert_eq!(
+        owner.uid(),
+        orders.meta.uid,
+        "the owner is this incarnation"
+    );
 
     let versions = engine
         .list_flow_versions("orders")
@@ -253,12 +252,7 @@ async fn publishing_appends_a_version_and_moves_the_pointer() {
     assert_eq!(second.spec.definition, SECOND);
     assert_eq!(second.meta.name.as_str(), "orders.v2");
     assert_eq!(
-        second
-            .meta
-            .owner
-            .as_ref()
-            .expect("v2 belongs to its flow")
-            .uid,
+        second.meta.owner.uid(),
         flow.meta.uid,
         "every version points at the flow it was published to"
     );

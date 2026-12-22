@@ -14,8 +14,9 @@ use tempfile::TempDir;
 use spica_logstream::LogStream;
 use spica_logstream_rocksdb::RocksDbLogStream;
 use spica_protocol::{
-    Batch, Event, Flow, FlowSpec, FlowStatus, Job, JobSpec, JobState, JobStatus, ObjectKey,
-    ObjectKind, ObjectMeta, ObjectName, ObjectUid,
+    ActivityKind, Batch, Event, Flow, FlowKind, FlowSpec, FlowStatus, Job, JobKind, JobSpec,
+    JobState, JobStatus, NoOwner, ObjectKey, ObjectKind, ObjectMeta, ObjectName, ObjectRef,
+    ObjectUid,
 };
 use spica_storage::Storage;
 use spica_storage_rocksdb::RocksDbStorage;
@@ -104,8 +105,14 @@ pub(crate) fn flow_key(name: &str) -> ObjectKey {
 /// A Flow named `name` whose last recorded change was at `now`: a row a fixture can commit as-is, since an
 /// entry holds the post-change object rather than a delta.
 pub(crate) fn flow(name: &str, now: i64) -> Flow {
+    let key = flow_key(name);
     Flow {
-        meta: ObjectMeta::new(flow_key(name), ObjectUid::from(name.len() as u128), now),
+        meta: ObjectMeta::<FlowKind>::new(
+            key.name,
+            ObjectUid::from(name.len() as u128),
+            now,
+            NoOwner::new(),
+        ),
         spec: FlowSpec {},
         status: FlowStatus { latest_version: 1 },
     }
@@ -195,15 +202,13 @@ pub(crate) fn handed_out(runnable_tasks: &Receiver<RunnableTask>) -> Option<Obje
 
 pub(crate) fn generated_job(sequence: u64) -> Job {
     let base = ObjectName::new("run-1").expect("the fixture name is valid");
+    let name = ObjectName::generated_sequence(base.base(), sequence);
+    let activity = ObjectRef::<ActivityKind>::new(
+        ObjectName::generated_sequence(base.base(), sequence.saturating_sub(1)),
+        ObjectUid::from(8u128),
+    );
     Job {
-        meta: ObjectMeta::new(
-            ObjectKey::new(
-                ObjectKind::Job,
-                ObjectName::generated_sequence(base.base(), sequence),
-            ),
-            ObjectUid::from(9u128),
-            100,
-        ),
+        meta: ObjectMeta::<JobKind>::new(name, ObjectUid::from(9u128), 100, activity),
         spec: JobSpec {
             resource: "pool".to_string(),
             arguments: json!({}),

@@ -18,21 +18,24 @@ pub mod stop;
 pub mod types;
 
 pub use self::activity::{
-    Activity, ActivitySpec, ActivityState, ActivityStatus, Continuation, Ending,
+    Activity, ActivityKind, ActivitySpec, ActivityState, ActivityStatus, Continuation, Ending,
 };
 pub use self::error::ExecutionError;
-pub use self::execution::{Completion, Execution, ExecutionSpec, ExecutionState, ExecutionStatus};
-pub use self::fiber::{Fiber, FiberSpec, FiberState, FiberStatus};
-pub use self::flow::{Flow, FlowSpec, FlowStatus};
-pub use self::flow_version::{FlowVersion, FlowVersionSpec};
-pub use self::job::{Job, JobClaim, JobSpec, JobState, JobStatus};
+pub use self::execution::{
+    Completion, Execution, ExecutionKind, ExecutionSpec, ExecutionState, ExecutionStatus,
+};
+pub use self::fiber::{Fiber, FiberKind, FiberOwner, FiberSpec, FiberState, FiberStatus};
+pub use self::flow::{Flow, FlowKind, FlowSpec, FlowStatus};
+pub use self::flow_version::{FlowVersion, FlowVersionKind, FlowVersionSpec};
+pub use self::job::{Job, JobClaim, JobKind, JobSpec, JobState, JobStatus};
 pub use self::log_record::{
     BATCH_COUNT_HEADER, BATCH_ID_HEADER, BATCH_INDEX_HEADER, BatchHeader, LogRecordError,
     decode_event, encode_batch,
 };
 pub use self::object::{
-    GeneratedName, GeneratedSuffix, Object, ObjectKey, ObjectKind, ObjectMeta, ObjectName,
-    ObjectRef, ObjectUid, PlainName,
+    GeneratedName, GeneratedSuffix, KindMismatch, MissingOwner, NoOwner, Object, ObjectKey,
+    ObjectKind, ObjectKindMarker, ObjectMeta, ObjectName, ObjectRef, ObjectUid, OwnerKindMarker,
+    PlainName, RawObjectRef,
 };
 pub use self::stop::{StopCause, Termination, TerminationCode};
 pub use self::types::{Batch, ChangeKind, Event};

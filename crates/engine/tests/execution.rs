@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde_json::json;
 use spica_engine::{
     ActivityState, ChangeKind, Completion, Continuation, Ending, EngineBuilder, ExecutionError,
-    ExecutionState, JobState, LogStream, Object, ObjectKind, ObjectUid,
+    ExecutionState, JobState, LogStream, Object, ObjectUid,
 };
 
 use spica_testing::{
@@ -234,9 +234,8 @@ async fn a_created_execution_names_the_version_it_runs() {
         ExecutionState::Completed(Completion::Succeeded { output: json!({}) }),
         "the Pass passed the input through as its output"
     );
-    assert_eq!(created.spec.flow_version.kind, ObjectKind::FlowVersion);
     assert_eq!(
-        created.spec.flow_version.name.as_str(),
+        created.spec.flow_version.name().as_str(),
         "orders.v1",
         "without a version, the create pins the one the flow names"
     );
@@ -253,16 +252,12 @@ async fn a_created_execution_names_the_version_it_runs() {
         .expect("the read succeeds")
         .expect("v1 was written with the flow");
     assert_eq!(
-        created.spec.flow_version.uid, version.meta.uid,
+        created.spec.flow_version.uid(),
+        version.meta.uid,
         "the row pins the version's own incarnation"
     );
     assert_eq!(
-        version
-            .meta
-            .owner
-            .as_ref()
-            .expect("a version belongs to its flow")
-            .uid,
+        version.meta.owner.uid(),
         flow.meta.uid,
         "the flow is reached through the version's owner"
     );
@@ -295,10 +290,11 @@ async fn an_execution_pins_the_version_it_was_created_with() {
         .await
         .expect("the request is accepted");
 
-    assert_eq!(latest.spec.flow_version.name.as_str(), "orders.v2");
-    assert_eq!(pinned.spec.flow_version.name.as_str(), "orders.v1");
+    assert_eq!(latest.spec.flow_version.name().as_str(), "orders.v2");
+    assert_eq!(pinned.spec.flow_version.name().as_str(), "orders.v1");
     assert_ne!(
-        latest.spec.flow_version.uid, pinned.spec.flow_version.uid,
+        latest.spec.flow_version.uid(),
+        pinned.spec.flow_version.uid(),
         "each execution carries the version it actually runs"
     );
 
@@ -371,14 +367,10 @@ async fn a_run_hands_its_input_to_the_start_state_and_reads_its_output_back() {
         .await
         .expect("the read succeeds")
         .expect("the run opened its frame");
-    let owner = activity
-        .meta
-        .owner
-        .as_ref()
-        .expect("the activity names its frame");
-    assert_eq!(owner.kind, ObjectKind::Fiber);
+    let owner = &activity.meta.owner;
     assert_eq!(
-        owner.uid, frame.meta.uid,
+        owner.uid(),
+        frame.meta.uid,
         "the activity belongs to the frame that activated it"
     );
 }

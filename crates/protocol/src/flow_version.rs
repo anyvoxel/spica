@@ -2,7 +2,17 @@ use serde::{Deserialize, Serialize};
 use spica_asl::{CompiledStateMachine, StateMachine};
 
 use crate::error::ExecutionError;
-use crate::object::ObjectMeta;
+use crate::flow::FlowKind;
+use crate::object::{ObjectKind, ObjectKindMarker, ObjectMeta, ObjectRef};
+
+/// The [`ObjectKindMarker`] tying a [`FlowVersion`]'s meta to [`ObjectKind::FlowVersion`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlowVersionKind;
+
+impl ObjectKindMarker for FlowVersionKind {
+    const KIND: ObjectKind = ObjectKind::FlowVersion;
+    type OwnedBy = ObjectRef<FlowKind>;
+}
 
 /// One immutable version of a Flow's definition (§5.2.2).
 ///
@@ -11,7 +21,7 @@ use crate::object::ObjectMeta;
 /// status: nothing about a version is observed over time, so everything a caller supplied is its spec.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlowVersion {
-    pub meta: ObjectMeta,
+    pub meta: ObjectMeta<FlowVersionKind>,
     pub spec: FlowVersionSpec,
 }
 
@@ -29,7 +39,7 @@ impl FlowVersion {
     /// A version of a Flow. The checksum is derived here rather than passed in: it names the definition,
     /// so computing it at the point the definition enters keeps the two from ever disagreeing.
     pub fn new(
-        meta: ObjectMeta,
+        meta: ObjectMeta<FlowVersionKind>,
         version: u64,
         definition: impl Into<String>,
     ) -> Result<Self, ExecutionError> {
@@ -81,13 +91,15 @@ mod tests {
 
     fn version_of(flow: &str, version: u64) -> FlowVersion {
         let name = PlainName::new(flow).expect("the name is valid");
+        let flow_ref = ObjectRef::new(
+            ObjectName::new(flow).expect("the fixture name is valid"),
+            ObjectUid::from(1u128),
+        );
         let meta = ObjectMeta::new(
-            ObjectKey::new(
-                ObjectKind::FlowVersion,
-                ObjectName::generated_version(&name, version),
-            ),
+            ObjectName::generated_version(&name, version),
             ObjectUid::from(u128::from(version)),
             100,
+            flow_ref,
         );
         FlowVersion::new(meta, version, PASS).expect("the fixture definition compiles")
     }
@@ -139,21 +151,26 @@ mod tests {
 
         assert_eq!(version.spec.definition, PASS);
         assert_eq!(version.spec.checksum, fnv1a_64(PASS));
-        assert_eq!(version.meta.kind, ObjectKind::FlowVersion);
+        assert_eq!(version.meta.kind(), ObjectKind::FlowVersion);
+    }
+
+    fn version_meta(flow: &str, version: u64) -> ObjectMeta<FlowVersionKind> {
+        let name = PlainName::new(flow).expect("the name is valid");
+        ObjectMeta::new(
+            ObjectName::generated_version(&name, version),
+            ObjectUid::from(1u128),
+            100,
+            ObjectRef::new(
+                ObjectName::new(flow).expect("the fixture name is valid"),
+                ObjectUid::from(1u128),
+            ),
+        )
     }
 
     /// A definition that cannot be parsed is refused before a version exists.
     #[test]
     fn a_version_rejects_a_definition_that_does_not_parse() {
-        let name = PlainName::new("orders").expect("the name is valid");
-        let meta = ObjectMeta::new(
-            ObjectKey::new(
-                ObjectKind::FlowVersion,
-                ObjectName::generated_version(&name, 1),
-            ),
-            ObjectUid::from(1u128),
-            100,
-        );
+        let meta = version_meta("orders", 1);
 
         let error = FlowVersion::new(meta, 1, "{}")
             .expect_err("a definition without a state machine is refused");
@@ -171,15 +188,7 @@ mod tests {
     /// A definition that parses but fails compilation is refused with the compiler's reason and path.
     #[test]
     fn a_version_rejects_a_definition_that_does_not_compile() {
-        let name = PlainName::new("orders").expect("the name is valid");
-        let meta = ObjectMeta::new(
-            ObjectKey::new(
-                ObjectKind::FlowVersion,
-                ObjectName::generated_version(&name, 1),
-            ),
-            ObjectUid::from(1u128),
-            100,
-        );
+        let meta = version_meta("orders", 1);
 
         let error = FlowVersion::new(
             meta,

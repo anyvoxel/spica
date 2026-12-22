@@ -124,17 +124,18 @@ fn header_entry(key: &str, value: Vec<u8>) -> RecordHeader {
 mod tests {
     use super::*;
 
-    use crate::flow::{Flow, FlowSpec, FlowStatus};
-    use crate::object::{Object, ObjectKey, ObjectKind, ObjectMeta, ObjectName, ObjectUid};
+    use crate::flow::{Flow, FlowKind, FlowSpec, FlowStatus};
+    use crate::object::{NoOwner, Object, ObjectMeta, ObjectName, ObjectUid};
     use crate::types::ChangeKind;
 
     fn batch() -> Batch {
-        let key = ObjectKey::new(
-            ObjectKind::Flow,
-            ObjectName::new("orders").expect("the fixture name is valid"),
-        );
         let flow = Flow {
-            meta: ObjectMeta::new(key, ObjectUid::from(1u128), 100),
+            meta: ObjectMeta::<FlowKind>::new(
+                ObjectName::new("orders").expect("the fixture name is valid"),
+                ObjectUid::from(1u128),
+                100,
+                NoOwner::new(),
+            ),
             spec: FlowSpec {},
             status: FlowStatus { latest_version: 1 },
         };

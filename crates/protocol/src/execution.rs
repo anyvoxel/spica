@@ -1,8 +1,18 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::object::{ObjectMeta, ObjectRef};
+use crate::flow_version::FlowVersionKind;
+use crate::object::{NoOwner, ObjectKind, ObjectKindMarker, ObjectMeta, ObjectRef};
 use crate::stop::{StopCause, Termination};
+
+/// The [`ObjectKindMarker`] tying an [`Execution`]'s meta to [`ObjectKind::Execution`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExecutionKind;
+
+impl ObjectKindMarker for ExecutionKind {
+    const KIND: ObjectKind = ObjectKind::Execution;
+    type OwnedBy = NoOwner;
+}
 
 /// One run of one FlowVersion (§5.2).
 ///
@@ -18,7 +28,7 @@ use crate::stop::{StopCause, Termination};
 // timeouts are still absent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Execution {
-    pub meta: ObjectMeta,
+    pub meta: ObjectMeta<ExecutionKind>,
     pub spec: ExecutionSpec,
     pub status: ExecutionStatus,
 }
@@ -27,7 +37,7 @@ pub struct Execution {
 /// caller or the engine has asked for.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionSpec {
-    pub flow_version: ObjectRef,
+    pub flow_version: ObjectRef<FlowVersionKind>,
     pub input: Value,
     /// The stop this run was asked for. A request only records the intent; moving the run — and everything
     /// it owns — to its end is the run's own reconcile.
