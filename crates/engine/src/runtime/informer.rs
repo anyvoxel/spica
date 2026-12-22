@@ -60,22 +60,19 @@ mod tests {
 
     use crate::behaviors::flow::FlowTaskDispatcher;
     use crate::runtime::Reply;
-    use crate::runtime::deps::Deps;
     use crate::runtime::runnable_task::RunnableTask;
     use crate::runtime::scheduler::Scheduler;
-    use crate::testing::{RaisesTasks, flow, flow_key};
-    use spica_logstream_memory::InMemoryLogStream;
+    use crate::testing::{RaisesTasks, TestSeams, flow, flow_key};
     use spica_protocol::{Event, ObjectKey, ObjectName};
-    use spica_storage_memory::InMemoryStorage;
 
     /// An informer over seams nothing here reaches through, plus the queue the work it raises lands in.
-    fn informer(dispatchers: Vec<Arc<dyn TaskDispatcher>>) -> (Informer, Receiver<RunnableTask>) {
-        let (scheduler, runnable_tasks) = Scheduler::new(
-            Deps::new(Arc::new(InMemoryStorage::default())),
-            Arc::new(InMemoryLogStream::default()),
-        );
+    fn informer(
+        dispatchers: Vec<Arc<dyn TaskDispatcher>>,
+    ) -> (Informer, Receiver<RunnableTask>, TestSeams) {
+        let seams = TestSeams::open();
+        let (scheduler, runnable_tasks) = Scheduler::new(seams.deps(), seams.logstream());
         let informer = Informer::new(dispatchers, Enqueuer::new(scheduler));
-        (informer, runnable_tasks)
+        (informer, runnable_tasks, seams)
     }
 
     /// The object a runnable task was handed out for, which is what the dispatcher's task turned into.
@@ -90,7 +87,7 @@ mod tests {
     /// implies a look.
     #[test]
     fn a_broadcast_change_reaches_the_queue() {
-        let (informer, runnable_tasks) = informer(vec![Arc::new(RaisesTasks)]);
+        let (informer, runnable_tasks, _seams) = informer(vec![Arc::new(RaisesTasks)]);
 
         informer.broadcast(&Batch::new(vec![Event::modified(flow("c", 1))]));
 
@@ -109,7 +106,7 @@ mod tests {
     /// what work that is.
     #[test]
     fn a_create_flow_request_reaches_the_queue_through_its_dispatcher() {
-        let (informer, runnable_tasks) = informer(vec![Arc::new(FlowTaskDispatcher)]);
+        let (informer, runnable_tasks, _seams) = informer(vec![Arc::new(FlowTaskDispatcher)]);
         let (reply, _answer) = Reply::channel();
 
         informer.request(&Request::CreateFlow {
@@ -133,7 +130,7 @@ mod tests {
     /// same flow instead of running beside it.
     #[test]
     fn a_publish_request_reaches_the_queue_under_the_flows_key() {
-        let (informer, runnable_tasks) = informer(vec![Arc::new(FlowTaskDispatcher)]);
+        let (informer, runnable_tasks, _seams) = informer(vec![Arc::new(FlowTaskDispatcher)]);
         let (reply, _answer) = Reply::channel();
 
         informer.request(&Request::PublishFlowVersion {
@@ -157,7 +154,7 @@ mod tests {
     /// and nothing else will ever come.
     #[tokio::test]
     async fn an_unclaimed_request_is_refused() {
-        let (informer, _jobs) = informer(vec![Arc::new(RaisesTasks)]);
+        let (informer, _jobs, _seams) = informer(vec![Arc::new(RaisesTasks)]);
         let (reply, answer) = Reply::channel();
 
         informer.request(&Request::CreateFlow {

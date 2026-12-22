@@ -4,11 +4,9 @@ members = [
     "crates/engine",
     "crates/jsonata",
     "crates/logstream",
-    "crates/logstream-memory",
     "crates/logstream-rocksdb",
     "crates/protocol",
     "crates/storage",
-    "crates/storage-memory",
     "crates/storage-rocksdb",
     "crates/timer",
 ]
@@ -33,11 +31,9 @@ spica-asl = { path = "crates/asl" }
 spica-engine = { path = "crates/engine" }
 spica-jsonata = { path = "crates/jsonata" }
 spica-logstream = { path = "crates/logstream" }
-spica-logstream-memory = { path = "crates/logstream-memory" }
 spica-logstream-rocksdb = { path = "crates/logstream-rocksdb" }
 spica-protocol = { path = "crates/protocol" }
 spica-storage = { path = "crates/storage" }
-spica-storage-memory = { path = "crates/storage-memory" }
 spica-storage-rocksdb = { path = "crates/storage-rocksdb" }
 spica-timer = { path = "crates/timer" }
 tempfile = "3"

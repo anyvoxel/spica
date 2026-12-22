@@ -6,6 +6,7 @@ use async_channel::Receiver;
 use tokio::sync::{mpsc, watch};
 use tracing::info;
 
+use spica_logstream::LogStream;
 use spica_protocol::{Batch, Event, GeneratedSuffix};
 
 use crate::error::ExecutionError;
@@ -28,18 +29,18 @@ const READ_INTERVAL: Duration = Duration::from_millis(1);
 /// the scheduler hands out, and the applier catches the projection up with the log. Appending is what writes the
 /// projection — so a live change and a restart travel one route — and it is also where an object is given
 /// back, once the entry its task wrote is visible.
-pub(crate) struct Controller {
+pub(crate) struct Controller<L: LogStream + ?Sized + 'static = dyn LogStream> {
     deps: Deps,
     informer: Arc<Informer>,
-    applier: EventApplier,
+    applier: EventApplier<L>,
     workers: usize,
 }
 
-impl Controller {
+impl<L: LogStream + ?Sized + 'static> Controller<L> {
     pub(crate) fn new(
         deps: Deps,
         informer: Arc<Informer>,
-        applier: EventApplier,
+        applier: EventApplier<L>,
         workers: usize,
     ) -> Self {
         Self {
@@ -196,15 +197,13 @@ mod tests {
 
     use crate::runtime::Enqueuer;
     use crate::runtime::scheduler::Scheduler;
-    use crate::testing::{RaisesTasks, flow, flow_key};
+    use crate::testing::{RaisesTasks, TestSeams, flow, flow_key};
     use serde_json::json;
     use spica_logstream::LogStream;
-    use spica_logstream_memory::InMemoryLogStream;
     use spica_protocol::{
         Job, JobSpec, JobState, JobStatus, ObjectKey, ObjectKind, ObjectMeta, ObjectName, ObjectUid,
     };
     use spica_storage::Storage;
-    use spica_storage_memory::InMemoryStorage;
 
     fn generated_job(sequence: u64) -> Job {
         let base = ObjectName::new("run-1").expect("the fixture name is valid");
@@ -252,8 +251,9 @@ mod tests {
     /// synthetic round — a task per change already on the log would be work for the past.
     #[tokio::test]
     async fn a_restart_raises_its_work_from_the_synthetic_round_alone() {
-        let logstream: Arc<dyn LogStream> = Arc::new(InMemoryLogStream::default());
-        let storage: Arc<dyn Storage> = Arc::new(InMemoryStorage::default());
+        let seams = TestSeams::open();
+        let logstream = seams.logstream();
+        let storage = seams.storage();
         let (mut controller, runnable_tasks) = controller(&logstream, &storage);
         for now in 0..3 {
             // The first entry brings the flow into existence; the rest update it.
@@ -291,8 +291,9 @@ mod tests {
     /// resync scans them and raises the sequence generator above the highest suffix it finds.
     #[tokio::test]
     async fn a_restart_raises_the_sequence_generator_above_scanned_rows() {
-        let logstream: Arc<dyn LogStream> = Arc::new(InMemoryLogStream::default());
-        let storage: Arc<dyn Storage> = Arc::new(InMemoryStorage::default());
+        let seams = TestSeams::open();
+        let logstream = seams.logstream();
+        let storage = seams.storage();
         let mut txn = storage.begin();
         txn.create_job(generated_job(7));
         txn.commit().await.expect("the write succeeds");

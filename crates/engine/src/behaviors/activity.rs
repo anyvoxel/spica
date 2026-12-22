@@ -391,15 +391,13 @@ mod tests {
     use crate::runtime::deps::{Clock, Deps};
     use crate::runtime::runnable_task::RunnableTask;
     use crate::runtime::scheduler::Scheduler;
-    use spica_logstream_memory::InMemoryLogStream;
+    use crate::testing::TestSeams;
     use spica_protocol::{
         Activity, ActivitySpec, ActivityState, ActivityStatus, Batch, ChangeKind, Completion,
         Continuation, Ending, Execution, ExecutionSpec, ExecutionState, ExecutionStatus, Fiber,
         FiberSpec, FiberStatus, FlowVersion, GeneratedSuffix, Job, JobSpec, JobState, JobStatus,
         ObjectKind, ObjectMeta, ObjectName, ObjectRef, ObjectUid, Termination, TerminationCode,
     };
-    use spica_storage::Storage;
-    use spica_storage_memory::InMemoryStorage;
     use spica_timer::Timer;
 
     /// A Pass with a literal output, the only definition shape this stage can run.
@@ -709,9 +707,9 @@ mod tests {
         frame: &Fiber,
         activity: &Activity,
         children: Vec<Fiber>,
-    ) -> Deps {
-        let storage = Arc::new(InMemoryStorage::default());
-        let mut txn = storage.begin();
+    ) -> TestSeams {
+        let deps = TestSeams::open();
+        let mut txn = deps.storage().begin();
         txn.create_flow_version(version.clone());
         txn.create_execution(execution.clone());
         txn.create_fiber(frame.clone());
@@ -721,7 +719,7 @@ mod tests {
         }
         txn.set_cursor(0);
         txn.commit().await.expect("the write succeeds");
-        Deps::new(storage)
+        deps
     }
 
     /// A projection holding the version, the run, its frame and the Activity to advance.
@@ -730,7 +728,7 @@ mod tests {
         execution: &Execution,
         frame: &Fiber,
         activity: &Activity,
-    ) -> Deps {
+    ) -> TestSeams {
         seeded_with_fibers(version, execution, frame, activity, Vec::new()).await
     }
 
@@ -740,7 +738,7 @@ mod tests {
         frame: &Fiber,
         activity: &Activity,
         now: i64,
-    ) -> (Deps, Arc<FixedClock>) {
+    ) -> (TestSeams, Arc<FixedClock>) {
         let mut deps = seeded(version, execution, frame, activity).await;
         let fixed = Arc::new(FixedClock(AtomicI64::new(now)));
         let clock: Arc<dyn Clock> = fixed.clone();
@@ -780,9 +778,9 @@ mod tests {
         frame: &Fiber,
         activity: &Activity,
         jobs: Vec<Job>,
-    ) -> Deps {
-        let storage = Arc::new(InMemoryStorage::default());
-        let mut txn = storage.begin();
+    ) -> TestSeams {
+        let deps = TestSeams::open();
+        let mut txn = deps.storage().begin();
         txn.create_flow_version(version.clone());
         txn.create_execution(execution.clone());
         txn.create_fiber(frame.clone());
@@ -792,7 +790,7 @@ mod tests {
         }
         txn.set_cursor(0);
         txn.commit().await.expect("the write succeeds");
-        Deps::new(storage)
+        deps
     }
 
     async fn seeded_with_jobs_at(
@@ -802,7 +800,7 @@ mod tests {
         activity: &Activity,
         jobs: Vec<Job>,
         now: i64,
-    ) -> (Deps, Arc<FixedClock>) {
+    ) -> (TestSeams, Arc<FixedClock>) {
         let mut deps = seeded_with_jobs(version, execution, frame, activity, jobs).await;
         let fixed = Arc::new(FixedClock(AtomicI64::new(now)));
         let clock: Arc<dyn Clock> = fixed.clone();
@@ -816,12 +814,10 @@ mod tests {
     }
 
     /// An enqueuer over seams nothing here reaches through, plus the queue the work it raises lands in.
-    fn queue() -> (Enqueuer, async_channel::Receiver<RunnableTask>) {
-        let (scheduler, runnable_tasks) = Scheduler::new(
-            Deps::new(Arc::new(InMemoryStorage::default())),
-            Arc::new(InMemoryLogStream::default()),
-        );
-        (Enqueuer::new(scheduler), runnable_tasks)
+    fn queue() -> (Enqueuer, async_channel::Receiver<RunnableTask>, TestSeams) {
+        let deps = TestSeams::open();
+        let (scheduler, runnable_tasks) = Scheduler::new(deps.deps(), deps.logstream());
+        (Enqueuer::new(scheduler), runnable_tasks, deps)
     }
 
     fn queued(runnable_tasks: &async_channel::Receiver<RunnableTask>) -> Option<ObjectKey> {
@@ -1521,7 +1517,7 @@ mod tests {
     /// A marked Activity raises its reconciler even after it finished: it still has itself to remove.
     #[test]
     fn a_marked_terminal_activity_raises_its_reconciler() {
-        let (queue, runnable_tasks) = queue();
+        let (queue, runnable_tasks, _seams) = queue();
         let version = version("orders", PASS_THROUGH);
         let (_run, _frame, mut activity) = started(&version, json!({}), "Init");
         activity.status.state = ActivityState::Completed {
@@ -1539,7 +1535,7 @@ mod tests {
     /// A cancelling Activity raises its reconciler: someone has to record the end it is heading for.
     #[test]
     fn a_cancelling_activity_raises_its_reconciler() {
-        let (queue, runnable_tasks) = queue();
+        let (queue, runnable_tasks, _seams) = queue();
         let version = version("orders", PASS_THROUGH);
         let (_run, _frame, mut activity) = started(&version, json!({}), "Init");
         activity.spec.stop = Some(StopCause::Cancel);
@@ -1553,7 +1549,7 @@ mod tests {
     /// An Activity's own removal raises nothing: the row is gone, so there is nothing to reconcile.
     #[test]
     fn a_removed_activity_raises_nothing() {
-        let (queue, runnable_tasks) = queue();
+        let (queue, runnable_tasks, _seams) = queue();
         let version = version("orders", PASS_THROUGH);
         let (_run, _frame, activity) = started(&version, json!({}), "Init");
 
@@ -2018,7 +2014,7 @@ mod tests {
     /// Map learns an item settled or is gone.
     #[test]
     fn an_item_frame_event_wakes_its_map() {
-        let (enqueuer, runnable_tasks) = queue();
+        let (enqueuer, runnable_tasks, _seams) = queue();
         let version = version("orders", MAP_ITEMS);
         let (run, _frame, activity) = started(&version, json!({}), "Each");
         let child = item(&run, &activity, 0, ExecutionState::Running);
@@ -2026,7 +2022,7 @@ mod tests {
         ActivityTaskDispatcher.changed(&Event::modified(child.clone()), &enqueuer);
         assert_eq!(queued(&runnable_tasks), Some(activity.meta.key()));
 
-        let (second, second_jobs) = queue();
+        let (second, second_jobs, _seams) = queue();
         ActivityTaskDispatcher.changed(&Event::deleted(child), &second);
         assert_eq!(queued(&second_jobs), Some(activity.meta.key()));
     }
