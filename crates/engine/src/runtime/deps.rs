@@ -12,6 +12,7 @@ use ulid::Ulid;
 pub use spica_timer::Clock;
 
 use crate::request::Request;
+use crate::runtime::committer::Committer;
 
 // TODO：Deps 这个名字太奇怪了，需要调整
 /// The ambient inputs a reconcile needs, so a dispatcher's signature does not grow one parameter per
@@ -24,6 +25,7 @@ pub struct Deps {
     pub(crate) sequences: Arc<dyn NameSequenceGenerator>,
     pub(crate) timer: Arc<Timer>,
     pub(crate) request_sender: Option<mpsc::UnboundedSender<Request>>,
+    pub(crate) committer: Arc<Committer>,
 }
 
 impl Deps {
@@ -36,6 +38,7 @@ impl Deps {
             sequences: Arc::new(AtomicNameSequenceGenerator::default()),
             timer: Arc::new(Timer::new(clock)),
             request_sender: None,
+            committer: Arc::new(Committer::new()),
         }
     }
 

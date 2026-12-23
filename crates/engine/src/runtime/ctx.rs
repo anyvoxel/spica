@@ -6,6 +6,7 @@ use tokio::sync::mpsc;
 
 use crate::request::Request;
 use crate::runtime::SideEffects;
+use crate::runtime::committer::ActiveTransaction;
 use crate::runtime::deps::{Clock, Deps, NameSequenceGenerator, UidGenerator};
 use crate::runtime::txn::Txn;
 
@@ -33,7 +34,7 @@ pub struct ReconcileCtx<'a> {
 impl<'a> ReconcileCtx<'a> {
     pub(crate) fn new(deps: &'a Deps) -> Result<Self, ExecutionError> {
         Ok(Self {
-            txn: Txn::new(deps.storage.as_ref())?,
+            txn: Txn::new_tracked(deps.storage.as_ref(), Arc::clone(&deps.committer))?,
             clock: Arc::clone(&deps.clock),
             uids: Arc::clone(&deps.uids),
             sequences: Arc::clone(&deps.sequences),
@@ -119,7 +120,12 @@ impl<'a> ReconcileCtx<'a> {
         std::mem::take(&mut self.side_effects)
     }
 
+    #[cfg(test)]
     pub(crate) fn into_batch(self) -> Batch {
         self.txn.into_batch()
+    }
+
+    pub(crate) fn finish(self) -> (Batch, Option<ActiveTransaction>) {
+        self.txn.finish()
     }
 }

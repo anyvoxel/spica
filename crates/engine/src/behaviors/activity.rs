@@ -136,9 +136,9 @@ impl Task for ActivityReconciler {
         // TODO：这个没必要，检查每一层是否 ok，每个对象关注自己的，等待上层把操作传下来即可
         match machine::chain_is_active(ctx, &fiber).await {
             Ok(true) => {}
-            // An owner on the chain is leaving: its mark is about to reach this Activity as well.
+            // An owner on the chain is stopping or leaving; it carries the outcome to this Activity.
             Ok(false) => {
-                debug!(activity = %self.key, "an owner of the activity is being deleted");
+                debug!(activity = %self.key, "an owner of the activity is stopping or being deleted");
                 return Ok(());
             }
             Err(MachineError::Storage(error)) => return Err(error),

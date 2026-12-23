@@ -309,6 +309,12 @@ impl Engine {
     /// candidates, but the claim itself still goes through each Job's own key. Two workers polling at once
     /// may both see the same row, but only one claim is accepted — the other is refused, and the poll
     /// carries on with the rest rather than failing.
+    // TODO: expose a server-side Resource-keyed ClaimJobs request where one reconcile selects multiple
+    // claimable Jobs; this client-side read-then-claim loop is only temporary. To narrow conflicts, either
+    // scope reads to the resource and serialize selection per resource, or narrow the read set semantically:
+    // under a best-effort claim contract only the selected Job keys (and any shared resource invariant) need
+    // to be read, since unselected jobs do not affect the claims. A read-for-update lock on selected rows
+    // can later reduce recomputation. Overlapping batches and retry herds are still to be designed.
     pub async fn poll_jobs(
         &self,
         worker: &str,
