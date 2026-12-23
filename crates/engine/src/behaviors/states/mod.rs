@@ -37,7 +37,7 @@ pub(crate) const QUERY_EVALUATION_ERROR: &str = "States.QueryEvaluationError";
 
 /// Run one state of the machine to its end, through the Activity that activated it.
 pub(crate) async fn reconcile_state(
-    ctx: &mut ReconcileCtx,
+    ctx: &mut ReconcileCtx<'_>,
     activity: Activity,
     state: &CompiledState,
     fiber: &Fiber,
@@ -127,7 +127,7 @@ pub(crate) fn evaluate_assign(
 
 /// End the step as ASL's query evaluation error, carrying the cause that names what failed.
 pub(crate) async fn fail_query_evaluation(
-    ctx: &mut ReconcileCtx,
+    ctx: &mut ReconcileCtx<'_>,
     activity: Activity,
     cause: String,
 ) -> Result<(), ExecutionError> {
@@ -146,7 +146,7 @@ pub(crate) async fn fail_query_evaluation(
 /// The step itself completed — it ran and produced an ending — so what settles the run is the ending, not
 /// the step's state.
 pub(crate) async fn complete_failed_step(
-    ctx: &mut ReconcileCtx,
+    ctx: &mut ReconcileCtx<'_>,
     mut activity: Activity,
     error: Option<String>,
     cause: Option<String>,
@@ -169,7 +169,7 @@ pub(crate) async fn complete_failed_step(
 /// Every shape the engine does not support lands here rather than in an error: a definition the engine
 /// cannot run is a fact about the run, not a fault of the engine.
 pub(crate) async fn terminate_inconsistent(
-    ctx: &mut ReconcileCtx,
+    ctx: &mut ReconcileCtx<'_>,
     activity: Activity,
     reason: String,
 ) -> Result<(), ExecutionError> {

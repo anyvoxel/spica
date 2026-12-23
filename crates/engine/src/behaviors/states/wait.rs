@@ -24,7 +24,7 @@ enum DeadlineError {
 
 impl WaitStateReconciler {
     pub(crate) async fn reconcile(
-        ctx: &mut ReconcileCtx,
+        ctx: &mut ReconcileCtx<'_>,
         mut activity: Activity,
         wait: &CompiledWaitState,
     ) -> Result<(), ExecutionError> {
@@ -63,7 +63,7 @@ impl WaitStateReconciler {
     }
 
     async fn complete(
-        ctx: &mut ReconcileCtx,
+        ctx: &mut ReconcileCtx<'_>,
         mut activity: Activity,
         wait: &CompiledWaitState,
         continuation: Continuation,

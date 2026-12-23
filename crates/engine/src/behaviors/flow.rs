@@ -77,7 +77,7 @@ impl Task for CreateFlow {
         &self.key
     }
 
-    async fn reconcile(&self, ctx: &mut ReconcileCtx) -> Result<(), ExecutionError> {
+    async fn reconcile(&self, ctx: &mut ReconcileCtx<'_>) -> Result<(), ExecutionError> {
         if ctx.txn().get_flow(&self.key).await?.is_some() {
             // The name is taken, and a create may not take it over: say which one it is so the caller can
             // publish to it instead. The refusal is a side effect because only the job knows the reconcile
@@ -143,7 +143,7 @@ impl Task for PublishFlowVersion {
         &self.key
     }
 
-    async fn reconcile(&self, ctx: &mut ReconcileCtx) -> Result<(), ExecutionError> {
+    async fn reconcile(&self, ctx: &mut ReconcileCtx<'_>) -> Result<(), ExecutionError> {
         let Some(mut flow) = ctx.txn().get_flow(&self.key).await? else {
             // A version needs a flow to point at. None existing means the caller named a flow that was
             // never created (or is gone), which publishing cannot repair — only a create can.
@@ -281,7 +281,8 @@ mod tests {
     #[tokio::test]
     async fn creating_an_existing_flow_is_refused() {
         let deps = TestSeams::open();
-        let mut txn = crate::testing::txn(&deps.storage());
+        let storage = deps.storage();
+        let mut txn = crate::testing::txn(&storage);
         txn.create_flow(flow("orders", 100));
         let batch = txn.into_batch();
         crate::testing::apply_events(&deps.storage(), batch.events()).await;
@@ -314,7 +315,8 @@ mod tests {
     #[tokio::test]
     async fn publishing_stages_a_new_version_and_moves_the_pointer_together() {
         let deps = TestSeams::open();
-        let mut txn = crate::testing::txn(&deps.storage());
+        let storage = deps.storage();
+        let mut txn = crate::testing::txn(&storage);
         txn.create_flow(flow("orders", 100));
         let batch = txn.into_batch();
         crate::testing::apply_events(&deps.storage(), batch.events()).await;
@@ -414,7 +416,8 @@ mod tests {
     #[tokio::test]
     async fn creating_or_publishing_an_invalid_definition_is_refused() {
         let seams = TestSeams::open();
-        let mut txn = crate::testing::txn(&seams.storage());
+        let storage = seams.storage();
+        let mut txn = crate::testing::txn(&storage);
         txn.create_flow(flow("orders", 100));
         let batch = txn.into_batch();
         crate::testing::apply_events(&seams.storage(), batch.events()).await;

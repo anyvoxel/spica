@@ -78,7 +78,7 @@ impl Task for FiberReconciler {
         &self.key
     }
 
-    async fn reconcile(&self, ctx: &mut ReconcileCtx) -> Result<(), ExecutionError> {
+    async fn reconcile(&self, ctx: &mut ReconcileCtx<'_>) -> Result<(), ExecutionError> {
         let Some(fiber) = ctx.txn().get_fiber(&self.key).await? else {
             return Ok(());
         };
@@ -104,7 +104,7 @@ impl FiberReconciler {
     /// otherwise read the step it waits on and either wait some more or follow what that step recorded.
     async fn reconcile_running(
         &self,
-        ctx: &mut ReconcileCtx,
+        ctx: &mut ReconcileCtx<'_>,
         fiber: Fiber,
     ) -> Result<(), ExecutionError> {
         let Some(current) = fiber.status.current_activity.clone() else {
@@ -164,7 +164,7 @@ impl FiberReconciler {
     /// scope it holds.
     async fn activate_start(
         &self,
-        ctx: &mut ReconcileCtx,
+        ctx: &mut ReconcileCtx<'_>,
         mut fiber: Fiber,
     ) -> Result<(), ExecutionError> {
         let execution_key = ObjectKey::from(&fiber.spec.execution);
@@ -262,7 +262,7 @@ impl FiberReconciler {
     /// ends with the step's output or the step that runs next is activated.
     async fn complete_step(
         &self,
-        ctx: &mut ReconcileCtx,
+        ctx: &mut ReconcileCtx<'_>,
         mut fiber: Fiber,
         activity: Activity,
         output: Value,
@@ -361,7 +361,7 @@ impl FiberReconciler {
     /// both halves of the stop are on the log, and a crash between them replays the half that is missing.
     async fn reconcile_stop(
         &self,
-        ctx: &mut ReconcileCtx,
+        ctx: &mut ReconcileCtx<'_>,
         mut fiber: Fiber,
         cause: StopCause,
     ) -> Result<(), ExecutionError> {
@@ -423,7 +423,7 @@ impl FiberReconciler {
     /// steps still running are ended before the frame settles `Terminated`.
     async fn terminate_fiber(
         &self,
-        ctx: &mut ReconcileCtx,
+        ctx: &mut ReconcileCtx<'_>,
         fiber: Fiber,
         termination: Termination,
     ) -> Result<(), ExecutionError> {
@@ -439,7 +439,7 @@ impl FiberReconciler {
     /// and the `Deleted` event that follows is what brings this task back to look again.
     async fn reconcile_deletion(
         &self,
-        ctx: &mut ReconcileCtx,
+        ctx: &mut ReconcileCtx<'_>,
         fiber: Fiber,
     ) -> Result<(), ExecutionError> {
         let owned = owned_activities(ctx, &fiber).await?;
@@ -483,7 +483,7 @@ fn stop_cause(fiber: &Fiber) -> Option<StopCause> {
 /// Every Activity this frame owns, addressed by the frame's own reference so a recreated frame's children
 /// are not taken for this one's.
 async fn owned_activities(
-    ctx: &mut ReconcileCtx,
+    ctx: &mut ReconcileCtx<'_>,
     fiber: &Fiber,
 ) -> Result<Vec<Activity>, ExecutionError> {
     let owner = fiber.meta.reference();
@@ -680,7 +680,8 @@ mod tests {
         activities: Vec<Activity>,
     ) -> TestSeams {
         let deps = TestSeams::open();
-        let mut txn = crate::testing::txn(&deps.storage());
+        let storage = deps.storage();
+        let mut txn = crate::testing::txn(&storage);
         txn.create_flow_version(version.clone());
         txn.create_execution(run.clone());
         txn.create_fiber(frame.clone());
@@ -1050,7 +1051,8 @@ mod tests {
         let run = execution(&version, json!({}));
         let frame = fiber(&run);
         let deps = TestSeams::open();
-        let mut txn = crate::testing::txn(&deps.storage());
+        let storage = deps.storage();
+        let mut txn = crate::testing::txn(&storage);
         txn.create_flow_version(version.clone());
         txn.create_fiber(frame.clone());
         let batch = txn.into_batch();
@@ -1475,7 +1477,8 @@ mod tests {
             },
         };
         let deps = TestSeams::open();
-        let mut txn = crate::testing::txn(&deps.storage());
+        let storage = deps.storage();
+        let mut txn = crate::testing::txn(&storage);
         txn.create_flow_version(version.clone());
         txn.create_execution(run.clone());
         txn.create_fiber(root.clone());
@@ -1527,7 +1530,8 @@ mod tests {
             Some(path("Fan").branch(1).state("B")),
         );
         let deps = TestSeams::open();
-        let mut txn = crate::testing::txn(&deps.storage());
+        let storage = deps.storage();
+        let mut txn = crate::testing::txn(&storage);
         txn.create_flow_version(version.clone());
         txn.create_execution(run.clone());
         txn.create_fiber(root.clone());
@@ -1579,7 +1583,8 @@ mod tests {
             Some(path("Fan").branch(2).state("Missing")),
         );
         let deps = TestSeams::open();
-        let mut txn = crate::testing::txn(&deps.storage());
+        let storage = deps.storage();
+        let mut txn = crate::testing::txn(&storage);
         txn.create_flow_version(version.clone());
         txn.create_execution(run.clone());
         txn.create_fiber(root.clone());

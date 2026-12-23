@@ -170,7 +170,7 @@ impl Task for JobReconciler {
         &self.key
     }
 
-    async fn reconcile(&self, ctx: &mut ReconcileCtx) -> Result<(), ExecutionError> {
+    async fn reconcile(&self, ctx: &mut ReconcileCtx<'_>) -> Result<(), ExecutionError> {
         let Some(job) = ctx.txn().get_job(&self.key).await? else {
             // An intent aimed at a job that is gone cannot be settled on a row that no longer exists: the
             // caller — a worker, or a step whose job is already removed — hears that it is absent.
@@ -206,7 +206,7 @@ impl JobReconciler {
     /// even if no worker ever reports back; one whose lease ran out becomes claimable again. Registering on
     /// every look re-arms the in-memory timer after a restart, since the claimed row is the durable record of
     /// when the release is due.
-    async fn converge(ctx: &mut ReconcileCtx, mut job: Job) -> Result<(), ExecutionError> {
+    async fn converge(ctx: &mut ReconcileCtx<'_>, mut job: Job) -> Result<(), ExecutionError> {
         let JobState::Running { claim } = &job.status.state else {
             // A pending job waits for a worker to claim it; a terminal one recorded its outcome.
             return Ok(());
@@ -226,7 +226,7 @@ impl JobReconciler {
     /// Accept the claim, or name why it cannot be: a live lease belongs to another worker, and a settled job
     /// has no work left to take.
     async fn claim(
-        ctx: &mut ReconcileCtx,
+        ctx: &mut ReconcileCtx<'_>,
         mut job: Job,
         worker: &str,
         lease_seconds: i64,
@@ -275,7 +275,7 @@ impl JobReconciler {
     }
 
     async fn complete(
-        ctx: &mut ReconcileCtx,
+        ctx: &mut ReconcileCtx<'_>,
         mut job: Job,
         worker: &str,
         output: Value,
@@ -293,7 +293,7 @@ impl JobReconciler {
     }
 
     async fn fail(
-        ctx: &mut ReconcileCtx,
+        ctx: &mut ReconcileCtx<'_>,
         mut job: Job,
         worker: &str,
         error: String,
@@ -314,7 +314,7 @@ impl JobReconciler {
     /// End a job before a worker settles it. A job that already recorded an outcome keeps it: the stop has
     /// nothing left to end.
     async fn stop(
-        ctx: &mut ReconcileCtx,
+        ctx: &mut ReconcileCtx<'_>,
         mut job: Job,
         cause: StopCause,
     ) -> Result<(), ExecutionError> {
@@ -333,7 +333,7 @@ impl JobReconciler {
     }
 
     /// A Job owns nothing, so its removal is one entry: there is no child to wait for.
-    async fn delete(ctx: &mut ReconcileCtx, job: Job) -> Result<(), ExecutionError> {
+    async fn delete(ctx: &mut ReconcileCtx<'_>, job: Job) -> Result<(), ExecutionError> {
         info!(job = %job.meta.key(), "a job was removed");
         ctx.txn().delete_job(job).await;
         Ok(())
@@ -341,7 +341,7 @@ impl JobReconciler {
 
     /// Tell the caller the intent was refused. An internal intent has no caller: nothing was written, and
     /// the parent keeps re-deriving it until the job is there or the parent is gone.
-    fn refuse(&self, ctx: &mut ReconcileCtx, error: ExecutionError) {
+    fn refuse(&self, ctx: &mut ReconcileCtx<'_>, error: ExecutionError) {
         match &self.action {
             JobAction::Claim { reply, .. }
             | JobAction::Complete { reply, .. }
@@ -357,7 +357,7 @@ impl JobReconciler {
 /// Settle a request on its own answer: the refusal is a side effect, so it is delivered the moment the job is
 /// known to have written nothing.
 fn refuse(
-    ctx: &mut ReconcileCtx,
+    ctx: &mut ReconcileCtx<'_>,
     reply: &Reply<Job>,
     error: ExecutionError,
 ) -> Result<(), ExecutionError> {
@@ -456,7 +456,8 @@ mod tests {
 
     async fn seeded(job: Job, now: i64) -> (TestSeams, Arc<FixedClock>) {
         let mut deps = TestSeams::open();
-        let mut txn = crate::testing::txn(&deps.storage());
+        let storage = deps.storage();
+        let mut txn = crate::testing::txn(&storage);
         txn.create_job(job);
         let batch = txn.into_batch();
         crate::testing::apply_events(&deps.storage(), batch.events()).await;

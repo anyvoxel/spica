@@ -15,7 +15,7 @@ pub(crate) struct ChoiceStateReconciler;
 
 impl ChoiceStateReconciler {
     pub(crate) async fn reconcile(
-        ctx: &mut ReconcileCtx,
+        ctx: &mut ReconcileCtx<'_>,
         mut activity: Activity,
         choice: &CompiledChoiceState,
     ) -> Result<(), ExecutionError> {

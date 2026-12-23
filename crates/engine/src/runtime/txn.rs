@@ -1,419 +1,342 @@
-use std::collections::BTreeMap;
 use std::future::Future;
-use std::sync::Arc;
 
 use tracing::debug;
 
+use spica_logstream::Lsn;
 use spica_protocol::{
     Activity, Batch, ChangeKind, Event, Execution, ExecutionError, Fiber, Flow, FlowVersion, Job,
     Object, ObjectKey, ObjectKindMarker, ObjectMeta,
 };
-use spica_storage::{Mutation, Storage};
+use spica_storage::{Mutation, ReadSet, Session, Storage, WriteSet};
 
-/// One reconcile's staged writes, read back on top of what is committed.
+/// One reconcile's writes, staged in a snapshot session and read back through it.
 ///
 /// A write lands according to the row it replaces: creates always stage, while updates and deletes need the
 /// row they name, in the same incarnation, in what this session can see. That is what keeps a stale write
 /// from resurrecting a deleted row or overwriting the next incarnation of a name.
-pub struct Txn {
-    storage: Arc<dyn Storage>,
-    /// `Some` is a create or an update, `None` a removal: the log needs to know which of the two a staged
-    /// key holds before the batch is built.
-    staged_flows: BTreeMap<ObjectKey, Option<Flow>>,
-    staged_flow_versions: BTreeMap<ObjectKey, Option<FlowVersion>>,
-    staged_executions: BTreeMap<ObjectKey, Option<Execution>>,
-    staged_fibers: BTreeMap<ObjectKey, Option<Fiber>>,
-    staged_activities: BTreeMap<ObjectKey, Option<Activity>>,
-    staged_jobs: BTreeMap<ObjectKey, Option<Job>>,
+pub struct Txn<'a> {
+    session: Box<dyn Session + 'a>,
     events: Vec<Event>,
-    /// The first failure of a guard's read. A write that could not be guarded must not be staged, and a batch
-    /// missing a write it was asked for must not land silently, so the fault fails the whole batch.
+    /// The first failure of a guard's read or a staged write. A write that could not be guarded must not be
+    /// staged, and a batch missing a write it was asked for must not land silently, so the fault fails the
+    /// whole batch.
     fault: Option<String>,
 }
 
-impl Txn {
-    pub(crate) fn new(storage: Arc<dyn Storage>) -> Self {
-        Self {
-            storage,
-            staged_flows: BTreeMap::new(),
-            staged_flow_versions: BTreeMap::new(),
-            staged_executions: BTreeMap::new(),
-            staged_fibers: BTreeMap::new(),
-            staged_activities: BTreeMap::new(),
-            staged_jobs: BTreeMap::new(),
+impl<'a> Txn<'a> {
+    pub(crate) fn new(storage: &'a dyn Storage) -> Result<Self, ExecutionError> {
+        Ok(Self {
+            session: storage.begin()?,
             events: Vec::new(),
             fault: None,
-        }
+        })
     }
 
-    /// The row this transaction can see at `key`: what it staged — including a staged removal, which hides
-    /// the committed row — or else what is committed.
-    async fn current<T: Clone>(
-        &mut self,
-        staged: Option<Option<T>>,
-        read: impl Future<Output = Result<Option<T>, ExecutionError>>,
-    ) -> Option<T> {
-        if let Some(row) = staged {
-            return row;
-        }
-        match read.await {
-            Ok(row) => row,
+    fn stage_mutation(&mut self, mutation: Mutation) -> bool {
+        match self.session.stage(mutation) {
+            Ok(()) => true,
             Err(error) => {
                 self.fault.get_or_insert_with(|| error.to_string());
-                None
+                false
             }
         }
     }
 
     pub fn create_flow(&mut self, flow: Flow) {
-        self.staged_flows
-            .insert(flow.meta.key(), Some(flow.clone()));
-        self.events.push(Event::created(flow));
+        if self.stage_mutation(Mutation::PutFlow(flow.clone())) {
+            self.events.push(Event::created(flow));
+        }
     }
 
     pub async fn update_flow(&mut self, flow: Flow) {
         let key = flow.meta.key();
-        let staged = self.staged_flows.get(&key).cloned();
-        let storage = Arc::clone(&self.storage);
-        let Some(committed) = self.current(staged, storage.get_flow(&key)).await else {
+        let Some(current) = read_or_fault(&mut self.fault, self.session.get_flow(&key)).await
+        else {
             debug!(key = %key, "dropped an update: the row no longer exists");
             return;
         };
-        if committed.meta.uid != flow.meta.uid {
+        if current.meta.uid != flow.meta.uid {
             debug!(key = %key, "dropped an update: the row belongs to another incarnation");
             return;
         }
         let mut flow = flow;
-        keep_deletion_timestamp(&mut flow.meta, committed.meta.deletion_timestamp);
-        self.staged_flows.insert(key, Some(flow.clone()));
-        self.events.push(Event::modified(flow));
+        keep_deletion_timestamp(&mut flow.meta, current.meta.deletion_timestamp);
+        if self.stage_mutation(Mutation::PutFlow(flow.clone())) {
+            self.events.push(Event::modified(flow));
+        }
     }
 
     pub async fn delete_flow(&mut self, flow: Flow) {
         let key = flow.meta.key();
-        let staged = self.staged_flows.get(&key).cloned();
-        let storage = Arc::clone(&self.storage);
-        let Some(committed) = self.current(staged, storage.get_flow(&key)).await else {
+        let Some(current) = read_or_fault(&mut self.fault, self.session.get_flow(&key)).await
+        else {
             debug!(key = %key, "dropped a delete: the row no longer exists");
             return;
         };
-        if committed.meta.uid != flow.meta.uid {
+        if current.meta.uid != flow.meta.uid {
             debug!(key = %key, "dropped a delete: the row belongs to another incarnation");
             return;
         }
-        self.staged_flows.insert(key, None);
-        self.events.push(Event::deleted(flow));
+        if self.stage_mutation(Mutation::DeleteFlow(key)) {
+            self.events.push(Event::deleted(flow));
+        }
     }
 
     pub fn create_flow_version(&mut self, version: FlowVersion) {
-        self.staged_flow_versions
-            .insert(version.meta.key(), Some(version.clone()));
-        self.events.push(Event::created(version));
+        if self.stage_mutation(Mutation::PutFlowVersion(version.clone())) {
+            self.events.push(Event::created(version));
+        }
     }
 
     pub async fn update_flow_version(&mut self, version: FlowVersion) {
         let key = version.meta.key();
-        let staged = self.staged_flow_versions.get(&key).cloned();
-        let storage = Arc::clone(&self.storage);
-        let Some(committed) = self.current(staged, storage.get_flow_version(&key)).await else {
+        let Some(current) =
+            read_or_fault(&mut self.fault, self.session.get_flow_version(&key)).await
+        else {
             debug!(key = %key, "dropped an update: the row no longer exists");
             return;
         };
-        if committed.meta.uid != version.meta.uid {
+        if current.meta.uid != version.meta.uid {
             debug!(key = %key, "dropped an update: the row belongs to another incarnation");
             return;
         }
         let mut version = version;
-        keep_deletion_timestamp(&mut version.meta, committed.meta.deletion_timestamp);
-        self.staged_flow_versions.insert(key, Some(version.clone()));
-        self.events.push(Event::modified(version));
+        keep_deletion_timestamp(&mut version.meta, current.meta.deletion_timestamp);
+        if self.stage_mutation(Mutation::PutFlowVersion(version.clone())) {
+            self.events.push(Event::modified(version));
+        }
     }
 
     pub async fn delete_flow_version(&mut self, version: FlowVersion) {
         let key = version.meta.key();
-        let staged = self.staged_flow_versions.get(&key).cloned();
-        let storage = Arc::clone(&self.storage);
-        let Some(committed) = self.current(staged, storage.get_flow_version(&key)).await else {
+        let Some(current) =
+            read_or_fault(&mut self.fault, self.session.get_flow_version(&key)).await
+        else {
             debug!(key = %key, "dropped a delete: the row no longer exists");
             return;
         };
-        if committed.meta.uid != version.meta.uid {
+        if current.meta.uid != version.meta.uid {
             debug!(key = %key, "dropped a delete: the row belongs to another incarnation");
             return;
         }
-        self.staged_flow_versions.insert(key, None);
-        self.events.push(Event::deleted(version));
+        if self.stage_mutation(Mutation::DeleteFlowVersion(key)) {
+            self.events.push(Event::deleted(version));
+        }
     }
 
     pub fn create_execution(&mut self, execution: Execution) {
-        self.staged_executions
-            .insert(execution.meta.key(), Some(execution.clone()));
-        self.events.push(Event::created(execution));
+        if self.stage_mutation(Mutation::PutExecution(execution.clone())) {
+            self.events.push(Event::created(execution));
+        }
     }
 
     pub async fn update_execution(&mut self, execution: Execution) {
         let key = execution.meta.key();
-        let staged = self.staged_executions.get(&key).cloned();
-        let storage = Arc::clone(&self.storage);
-        let Some(committed) = self.current(staged, storage.get_execution(&key)).await else {
+        let Some(current) = read_or_fault(&mut self.fault, self.session.get_execution(&key)).await
+        else {
             debug!(key = %key, "dropped an update: the row no longer exists");
             return;
         };
-        if committed.meta.uid != execution.meta.uid {
+        if current.meta.uid != execution.meta.uid {
             debug!(key = %key, "dropped an update: the row belongs to another incarnation");
             return;
         }
         let mut execution = execution;
-        keep_deletion_timestamp(&mut execution.meta, committed.meta.deletion_timestamp);
-        self.staged_executions.insert(key, Some(execution.clone()));
-        self.events.push(Event::modified(execution));
+        keep_deletion_timestamp(&mut execution.meta, current.meta.deletion_timestamp);
+        if self.stage_mutation(Mutation::PutExecution(execution.clone())) {
+            self.events.push(Event::modified(execution));
+        }
     }
 
     pub async fn delete_execution(&mut self, execution: Execution) {
         let key = execution.meta.key();
-        let staged = self.staged_executions.get(&key).cloned();
-        let storage = Arc::clone(&self.storage);
-        let Some(committed) = self.current(staged, storage.get_execution(&key)).await else {
+        let Some(current) = read_or_fault(&mut self.fault, self.session.get_execution(&key)).await
+        else {
             debug!(key = %key, "dropped a delete: the row no longer exists");
             return;
         };
-        if committed.meta.uid != execution.meta.uid {
+        if current.meta.uid != execution.meta.uid {
             debug!(key = %key, "dropped a delete: the row belongs to another incarnation");
             return;
         }
-        self.staged_executions.insert(key, None);
-        self.events.push(Event::deleted(execution));
+        if self.stage_mutation(Mutation::DeleteExecution(key)) {
+            self.events.push(Event::deleted(execution));
+        }
     }
 
     pub fn create_fiber(&mut self, fiber: Fiber) {
-        self.staged_fibers
-            .insert(fiber.meta.key(), Some(fiber.clone()));
-        self.events.push(Event::created(fiber));
+        if self.stage_mutation(Mutation::PutFiber(fiber.clone())) {
+            self.events.push(Event::created(fiber));
+        }
     }
 
     pub async fn update_fiber(&mut self, fiber: Fiber) {
         let key = fiber.meta.key();
-        let staged = self.staged_fibers.get(&key).cloned();
-        let storage = Arc::clone(&self.storage);
-        let Some(committed) = self.current(staged, storage.get_fiber(&key)).await else {
+        let Some(current) = read_or_fault(&mut self.fault, self.session.get_fiber(&key)).await
+        else {
             debug!(key = %key, "dropped an update: the row no longer exists");
             return;
         };
-        if committed.meta.uid != fiber.meta.uid {
+        if current.meta.uid != fiber.meta.uid {
             debug!(key = %key, "dropped an update: the row belongs to another incarnation");
             return;
         }
         let mut fiber = fiber;
-        keep_deletion_timestamp(&mut fiber.meta, committed.meta.deletion_timestamp);
-        self.staged_fibers.insert(key, Some(fiber.clone()));
-        self.events.push(Event::modified(fiber));
+        keep_deletion_timestamp(&mut fiber.meta, current.meta.deletion_timestamp);
+        if self.stage_mutation(Mutation::PutFiber(fiber.clone())) {
+            self.events.push(Event::modified(fiber));
+        }
     }
 
     pub async fn delete_fiber(&mut self, fiber: Fiber) {
         let key = fiber.meta.key();
-        let staged = self.staged_fibers.get(&key).cloned();
-        let storage = Arc::clone(&self.storage);
-        let Some(committed) = self.current(staged, storage.get_fiber(&key)).await else {
+        let Some(current) = read_or_fault(&mut self.fault, self.session.get_fiber(&key)).await
+        else {
             debug!(key = %key, "dropped a delete: the row no longer exists");
             return;
         };
-        if committed.meta.uid != fiber.meta.uid {
+        if current.meta.uid != fiber.meta.uid {
             debug!(key = %key, "dropped a delete: the row belongs to another incarnation");
             return;
         }
-        self.staged_fibers.insert(key, None);
-        self.events.push(Event::deleted(fiber));
+        if self.stage_mutation(Mutation::DeleteFiber(key)) {
+            self.events.push(Event::deleted(fiber));
+        }
     }
 
     pub fn create_activity(&mut self, activity: Activity) {
-        self.staged_activities
-            .insert(activity.meta.key(), Some(activity.clone()));
-        self.events.push(Event::created(activity));
+        if self.stage_mutation(Mutation::PutActivity(activity.clone())) {
+            self.events.push(Event::created(activity));
+        }
     }
 
     pub async fn update_activity(&mut self, activity: Activity) {
         let key = activity.meta.key();
-        let staged = self.staged_activities.get(&key).cloned();
-        let storage = Arc::clone(&self.storage);
-        let Some(committed) = self.current(staged, storage.get_activity(&key)).await else {
+        let Some(current) = read_or_fault(&mut self.fault, self.session.get_activity(&key)).await
+        else {
             debug!(key = %key, "dropped an update: the row no longer exists");
             return;
         };
-        if committed.meta.uid != activity.meta.uid {
+        if current.meta.uid != activity.meta.uid {
             debug!(key = %key, "dropped an update: the row belongs to another incarnation");
             return;
         }
         let mut activity = activity;
-        keep_deletion_timestamp(&mut activity.meta, committed.meta.deletion_timestamp);
-        self.staged_activities.insert(key, Some(activity.clone()));
-        self.events.push(Event::modified(activity));
+        keep_deletion_timestamp(&mut activity.meta, current.meta.deletion_timestamp);
+        if self.stage_mutation(Mutation::PutActivity(activity.clone())) {
+            self.events.push(Event::modified(activity));
+        }
     }
 
     pub async fn delete_activity(&mut self, activity: Activity) {
         let key = activity.meta.key();
-        let staged = self.staged_activities.get(&key).cloned();
-        let storage = Arc::clone(&self.storage);
-        let Some(committed) = self.current(staged, storage.get_activity(&key)).await else {
+        let Some(current) = read_or_fault(&mut self.fault, self.session.get_activity(&key)).await
+        else {
             debug!(key = %key, "dropped a delete: the row no longer exists");
             return;
         };
-        if committed.meta.uid != activity.meta.uid {
+        if current.meta.uid != activity.meta.uid {
             debug!(key = %key, "dropped a delete: the row belongs to another incarnation");
             return;
         }
-        self.staged_activities.insert(key, None);
-        self.events.push(Event::deleted(activity));
+        if self.stage_mutation(Mutation::DeleteActivity(key)) {
+            self.events.push(Event::deleted(activity));
+        }
     }
 
     pub fn create_job(&mut self, job: Job) {
-        self.staged_jobs.insert(job.meta.key(), Some(job.clone()));
-        self.events.push(Event::created(job));
+        if self.stage_mutation(Mutation::PutJob(job.clone())) {
+            self.events.push(Event::created(job));
+        }
     }
 
     pub async fn update_job(&mut self, job: Job) {
         let key = job.meta.key();
-        let staged = self.staged_jobs.get(&key).cloned();
-        let storage = Arc::clone(&self.storage);
-        let Some(committed) = self.current(staged, storage.get_job(&key)).await else {
+        let Some(current) = read_or_fault(&mut self.fault, self.session.get_job(&key)).await else {
             debug!(key = %key, "dropped an update: the row no longer exists");
             return;
         };
-        if committed.meta.uid != job.meta.uid {
+        if current.meta.uid != job.meta.uid {
             debug!(key = %key, "dropped an update: the row belongs to another incarnation");
             return;
         }
         let mut job = job;
-        keep_deletion_timestamp(&mut job.meta, committed.meta.deletion_timestamp);
-        self.staged_jobs.insert(key, Some(job.clone()));
-        self.events.push(Event::modified(job));
+        keep_deletion_timestamp(&mut job.meta, current.meta.deletion_timestamp);
+        if self.stage_mutation(Mutation::PutJob(job.clone())) {
+            self.events.push(Event::modified(job));
+        }
     }
 
     pub async fn delete_job(&mut self, job: Job) {
         let key = job.meta.key();
-        let staged = self.staged_jobs.get(&key).cloned();
-        let storage = Arc::clone(&self.storage);
-        let Some(committed) = self.current(staged, storage.get_job(&key)).await else {
+        let Some(current) = read_or_fault(&mut self.fault, self.session.get_job(&key)).await else {
             debug!(key = %key, "dropped a delete: the row no longer exists");
             return;
         };
-        if committed.meta.uid != job.meta.uid {
+        if current.meta.uid != job.meta.uid {
             debug!(key = %key, "dropped a delete: the row belongs to another incarnation");
             return;
         }
-        self.staged_jobs.insert(key, None);
-        self.events.push(Event::deleted(job));
+        if self.stage_mutation(Mutation::DeleteJob(key)) {
+            self.events.push(Event::deleted(job));
+        }
     }
 
-    pub async fn get_flow(&self, key: &ObjectKey) -> Result<Option<Flow>, ExecutionError> {
-        // Last staged write wins, so a row this transaction wrote twice reads back as it will be.
-        if let Some(staged) = self.staged_flows.get(key) {
-            return Ok(staged.clone());
-        }
-        self.storage.get_flow(key).await
+    pub async fn get_flow(&mut self, key: &ObjectKey) -> Result<Option<Flow>, ExecutionError> {
+        self.session.get_flow(key).await
     }
 
     pub async fn get_flow_version(
-        &self,
+        &mut self,
         key: &ObjectKey,
     ) -> Result<Option<FlowVersion>, ExecutionError> {
-        if let Some(staged) = self.staged_flow_versions.get(key) {
-            return Ok(staged.clone());
-        }
-        self.storage.get_flow_version(key).await
+        self.session.get_flow_version(key).await
     }
 
     pub async fn get_execution(
-        &self,
+        &mut self,
         key: &ObjectKey,
     ) -> Result<Option<Execution>, ExecutionError> {
-        if let Some(staged) = self.staged_executions.get(key) {
-            return Ok(staged.clone());
-        }
-        self.storage.get_execution(key).await
+        self.session.get_execution(key).await
     }
 
-    pub async fn get_fiber(&self, key: &ObjectKey) -> Result<Option<Fiber>, ExecutionError> {
-        if let Some(staged) = self.staged_fibers.get(key) {
-            return Ok(staged.clone());
-        }
-        self.storage.get_fiber(key).await
+    pub async fn get_fiber(&mut self, key: &ObjectKey) -> Result<Option<Fiber>, ExecutionError> {
+        self.session.get_fiber(key).await
     }
 
-    pub async fn get_activity(&self, key: &ObjectKey) -> Result<Option<Activity>, ExecutionError> {
-        if let Some(staged) = self.staged_activities.get(key) {
-            return Ok(staged.clone());
-        }
-        self.storage.get_activity(key).await
+    pub async fn get_activity(
+        &mut self,
+        key: &ObjectKey,
+    ) -> Result<Option<Activity>, ExecutionError> {
+        self.session.get_activity(key).await
     }
 
-    pub async fn get_job(&self, key: &ObjectKey) -> Result<Option<Job>, ExecutionError> {
-        if let Some(staged) = self.staged_jobs.get(key) {
-            return Ok(staged.clone());
-        }
-        self.storage.get_job(key).await
+    pub async fn get_job(&mut self, key: &ObjectKey) -> Result<Option<Job>, ExecutionError> {
+        self.session.get_job(key).await
     }
 
-    pub async fn list_jobs(&self) -> Result<Vec<Job>, ExecutionError> {
-        let mut jobs: BTreeMap<ObjectKey, Job> = self
-            .storage
-            .list_jobs()
-            .await?
-            .into_iter()
-            .map(|job| (job.meta.key(), job))
-            .collect();
-        for (key, staged) in &self.staged_jobs {
-            match staged {
-                Some(job) => {
-                    jobs.insert(key.clone(), job.clone());
-                }
-                None => {
-                    jobs.remove(key);
-                }
-            }
-        }
-        Ok(jobs.into_values().collect())
+    pub async fn list_jobs(&mut self) -> Result<Vec<Job>, ExecutionError> {
+        self.session.list_jobs().await
     }
 
-    pub async fn list_activities(&self) -> Result<Vec<Activity>, ExecutionError> {
-        let mut activities: BTreeMap<ObjectKey, Activity> = self
-            .storage
-            .list_activities()
-            .await?
-            .into_iter()
-            .map(|activity| (activity.meta.key(), activity))
-            .collect();
-        for (key, staged) in &self.staged_activities {
-            match staged {
-                Some(activity) => {
-                    activities.insert(key.clone(), activity.clone());
-                }
-                None => {
-                    activities.remove(key);
-                }
-            }
-        }
-        Ok(activities.into_values().collect())
+    pub async fn list_activities(&mut self) -> Result<Vec<Activity>, ExecutionError> {
+        self.session.list_activities().await
     }
 
-    pub async fn list_fibers(&self) -> Result<Vec<Fiber>, ExecutionError> {
-        let mut fibers: BTreeMap<ObjectKey, Fiber> = self
-            .storage
-            .list_fibers()
-            .await?
-            .into_iter()
-            .map(|fiber| (fiber.meta.key(), fiber))
-            .collect();
-        for (key, staged) in &self.staged_fibers {
-            match staged {
-                Some(fiber) => {
-                    fibers.insert(key.clone(), fiber.clone());
-                }
-                None => {
-                    fibers.remove(key);
-                }
-            }
-        }
-        Ok(fibers.into_values().collect())
+    pub async fn list_fibers(&mut self) -> Result<Vec<Fiber>, ExecutionError> {
+        self.session.list_fibers().await
+    }
+
+    pub fn snapshot(&self) -> Lsn {
+        Lsn::new(self.session.snapshot())
+    }
+
+    pub fn read_set(&self) -> &ReadSet {
+        self.session.read_set()
+    }
+
+    pub fn write_set(&self) -> &WriteSet {
+        self.session.write_set()
     }
 
     pub(crate) fn into_batch(self) -> Batch {
@@ -468,44 +391,20 @@ impl Txn {
     }
 
     pub(crate) fn into_writes(self) -> Vec<Mutation> {
-        let mut writes = Vec::new();
-        for (key, row) in self.staged_flows {
-            writes.push(match row {
-                Some(row) => Mutation::PutFlow(row),
-                None => Mutation::DeleteFlow(key),
-            });
+        self.session.into_mutations()
+    }
+}
+
+async fn read_or_fault<T>(
+    fault: &mut Option<String>,
+    read: impl Future<Output = Result<Option<T>, ExecutionError>>,
+) -> Option<T> {
+    match read.await {
+        Ok(row) => row,
+        Err(error) => {
+            fault.get_or_insert_with(|| error.to_string());
+            None
         }
-        for (key, row) in self.staged_flow_versions {
-            writes.push(match row {
-                Some(row) => Mutation::PutFlowVersion(row),
-                None => Mutation::DeleteFlowVersion(key),
-            });
-        }
-        for (key, row) in self.staged_executions {
-            writes.push(match row {
-                Some(row) => Mutation::PutExecution(row),
-                None => Mutation::DeleteExecution(key),
-            });
-        }
-        for (key, row) in self.staged_fibers {
-            writes.push(match row {
-                Some(row) => Mutation::PutFiber(row),
-                None => Mutation::DeleteFiber(key),
-            });
-        }
-        for (key, row) in self.staged_activities {
-            writes.push(match row {
-                Some(row) => Mutation::PutActivity(row),
-                None => Mutation::DeleteActivity(key),
-            });
-        }
-        for (key, row) in self.staged_jobs {
-            writes.push(match row {
-                Some(row) => Mutation::PutJob(row),
-                None => Mutation::DeleteJob(key),
-            });
-        }
-        writes
     }
 }
 

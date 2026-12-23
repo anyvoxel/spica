@@ -22,7 +22,7 @@ impl From<ExecutionError> for MachineError {
 /// Whether the owner chain above `fiber` is still active. `Ok(false)` means an owner is being deleted,
 /// so the frame's work should stop without recording a new outcome.
 pub(crate) async fn chain_is_active(
-    ctx: &mut ReconcileCtx,
+    ctx: &mut ReconcileCtx<'_>,
     fiber: &Fiber,
 ) -> Result<bool, MachineError> {
     Ok(active_execution(ctx, fiber).await?.is_some())
@@ -34,7 +34,7 @@ pub(crate) async fn chain_is_active(
 /// The frame reads the compiled machine from the version its run pinned; walking the owning steps and
 /// frames first catches a recreated owner by uid instead of trusting a stale chain.
 pub(crate) async fn resolve_machine(
-    ctx: &mut ReconcileCtx,
+    ctx: &mut ReconcileCtx<'_>,
     fiber: &Fiber,
 ) -> Result<Option<CompiledStateMachine>, MachineError> {
     let Some(execution) = active_execution(ctx, fiber).await? else {
@@ -58,7 +58,7 @@ pub(crate) async fn resolve_machine(
 /// Walk the frame's owner chain to its execution, validating every link by uid and checking that no owner
 /// is being deleted. Returns the execution when the chain is intact.
 async fn active_execution(
-    ctx: &mut ReconcileCtx,
+    ctx: &mut ReconcileCtx<'_>,
     fiber: &Fiber,
 ) -> Result<Option<Execution>, MachineError> {
     let mut frame = fiber.clone();
@@ -102,7 +102,7 @@ async fn active_execution(
 }
 
 async fn active_execution_by_ref(
-    ctx: &mut ReconcileCtx,
+    ctx: &mut ReconcileCtx<'_>,
     owner: &ObjectRef<ExecutionKind>,
 ) -> Result<Option<Execution>, MachineError> {
     let execution_key = ObjectKey::from(owner);
