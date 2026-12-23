@@ -97,7 +97,7 @@ impl ParallelStateReconciler {
                 value,
             ) {
                 Ok(output) => output,
-                Err(cause) => return fail_query_evaluation(ctx, activity, cause),
+                Err(cause) => return fail_query_evaluation(ctx, activity, cause).await,
             },
             None => Value::Array(outputs),
         };
@@ -107,11 +107,11 @@ impl ParallelStateReconciler {
             format!("the Assign of {:?}", activity.spec.state.state_name()),
         ) {
             Ok(assigned) => assigned,
-            Err(cause) => return fail_query_evaluation(ctx, activity, cause),
+            Err(cause) => return fail_query_evaluation(ctx, activity, cause).await,
         };
         debug!(activity = %activity.meta.key(), branches = children.len(), "a parallel state completed");
         activity.enter_completed(output, continuation, assigned, ctx.now());
-        ctx.txn().update_activity(activity);
+        ctx.txn().update_activity(activity).await;
         Ok(())
     }
 
@@ -133,9 +133,9 @@ impl ParallelStateReconciler {
             child.meta.generation += 1;
             child.meta.updated_at = now;
             debug!(activity = %activity.meta.key(), fiber = %child.meta.key(), "cancelling a branch frame of a failed parallel");
-            ctx.txn().update_fiber(child);
+            ctx.txn().update_fiber(child).await;
         }
-        complete_failed_step(ctx, activity, error, cause)
+        complete_failed_step(ctx, activity, error, cause).await
     }
 
     /// Open one child frame per branch. Each frame carries the branches' input and its branch index as its
@@ -154,7 +154,7 @@ impl ParallelStateReconciler {
                 value,
             ) {
                 Ok(input) => input,
-                Err(cause) => return fail_query_evaluation(ctx, activity, cause),
+                Err(cause) => return fail_query_evaluation(ctx, activity, cause).await,
             },
             // Every branch starts from what the state itself entered with — not from the frame's input,
             // which is the run's own and may have been transformed by the states before this one.

@@ -26,7 +26,7 @@ use crate::request::Request;
 use crate::runtime::dispatch::TaskDispatcher;
 use crate::runtime::runnable_task::RunnableTask;
 use crate::runtime::scheduler::Scheduler;
-use crate::runtime::{Clock, Deps, Enqueuer, ReconcileCtx, SideEffects, Task};
+use crate::runtime::{Clock, Deps, Enqueuer, ReconcileCtx, SideEffects, Task, Txn};
 
 /// The seams a unit test runs on: a log and a projection over throwaway directories. Only the durable
 /// backends exist, so a test reads and writes through the same code a run does. RocksDB keeps its files
@@ -171,6 +171,16 @@ impl Clock for FixedClock {
     fn now(&self) -> i64 {
         self.0.load(Ordering::SeqCst)
     }
+}
+
+pub(crate) fn txn(storage: &Arc<dyn Storage>) -> Txn {
+    Txn::new(Arc::clone(storage))
+}
+
+pub(crate) async fn apply_events(storage: &Arc<dyn Storage>, events: &[Event]) {
+    crate::runtime::applier::apply_events(storage, events, 0)
+        .await
+        .expect("the write succeeds");
 }
 
 pub(crate) async fn stage_with_effects(task: &dyn Task, deps: &Deps) -> (Batch, SideEffects) {

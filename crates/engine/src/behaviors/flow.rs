@@ -177,7 +177,7 @@ impl Task for PublishFlowVersion {
         flow.meta.generation += 1;
         flow.meta.updated_at = now;
         ctx.txn().create_flow_version(next.clone());
-        ctx.txn().update_flow(flow);
+        ctx.txn().update_flow(flow).await;
         // The answer rides with the batch: only the job that appends it knows the write is durable, so the
         // caller hears "yes" no earlier than the log does — and hears with the version row it appended.
         let reply = self.reply.clone();
@@ -281,10 +281,10 @@ mod tests {
     #[tokio::test]
     async fn creating_an_existing_flow_is_refused() {
         let deps = TestSeams::open();
-        let mut txn = deps.storage().begin();
+        let mut txn = crate::testing::txn(&deps.storage());
         txn.create_flow(flow("orders", 100));
-        txn.set_cursor(0);
-        txn.commit().await.expect("the write succeeds");
+        let batch = txn.into_batch();
+        crate::testing::apply_events(&deps.storage(), batch.events()).await;
         let (reply, answer) = Reply::channel();
 
         let (batch, side_effects) = stage_with_effects(
@@ -314,10 +314,10 @@ mod tests {
     #[tokio::test]
     async fn publishing_stages_a_new_version_and_moves_the_pointer_together() {
         let deps = TestSeams::open();
-        let mut txn = deps.storage().begin();
+        let mut txn = crate::testing::txn(&deps.storage());
         txn.create_flow(flow("orders", 100));
-        txn.set_cursor(0);
-        txn.commit().await.expect("the write succeeds");
+        let batch = txn.into_batch();
+        crate::testing::apply_events(&deps.storage(), batch.events()).await;
         let (reply, answer) = Reply::channel();
 
         let (batch, side_effects) = stage_with_effects(
@@ -414,10 +414,10 @@ mod tests {
     #[tokio::test]
     async fn creating_or_publishing_an_invalid_definition_is_refused() {
         let seams = TestSeams::open();
-        let mut txn = seams.storage().begin();
+        let mut txn = crate::testing::txn(&seams.storage());
         txn.create_flow(flow("orders", 100));
-        txn.set_cursor(0);
-        txn.commit().await.expect("the write succeeds");
+        let batch = txn.into_batch();
+        crate::testing::apply_events(&seams.storage(), batch.events()).await;
 
         for invalid in [
             "{}",

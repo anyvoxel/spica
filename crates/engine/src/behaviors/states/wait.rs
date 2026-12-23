@@ -41,7 +41,7 @@ impl WaitStateReconciler {
                 debug!(activity = %activity.meta.key(), until, "an activity is waiting");
                 return Ok(());
             }
-            return Self::complete(ctx, activity, wait, continuation);
+            return Self::complete(ctx, activity, wait, continuation).await;
         }
         let now = ctx.now();
         let until = match Self::deadline(&activity, wait, now) {
@@ -50,19 +50,19 @@ impl WaitStateReconciler {
                 return terminate_inconsistent(ctx, activity, reason).await;
             }
             Err(DeadlineError::Evaluation(cause)) => {
-                return fail_query_evaluation(ctx, activity, cause);
+                return fail_query_evaluation(ctx, activity, cause).await;
             }
         };
         if until <= now {
-            return Self::complete(ctx, activity, wait, continuation);
+            return Self::complete(ctx, activity, wait, continuation).await;
         }
         debug!(activity = %activity.meta.key(), until, "an activity entered waiting");
         activity.enter_waiting(until, now);
-        ctx.txn().update_activity(activity);
+        ctx.txn().update_activity(activity).await;
         Ok(())
     }
 
-    fn complete(
+    async fn complete(
         ctx: &mut ReconcileCtx,
         mut activity: Activity,
         wait: &CompiledWaitState,
@@ -74,7 +74,7 @@ impl WaitStateReconciler {
             format!("the Output of {:?}", activity.spec.state.state_name()),
         ) {
             Ok(output) => output,
-            Err(cause) => return fail_query_evaluation(ctx, activity, cause),
+            Err(cause) => return fail_query_evaluation(ctx, activity, cause).await,
         };
         let assigned = match evaluate_assign(
             &activity,
@@ -82,11 +82,11 @@ impl WaitStateReconciler {
             format!("the Assign of {:?}", activity.spec.state.state_name()),
         ) {
             Ok(assigned) => assigned,
-            Err(cause) => return fail_query_evaluation(ctx, activity, cause),
+            Err(cause) => return fail_query_evaluation(ctx, activity, cause).await,
         };
         debug!(activity = %activity.meta.key(), "a wait state completed");
         activity.enter_completed(output, continuation, assigned, ctx.now());
-        ctx.txn().update_activity(activity);
+        ctx.txn().update_activity(activity).await;
         Ok(())
     }
 

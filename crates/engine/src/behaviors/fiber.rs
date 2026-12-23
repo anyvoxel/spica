@@ -239,7 +239,7 @@ impl FiberReconciler {
         fiber.meta.generation += 1;
         fiber.meta.updated_at = now;
         debug!(fiber = %self.key, state = %start_at, "activated a start state");
-        ctx.txn().update_fiber(fiber.clone());
+        ctx.txn().update_fiber(fiber.clone()).await;
         ctx.txn().create_activity(Activity {
             meta: ObjectMeta::new(activity_key.name, uid, now, fiber.meta.reference()),
             spec: ActivitySpec {
@@ -291,7 +291,7 @@ impl FiberReconciler {
                 fiber.status.current_activity = None;
                 fiber.meta.generation += 1;
                 fiber.meta.updated_at = ctx.now();
-                ctx.txn().update_fiber(fiber);
+                ctx.txn().update_fiber(fiber).await;
                 return Ok(());
             }
             Continuation::Next(next) => next,
@@ -335,7 +335,7 @@ impl FiberReconciler {
         fiber.meta.generation += 1;
         fiber.meta.updated_at = now;
         debug!(fiber = %self.key, from = %activity.spec.state, to = %next, "followed a state transition");
-        ctx.txn().update_fiber(fiber.clone());
+        ctx.txn().update_fiber(fiber.clone()).await;
         ctx.txn().create_activity(Activity {
             meta: ObjectMeta::new(successor_key.name, uid, now, fiber.meta.reference()),
             spec: ActivitySpec {
@@ -387,7 +387,7 @@ impl FiberReconciler {
                 fiber.status.current_activity = None;
                 fiber.meta.generation += 1;
                 fiber.meta.updated_at = ctx.now();
-                ctx.txn().update_fiber(fiber);
+                ctx.txn().update_fiber(fiber).await;
             }
             return Ok(());
         }
@@ -407,14 +407,14 @@ impl FiberReconciler {
             activity.meta.generation += 1;
             activity.meta.updated_at = ctx.now();
             info!(fiber = %self.key, activity = %activity.meta.key(), "asked an activity to stop");
-            ctx.txn().update_activity(activity);
+            ctx.txn().update_activity(activity).await;
         }
         if fiber.status.state != stopping {
             info!(fiber = %self.key, ?stopping, "a fiber is stopping");
             fiber.status.state = stopping;
             fiber.meta.generation += 1;
             fiber.meta.updated_at = ctx.now();
-            ctx.txn().update_fiber(fiber);
+            ctx.txn().update_fiber(fiber).await;
         }
         Ok(())
     }
@@ -445,7 +445,7 @@ impl FiberReconciler {
         let owned = owned_activities(ctx, &fiber).await?;
         if owned.is_empty() {
             info!(fiber = %self.key, "a fiber was removed");
-            ctx.txn().delete_fiber(fiber);
+            ctx.txn().delete_fiber(fiber).await;
             return Ok(());
         }
         for mut activity in owned {
@@ -459,7 +459,7 @@ impl FiberReconciler {
             activity.meta.generation += 1;
             activity.meta.updated_at = now;
             info!(fiber = %self.key, activity = %activity.meta.key(), "marked an activity for deletion");
-            ctx.txn().update_activity(activity);
+            ctx.txn().update_activity(activity).await;
         }
         Ok(())
     }
@@ -680,15 +680,15 @@ mod tests {
         activities: Vec<Activity>,
     ) -> TestSeams {
         let deps = TestSeams::open();
-        let mut txn = deps.storage().begin();
+        let mut txn = crate::testing::txn(&deps.storage());
         txn.create_flow_version(version.clone());
         txn.create_execution(run.clone());
         txn.create_fiber(frame.clone());
         for activity in activities {
             txn.create_activity(activity);
         }
-        txn.set_cursor(0);
-        txn.commit().await.expect("the write succeeds");
+        let batch = txn.into_batch();
+        crate::testing::apply_events(&deps.storage(), batch.events()).await;
         deps
     }
 
@@ -1050,11 +1050,11 @@ mod tests {
         let run = execution(&version, json!({}));
         let frame = fiber(&run);
         let deps = TestSeams::open();
-        let mut txn = deps.storage().begin();
+        let mut txn = crate::testing::txn(&deps.storage());
         txn.create_flow_version(version.clone());
         txn.create_fiber(frame.clone());
-        txn.set_cursor(0);
-        txn.commit().await.expect("the write succeeds");
+        let batch = txn.into_batch();
+        crate::testing::apply_events(&deps.storage(), batch.events()).await;
 
         let batch = stage(&reconcile(&frame), &deps).await;
 
@@ -1475,14 +1475,14 @@ mod tests {
             },
         };
         let deps = TestSeams::open();
-        let mut txn = deps.storage().begin();
+        let mut txn = crate::testing::txn(&deps.storage());
         txn.create_flow_version(version.clone());
         txn.create_execution(run.clone());
         txn.create_fiber(root.clone());
         txn.create_activity(each.clone());
         txn.create_fiber(child.clone());
-        txn.set_cursor(0);
-        txn.commit().await.expect("the write succeeds");
+        let batch = txn.into_batch();
+        crate::testing::apply_events(&deps.storage(), batch.events()).await;
 
         let batch = stage(&reconcile(&child), &deps).await;
 
@@ -1527,14 +1527,14 @@ mod tests {
             Some(path("Fan").branch(1).state("B")),
         );
         let deps = TestSeams::open();
-        let mut txn = deps.storage().begin();
+        let mut txn = crate::testing::txn(&deps.storage());
         txn.create_flow_version(version.clone());
         txn.create_execution(run.clone());
         txn.create_fiber(root.clone());
         txn.create_activity(fan.clone());
         txn.create_fiber(child.clone());
-        txn.set_cursor(0);
-        txn.commit().await.expect("the write succeeds");
+        let batch = txn.into_batch();
+        crate::testing::apply_events(&deps.storage(), batch.events()).await;
 
         let batch = stage(&reconcile(&child), &deps).await;
 
@@ -1579,14 +1579,14 @@ mod tests {
             Some(path("Fan").branch(2).state("Missing")),
         );
         let deps = TestSeams::open();
-        let mut txn = deps.storage().begin();
+        let mut txn = crate::testing::txn(&deps.storage());
         txn.create_flow_version(version.clone());
         txn.create_execution(run.clone());
         txn.create_fiber(root.clone());
         txn.create_activity(fan.clone());
         txn.create_fiber(child.clone());
-        txn.set_cursor(0);
-        txn.commit().await.expect("the write succeeds");
+        let batch = txn.into_batch();
+        crate::testing::apply_events(&deps.storage(), batch.events()).await;
 
         let batch = stage(&reconcile(&child), &deps).await;
 

@@ -264,9 +264,10 @@ mod tests {
         let seams = TestSeams::open();
         let logstream = seams.logstream();
         let storage = seams.storage();
-        let mut txn = storage.begin();
+        let mut txn = crate::testing::txn(&storage);
         txn.create_job(generated_job(7));
-        txn.commit().await.expect("the write succeeds");
+        let batch = txn.into_batch();
+        crate::testing::apply_events(&storage, batch.events()).await;
         let (mut controller, _jobs) = controller(&logstream, &storage);
 
         controller.resync().await.expect("the resync succeeds");

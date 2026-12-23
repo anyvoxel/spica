@@ -25,7 +25,7 @@ impl PassStateReconciler {
             format!("the Output of {:?}", activity.spec.state.state_name()),
         ) {
             Ok(output) => output,
-            Err(cause) => return fail_query_evaluation(ctx, activity, cause),
+            Err(cause) => return fail_query_evaluation(ctx, activity, cause).await,
         };
         let assigned = match evaluate_assign(
             &activity,
@@ -33,11 +33,11 @@ impl PassStateReconciler {
             format!("the Assign of {:?}", activity.spec.state.state_name()),
         ) {
             Ok(assigned) => assigned,
-            Err(cause) => return fail_query_evaluation(ctx, activity, cause),
+            Err(cause) => return fail_query_evaluation(ctx, activity, cause).await,
         };
         debug!(activity = %activity.meta.key(), "an activity completed");
         activity.enter_completed(output, continuation, assigned, ctx.now());
-        ctx.txn().update_activity(activity);
+        ctx.txn().update_activity(activity).await;
         Ok(())
     }
 }

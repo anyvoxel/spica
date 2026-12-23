@@ -11,7 +11,7 @@ use super::{evaluate_output, fail_query_evaluation};
 pub(crate) struct SucceedStateReconciler;
 
 impl SucceedStateReconciler {
-    pub(crate) fn reconcile(
+    pub(crate) async fn reconcile(
         ctx: &mut ReconcileCtx,
         mut activity: Activity,
         succeed: &CompiledSucceedState,
@@ -22,11 +22,11 @@ impl SucceedStateReconciler {
             format!("the Output of {:?}", activity.spec.state.state_name()),
         ) {
             Ok(output) => output,
-            Err(cause) => return fail_query_evaluation(ctx, activity, cause),
+            Err(cause) => return fail_query_evaluation(ctx, activity, cause).await,
         };
         debug!(activity = %activity.meta.key(), "a succeed state ended the run");
         activity.enter_completed(output, Continuation::End(Ending::Succeed), None, ctx.now());
-        ctx.txn().update_activity(activity);
+        ctx.txn().update_activity(activity).await;
         Ok(())
     }
 }

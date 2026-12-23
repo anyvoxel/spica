@@ -209,7 +209,7 @@ impl Task for DeleteExecution {
         execution.meta.generation += 1;
         execution.meta.updated_at = now;
         info!(execution = %self.key, "marked an execution for deletion");
-        ctx.txn().update_execution(execution.clone());
+        ctx.txn().update_execution(execution.clone()).await;
         let reply = self.reply.clone();
         ctx.append_side_effect(move || reply.accept(execution));
         Ok(())
@@ -265,7 +265,7 @@ impl Task for CancelExecution {
         execution.meta.generation += 1;
         execution.meta.updated_at = now;
         info!(execution = %self.key, "asked an execution to cancel");
-        ctx.txn().update_execution(execution.clone());
+        ctx.txn().update_execution(execution.clone()).await;
         let reply = self.reply.clone();
         ctx.append_side_effect(move || reply.accept(execution));
         Ok(())
@@ -310,7 +310,7 @@ impl Task for ExecutionReconciler {
         }
         let stop = execution.spec.stop.clone();
         if fiber.status.state.is_terminal() {
-            return self.converge(ctx, execution, fiber.status.state);
+            return self.converge(ctx, execution, fiber.status.state).await;
         }
         match stop {
             Some(cause) => self.ask_fiber_to_stop(ctx, execution, fiber, cause).await,
@@ -336,9 +336,13 @@ impl ExecutionReconciler {
                 return Ok(());
             }
             return match cause {
-                StopCause::Cancel => self.converge(ctx, execution, ExecutionState::Cancelled),
+                StopCause::Cancel => {
+                    self.converge(ctx, execution, ExecutionState::Cancelled)
+                        .await
+                }
                 StopCause::Terminate(termination) => {
                     self.converge(ctx, execution, ExecutionState::Terminated { termination })
+                        .await
                 }
             };
         }
@@ -383,7 +387,7 @@ impl ExecutionReconciler {
             fiber.meta.generation += 1;
             fiber.meta.updated_at = ctx.now();
             info!(execution = %self.key, ?cause, "asked the root fiber to stop");
-            ctx.txn().update_fiber(fiber);
+            ctx.txn().update_fiber(fiber).await;
         }
         let stopping = match cause {
             StopCause::Cancel => ExecutionState::Cancelling,
@@ -394,7 +398,7 @@ impl ExecutionReconciler {
             execution.status.state = stopping;
             execution.meta.generation += 1;
             execution.meta.updated_at = ctx.now();
-            ctx.txn().update_execution(execution);
+            ctx.txn().update_execution(execution).await;
         }
         Ok(())
     }
@@ -402,7 +406,7 @@ impl ExecutionReconciler {
     /// Record the state the frame reached — or, when there is no frame, the state the stop itself implies —
     /// on the run. A run already in that state writes nothing, which is what keeps a repeated look — an
     /// apply, a restart — from appending a second completion.
-    fn converge(
+    async fn converge(
         &self,
         ctx: &mut ReconcileCtx,
         mut execution: Execution,
@@ -415,7 +419,7 @@ impl ExecutionReconciler {
         execution.status.state = state;
         execution.meta.generation += 1;
         execution.meta.updated_at = ctx.now();
-        ctx.txn().update_execution(execution);
+        ctx.txn().update_execution(execution).await;
         Ok(())
     }
 
@@ -433,7 +437,7 @@ impl ExecutionReconciler {
     ) -> Result<(), ExecutionError> {
         let Some(mut fiber) = fiber else {
             info!(execution = %self.key, "an execution was removed");
-            ctx.txn().delete_execution(execution);
+            ctx.txn().delete_execution(execution).await;
             return Ok(());
         };
         if fiber.meta.deletion_timestamp.is_some() {
@@ -446,7 +450,7 @@ impl ExecutionReconciler {
         fiber.meta.generation += 1;
         fiber.meta.updated_at = now;
         info!(execution = %self.key, "marked the root fiber for deletion");
-        ctx.txn().update_fiber(fiber);
+        ctx.txn().update_fiber(fiber).await;
         Ok(())
     }
 }
@@ -471,7 +475,7 @@ mod tests {
         fibers: Vec<Fiber>,
     ) -> TestSeams {
         let deps = TestSeams::open();
-        let mut txn = deps.storage().begin();
+        let mut txn = crate::testing::txn(&deps.storage());
         for flow in flows {
             txn.create_flow(flow);
         }
@@ -484,8 +488,8 @@ mod tests {
         for fiber in fibers {
             txn.create_fiber(fiber);
         }
-        txn.set_cursor(0);
-        txn.commit().await.expect("the write succeeds");
+        let batch = txn.into_batch();
+        crate::testing::apply_events(&deps.storage(), batch.events()).await;
         deps
     }
 

@@ -12,7 +12,7 @@ use super::{complete_failed_step, evaluate_field, fail_query_evaluation};
 pub(crate) struct FailStateReconciler;
 
 impl FailStateReconciler {
-    pub(crate) fn reconcile(
+    pub(crate) async fn reconcile(
         ctx: &mut ReconcileCtx,
         activity: Activity,
         fail: &CompiledFailState,
@@ -35,10 +35,10 @@ impl FailStateReconciler {
         ) {
             (Ok(error), Ok(cause)) => (error, cause),
             (Err(detail), _) | (_, Err(detail)) => {
-                return fail_query_evaluation(ctx, activity, detail);
+                return fail_query_evaluation(ctx, activity, detail).await;
             }
         };
         debug!(activity = %activity.meta.key(), "a fail state ended the step");
-        complete_failed_step(ctx, activity, error, cause)
+        complete_failed_step(ctx, activity, error, cause).await
     }
 }

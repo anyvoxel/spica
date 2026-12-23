@@ -46,7 +46,7 @@ pub use self::error::ExecutionError;
 pub use self::request::Request;
 pub use self::runtime::{
     AtomicNameSequenceGenerator, Clock, Deps, Enqueuer, NameSequenceGenerator, ReconcileCtx, Reply,
-    SystemClock, Task, TaskDispatcher, UidGenerator, UlidGenerator,
+    SystemClock, Task, TaskDispatcher, Txn, UidGenerator, UlidGenerator,
 };
 pub use spica_logstream::LogStream;
 pub use spica_protocol::{
@@ -56,4 +56,4 @@ pub use spica_protocol::{
     ObjectKey, ObjectKind, ObjectMeta, ObjectName, ObjectRef, ObjectUid, StopCause, Termination,
     TerminationCode,
 };
-pub use spica_storage::{Storage, Txn};
+pub use spica_storage::Storage;

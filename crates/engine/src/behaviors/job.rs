@@ -178,25 +178,25 @@ impl Task for JobReconciler {
             return Ok(());
         };
         match &self.action {
-            JobAction::Converge => Self::converge(ctx, job),
-            JobAction::Stop(cause) => Self::stop(ctx, job, cause.clone()),
-            JobAction::Delete => Self::delete(ctx, job),
+            JobAction::Converge => Self::converge(ctx, job).await,
+            JobAction::Stop(cause) => Self::stop(ctx, job, cause.clone()).await,
+            JobAction::Delete => Self::delete(ctx, job).await,
             JobAction::Claim {
                 worker,
                 lease_seconds,
                 reply,
-            } => Self::claim(ctx, job, worker, *lease_seconds, reply),
+            } => Self::claim(ctx, job, worker, *lease_seconds, reply).await,
             JobAction::Complete {
                 worker,
                 output,
                 reply,
-            } => Self::complete(ctx, job, worker, output.clone(), reply),
+            } => Self::complete(ctx, job, worker, output.clone(), reply).await,
             JobAction::Fail {
                 worker,
                 error,
                 cause,
                 reply,
-            } => Self::fail(ctx, job, worker, error.clone(), cause.clone(), reply),
+            } => Self::fail(ctx, job, worker, error.clone(), cause.clone(), reply).await,
         }
     }
 }
@@ -206,7 +206,7 @@ impl JobReconciler {
     /// even if no worker ever reports back; one whose lease ran out becomes claimable again. Registering on
     /// every look re-arms the in-memory timer after a restart, since the claimed row is the durable record of
     /// when the release is due.
-    fn converge(ctx: &mut ReconcileCtx, mut job: Job) -> Result<(), ExecutionError> {
+    async fn converge(ctx: &mut ReconcileCtx, mut job: Job) -> Result<(), ExecutionError> {
         let JobState::Running { claim } = &job.status.state else {
             // A pending job waits for a worker to claim it; a terminal one recorded its outcome.
             return Ok(());
@@ -219,13 +219,13 @@ impl JobReconciler {
         }
         info!(job = %job.meta.key(), worker = %claim.worker, "the lease of a claimed job ran out");
         job.enter_pending(now);
-        ctx.txn().update_job(job);
+        ctx.txn().update_job(job).await;
         Ok(())
     }
 
     /// Accept the claim, or name why it cannot be: a live lease belongs to another worker, and a settled job
     /// has no work left to take.
-    fn claim(
+    async fn claim(
         ctx: &mut ReconcileCtx,
         mut job: Job,
         worker: &str,
@@ -268,13 +268,13 @@ impl JobReconciler {
             },
             now,
         );
-        ctx.txn().update_job(job.clone());
+        ctx.txn().update_job(job.clone()).await;
         let reply = reply.clone();
         ctx.append_side_effect(move || reply.accept(job));
         Ok(())
     }
 
-    fn complete(
+    async fn complete(
         ctx: &mut ReconcileCtx,
         mut job: Job,
         worker: &str,
@@ -286,13 +286,13 @@ impl JobReconciler {
         }
         info!(job = %job.meta.key(), worker = %worker, "a job completed");
         job.enter_completed(output, ctx.now());
-        ctx.txn().update_job(job.clone());
+        ctx.txn().update_job(job.clone()).await;
         let reply = reply.clone();
         ctx.append_side_effect(move || reply.accept(job));
         Ok(())
     }
 
-    fn fail(
+    async fn fail(
         ctx: &mut ReconcileCtx,
         mut job: Job,
         worker: &str,
@@ -305,7 +305,7 @@ impl JobReconciler {
         }
         info!(job = %job.meta.key(), worker = %worker, %error, "a job failed");
         job.enter_failed(error, cause, ctx.now());
-        ctx.txn().update_job(job.clone());
+        ctx.txn().update_job(job.clone()).await;
         let reply = reply.clone();
         ctx.append_side_effect(move || reply.accept(job));
         Ok(())
@@ -313,7 +313,11 @@ impl JobReconciler {
 
     /// End a job before a worker settles it. A job that already recorded an outcome keeps it: the stop has
     /// nothing left to end.
-    fn stop(ctx: &mut ReconcileCtx, mut job: Job, cause: StopCause) -> Result<(), ExecutionError> {
+    async fn stop(
+        ctx: &mut ReconcileCtx,
+        mut job: Job,
+        cause: StopCause,
+    ) -> Result<(), ExecutionError> {
         if job.status.state.is_terminal() {
             debug!(job = %job.meta.key(), "a settled job keeps its outcome");
             return Ok(());
@@ -324,14 +328,14 @@ impl JobReconciler {
             StopCause::Cancel => job.enter_cancelled(now),
             StopCause::Terminate(termination) => job.enter_terminated(termination, now),
         }
-        ctx.txn().update_job(job);
+        ctx.txn().update_job(job).await;
         Ok(())
     }
 
     /// A Job owns nothing, so its removal is one entry: there is no child to wait for.
-    fn delete(ctx: &mut ReconcileCtx, job: Job) -> Result<(), ExecutionError> {
+    async fn delete(ctx: &mut ReconcileCtx, job: Job) -> Result<(), ExecutionError> {
         info!(job = %job.meta.key(), "a job was removed");
-        ctx.txn().delete_job(job);
+        ctx.txn().delete_job(job).await;
         Ok(())
     }
 
@@ -452,10 +456,10 @@ mod tests {
 
     async fn seeded(job: Job, now: i64) -> (TestSeams, Arc<FixedClock>) {
         let mut deps = TestSeams::open();
-        let mut txn = deps.storage().begin();
+        let mut txn = crate::testing::txn(&deps.storage());
         txn.create_job(job);
-        txn.set_cursor(0);
-        txn.commit().await.expect("the write succeeds");
+        let batch = txn.into_batch();
+        crate::testing::apply_events(&deps.storage(), batch.events()).await;
         let fixed = deps.use_fixed_clock(now);
         (deps, fixed)
     }
