@@ -53,8 +53,7 @@ impl TaskDispatcher for FlowTaskDispatcher {
             | Request::ClaimJob { .. }
             | Request::CompleteJob { .. }
             | Request::FailJob { .. }
-            | Request::WakeJob { .. }
-            | Request::DeleteObject { .. } => false,
+            | Request::WakeJob { .. } => false,
         }
     }
 }
@@ -173,7 +172,6 @@ impl Task for PublishFlowVersion {
             }
         };
         flow.status.latest_version = version;
-        flow.meta.generation += 1;
         flow.meta.updated_at = now;
         ctx.txn().create_flow_version(next.clone());
         ctx.txn().update_flow(flow).await;
@@ -232,7 +230,6 @@ mod tests {
             panic!("the flow comes first");
         };
         assert_eq!(flow.meta.key(), flow_key("orders"));
-        assert_eq!(flow.meta.generation, 1, "the first incarnation");
         assert_ne!(flow.meta.uid, ObjectUid::from(0u128), "a uid was minted");
         assert_eq!(
             flow.status.latest_version, 1,
@@ -361,10 +358,9 @@ mod tests {
             "the owner is the existing incarnation"
         );
         assert_eq!(flow.status.latest_version, 2);
-        assert_eq!(flow.meta.generation, 2, "the pointer moved once");
         assert!(
             flow.meta.updated_at > flow.meta.created_at,
-            "the update time moved with the generation"
+            "the update time moved with the pointer"
         );
 
         side_effects.flush();

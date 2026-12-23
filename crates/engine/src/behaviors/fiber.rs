@@ -55,8 +55,7 @@ impl TaskDispatcher for FiberTaskDispatcher {
             | Request::ClaimJob { .. }
             | Request::CompleteJob { .. }
             | Request::FailJob { .. }
-            | Request::WakeJob { .. }
-            | Request::DeleteObject { .. } => false,
+            | Request::WakeJob { .. } => false,
         }
     }
 }
@@ -241,7 +240,6 @@ impl FiberReconciler {
         // The frame's pointer and the step it points at land together: a crash cannot leave a frame
         // waiting on a step that was never created, or a step nobody is waiting on.
         fiber.status.current_activity = Some(activity_ref);
-        fiber.meta.generation += 1;
         fiber.meta.updated_at = now;
         debug!(fiber = %self.key, state = %start_at, "activated a start state");
         ctx.txn().update_fiber(fiber.clone()).await;
@@ -294,7 +292,6 @@ impl FiberReconciler {
                     }
                 };
                 fiber.status.current_activity = None;
-                fiber.meta.generation += 1;
                 fiber.meta.updated_at = ctx.now();
                 ctx.txn().update_fiber(fiber).await;
                 return Ok(());
@@ -337,7 +334,6 @@ impl FiberReconciler {
         // The scope the frame now holds and the pointer to the next step travel with the step's creation:
         // the child's snapshot cannot outlive a crash that lost the frame's scope.
         fiber.status.current_activity = Some(activity_ref);
-        fiber.meta.generation += 1;
         fiber.meta.updated_at = now;
         debug!(fiber = %self.key, from = %activity.spec.state, to = %next, "followed a state transition");
         ctx.txn().update_fiber(fiber.clone()).await;
@@ -390,7 +386,6 @@ impl FiberReconciler {
                     StopCause::Terminate(termination) => ExecutionState::Terminated { termination },
                 };
                 fiber.status.current_activity = None;
-                fiber.meta.generation += 1;
                 fiber.meta.updated_at = ctx.now();
                 ctx.txn().update_fiber(fiber).await;
             }
@@ -409,7 +404,6 @@ impl FiberReconciler {
                 continue;
             }
             activity.spec.stop = Some(cause.clone());
-            activity.meta.generation += 1;
             activity.meta.updated_at = ctx.now();
             info!(fiber = %self.key, activity = %activity.meta.key(), "asked an activity to stop");
             ctx.txn().update_activity(activity).await;
@@ -417,7 +411,6 @@ impl FiberReconciler {
         if fiber.status.state != stopping {
             info!(fiber = %self.key, ?stopping, "a fiber is stopping");
             fiber.status.state = stopping;
-            fiber.meta.generation += 1;
             fiber.meta.updated_at = ctx.now();
             ctx.txn().update_fiber(fiber).await;
         }
@@ -461,7 +454,6 @@ impl FiberReconciler {
             }
             let now = ctx.now();
             activity.meta.deletion_timestamp = Some(now);
-            activity.meta.generation += 1;
             activity.meta.updated_at = now;
             info!(fiber = %self.key, activity = %activity.meta.key(), "marked an activity for deletion");
             ctx.txn().update_activity(activity).await;
@@ -729,7 +721,6 @@ mod tests {
             Some(&activity.meta.reference()),
             "the frame waits on the step it created"
         );
-        assert_eq!(updated.meta.generation, 2, "the activation moved it once");
         assert_eq!(activity.meta.name.base(), run.meta.name.base());
         assert_eq!(
             activity.meta.name.suffix(),
@@ -778,7 +769,6 @@ mod tests {
             })
         );
         assert_eq!(updated.status.current_activity, None);
-        assert_eq!(updated.meta.generation, 2, "the completion moved it once");
     }
 
     /// A completed step that names `Next` does not end the frame: the next step is activated with what the
@@ -1138,7 +1128,6 @@ mod tests {
             panic!("the frame's state follows");
         };
         assert_eq!(updated.status.state, ExecutionState::Cancelling);
-        assert_eq!(updated.meta.generation, 2, "the state moved it once");
     }
 
     /// With nothing still running, the frame ends `Cancelled` — that is the whole process's last step.
@@ -1166,7 +1155,6 @@ mod tests {
             panic!("the entry carries the Fiber");
         };
         assert_eq!(updated.status.state, ExecutionState::Cancelled);
-        assert_eq!(updated.meta.generation, 2, "the end moved it once");
     }
 
     /// A step that was already asked to stop holds the frame back: the step's own end is what wakes the
@@ -1331,7 +1319,6 @@ mod tests {
             panic!("the entry carries the Activity");
         };
         assert!(activity.meta.deletion_timestamp.is_some());
-        assert_eq!(activity.meta.generation, 2, "the mark moved it once");
     }
 
     /// A step that is already marked holds the frame back: the step's own removal is what wakes the frame to

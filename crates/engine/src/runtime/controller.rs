@@ -240,12 +240,14 @@ mod tests {
 
         controller.resync().await.expect("the resync succeeds");
 
+        let mut latest = flow("c", 2);
+        latest.meta.resource_version = "3".to_string();
         assert_eq!(
             storage
                 .get_flow(&flow_key("c"))
                 .await
                 .expect("the read succeeds"),
-            Some(flow("c", 2)),
+            Some(latest),
             "the projection is caught up with the log"
         );
         let raised = runnable_tasks

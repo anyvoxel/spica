@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tracing::{debug, info};
 
-use spica_protocol::{ChangeKind, Event, Job, JobClaim, JobState, Object, ObjectKey, ObjectKind};
+use spica_protocol::{ChangeKind, Event, Job, JobClaim, JobState, Object, ObjectKey};
 
 use crate::error::ExecutionError;
 use crate::request::Request;
@@ -11,26 +11,28 @@ use crate::runtime::{Enqueuer, ReconcileCtx, Reply, Task};
 
 /// Answers the requests that run and settle Jobs, and queues the work that keeps their lease current.
 ///
-/// Claims and settlements arrive by key, and the step that owns a Job writes its stop directly; first-
-/// committer-wins serializes those writes with claims and settlements on the Job key. `DeleteObject` is still
-/// an intent this dispatcher turns into a look at that key.
+/// Claims and settlements arrive by key, and the step that owns a Job writes its stop directly and marks
+/// it for deletion; first-committer-wins serializes those writes with claims and settlements on the Job key.
+/// A marked Job's own reconciler removes it.
 pub struct JobTaskDispatcher;
 
 impl TaskDispatcher for JobTaskDispatcher {
     fn changed(&self, event: &Event, queue: &Enqueuer) {
         match &event.object {
             Object::Job(job)
-                if event.kind != ChangeKind::Deleted && !job.status.state.is_terminal() =>
+                if event.kind != ChangeKind::Deleted
+                    && (!job.status.state.is_terminal()
+                        || job.meta.deletion_timestamp.is_some()) =>
             {
-                // A pending job has a worker to find; a claimed one has a lease that can run out. Both are
-                // the Job's own work, and the leased row is what brings it back when the lease ends.
+                // A pending job has a worker to find; a claimed one has a lease that can run out; a marked
+                // one — settled or not — has to remove itself.
                 queue.enqueue(Box::new(JobReconciler {
                     key: job.meta.key(),
                     action: JobAction::Converge,
                 }));
             }
-            // A terminal job recorded its outcome; only a delete request can remove it now. A removed one
-            // cannot be read at all.
+            // A terminal job recorded its outcome; it has no work left unless marked for deletion. A
+            // removed one cannot be read at all.
             Object::Job(_) => {}
             // Jobs are the leaves of the object tree: nothing below them raises their work.
             Object::Flow(_)
@@ -100,21 +102,13 @@ impl TaskDispatcher for JobTaskDispatcher {
                 }));
                 true
             }
-            Request::DeleteObject { key } if key.kind == ObjectKind::Job => {
-                queue.enqueue(Box::new(JobReconciler {
-                    key: key.clone(),
-                    action: JobAction::Delete,
-                }));
-                true
-            }
             // Another kind's request is not this dispatcher's to answer.
             Request::CreateFlow { .. }
             | Request::PublishFlowVersion { .. }
             | Request::CreateExecution { .. }
             | Request::DeleteExecution { .. }
             | Request::CancelExecution { .. }
-            | Request::WakeActivity { .. }
-            | Request::DeleteObject { .. } => false,
+            | Request::WakeActivity { .. } => false,
         }
     }
 }
@@ -130,8 +124,6 @@ enum JobAction {
     // TODO：这个 Converge 看起来有点奇怪
     /// Re-read the row: release a lease that ran out, or re-arm the wake that will.
     Converge,
-    /// Remove the job: it has no children, so the request and its effect are one entry.
-    Delete,
     Claim {
         worker: String,
         lease_seconds: i64,
@@ -163,9 +155,24 @@ impl Task for JobReconciler {
             self.refuse(ctx, ExecutionError::NotFound(self.key.to_string()));
             return Ok(());
         };
+        if job.meta.deletion_timestamp.is_some() {
+            if matches!(
+                &self.action,
+                JobAction::Claim { .. } | JobAction::Complete { .. } | JobAction::Fail { .. }
+            ) {
+                self.refuse(
+                    ctx,
+                    ExecutionError::InvalidRequest(format!(
+                        "the job {} is being deleted",
+                        self.key
+                    )),
+                );
+                return Ok(());
+            }
+            return Self::reconcile_deletion(ctx, job).await;
+        }
         match &self.action {
             JobAction::Converge => Self::converge(ctx, job).await,
-            JobAction::Delete => Self::delete(ctx, job).await,
             JobAction::Claim {
                 worker,
                 lease_seconds,
@@ -296,8 +303,12 @@ impl JobReconciler {
         Ok(())
     }
 
-    /// A Job owns nothing, so its removal is one entry: there is no child to wait for.
-    async fn delete(ctx: &mut ReconcileCtx<'_>, job: Job) -> Result<(), ExecutionError> {
+    /// A marked Job finishes its own cleanup and then removes itself; it owns nothing yet, so the removal
+    /// is the whole step. The `Deleted` event is what wakes the owning step to look again.
+    async fn reconcile_deletion(
+        ctx: &mut ReconcileCtx<'_>,
+        job: Job,
+    ) -> Result<(), ExecutionError> {
         info!(job = %job.meta.key(), "a job was removed");
         ctx.txn().delete_job(job).await;
         Ok(())
@@ -313,7 +324,7 @@ impl JobReconciler {
                 let reply = reply.clone();
                 ctx.append_side_effect(move || reply.reject(error));
             }
-            JobAction::Converge | JobAction::Delete => {}
+            JobAction::Converge => {}
         }
     }
 }
@@ -377,7 +388,8 @@ mod tests {
 
     use crate::testing::{FixedClock, TestSeams, handed_out, queue, stage, stage_with_effects};
     use spica_protocol::{
-        ActivityKind, Batch, JobSpec, JobStatus, ObjectMeta, ObjectName, ObjectRef, ObjectUid,
+        ActivityKind, Batch, JobSpec, JobStatus, ObjectKind, ObjectMeta, ObjectName, ObjectRef,
+        ObjectUid,
     };
 
     fn job_row(state: JobState) -> Job {
@@ -462,7 +474,6 @@ mod tests {
         let (kind, claimed) = written(&batch);
         assert_eq!(*kind, ChangeKind::Modified);
         assert_eq!(claimed.status.state, running("workers-a", 130));
-        assert_eq!(claimed.meta.generation, 2, "the claim moved the revision");
         assert_eq!(
             answer
                 .await
@@ -675,23 +686,63 @@ mod tests {
         );
     }
 
-    /// A job owns nothing, so its removal is one entry: no mark, no waiting for children.
+    /// A marked job removes itself in one entry, whether it settled before the mark or not: it owns nothing
+    /// to wait for.
     #[tokio::test]
-    async fn delete_removes_the_row_in_one_entry() {
-        let job = job_row(JobState::Completed {
-            output: json!(null),
-        });
+    async fn a_marked_job_removes_itself_in_one_entry() {
+        for state in [
+            JobState::Pending,
+            JobState::Completed {
+                output: json!(null),
+            },
+        ] {
+            let mut job = job_row(state);
+            job.meta.deletion_timestamp = Some(100);
+            let (deps, _clock) = seeded(job.clone(), 100).await;
+
+            let batch = stage(&reconciler(&job, JobAction::Converge), &deps).await;
+
+            let (kind, removed) = written(&batch);
+            assert_eq!(*kind, ChangeKind::Deleted);
+            assert_eq!(removed.meta.key(), job.meta.key());
+        }
+    }
+
+    /// A marked job refuses claims rather than letting a worker pick up work that is leaving.
+    #[tokio::test]
+    async fn a_claim_on_a_marked_job_is_refused() {
+        let mut job = job_row(JobState::Pending);
+        job.meta.deletion_timestamp = Some(100);
         let (deps, _clock) = seeded(job.clone(), 100).await;
+        let (reply, answer) = Reply::channel();
 
-        let batch = stage(&reconciler(&job, JobAction::Delete), &deps).await;
+        let (batch, side_effects) = stage_with_effects(
+            &reconciler(
+                &job,
+                JobAction::Claim {
+                    worker: "workers-a".to_string(),
+                    lease_seconds: 30,
+                    reply,
+                },
+            ),
+            &deps,
+        )
+        .await;
+        side_effects.flush();
 
-        let (kind, removed) = written(&batch);
-        assert_eq!(*kind, ChangeKind::Deleted);
-        assert_eq!(removed.meta.key(), job.meta.key());
+        assert!(batch.events().is_empty(), "a marked job writes no claim");
+        assert!(
+            answer
+                .await
+                .expect("the answer arrived")
+                .expect_err("the claim is refused")
+                .to_string()
+                .contains("being deleted")
+        );
     }
 
     /// The dispatcher raises the Job's own work only while it has some: a pending or claimed job is looked
-    /// at, a settled or removed one is not.
+    /// at, a settled unmarked or removed one is not.
     #[tokio::test]
     async fn a_change_raises_work_only_for_a_job_that_still_has_some() {
         let dispatcher = JobTaskDispatcher;
@@ -715,6 +766,19 @@ mod tests {
             handed_out(&runnable_tasks),
             None,
             "a settled job has no work left"
+        );
+
+        let mut marked = job_row(JobState::Completed {
+            output: json!(null),
+        });
+        marked.meta.deletion_timestamp = Some(100);
+        let key = marked.meta.key();
+        let (enqueuer, runnable_tasks, _seams) = queue();
+        dispatcher.changed(&Event::modified(marked), &enqueuer);
+        assert_eq!(
+            handed_out(&runnable_tasks),
+            Some(key),
+            "a marked job has to remove itself"
         );
 
         let (enqueuer, runnable_tasks, _seams) = queue();
@@ -753,8 +817,8 @@ mod tests {
         assert_eq!(handed_out(&runnable_tasks), Some(key.clone()));
 
         assert!(!dispatcher.requested(
-            &Request::DeleteObject {
-                key: ObjectKey::new(
+            &Request::WakeActivity {
+                activity: ObjectKey::new(
                     ObjectKind::Activity,
                     ObjectName::new("run-1").expect("a fixture name"),
                 ),

@@ -172,8 +172,11 @@ impl BatchBuffer {
         let lsn = entry.lsn;
         let header = BatchHeader::decode(&entry.record)
             .map_err(|error| ExecutionError::Log(format!("reading batch metadata: {error}")))?;
-        let event = decode_event(&entry.record)
+        let mut event = decode_event(&entry.record)
             .map_err(|error| ExecutionError::Log(format!("decoding a log event: {error}")))?;
+        // The writer cannot know the position it will be appended at, so the log entry's LSN is what makes
+        // the revision authoritative; stamping here keeps the projection and broadcast rows in step.
+        event.object.set_resource_version(lsn.as_u64().to_string());
 
         if self.pending.is_none() {
             if header.index() != 0 {
@@ -326,13 +329,15 @@ mod tests {
         seams.scheduler.appended(last_lsn, &flow_key("c"));
         applier.apply_next().await.expect("the apply succeeds");
 
+        let mut expected = landed;
+        expected.meta.resource_version = last_lsn.as_u64().to_string();
         assert_eq!(
             seams
                 .storage
                 .get_flow(&flow_key("c"))
                 .await
                 .expect("the read succeeds"),
-            Some(landed)
+            Some(expected)
         );
         assert_eq!(
             seams.storage.cursor().await.expect("the read succeeds"),
@@ -470,13 +475,15 @@ mod tests {
             None,
             "the deletion removes the key the entry names"
         );
+        let mut stored = missing;
+        stored.meta.resource_version = "2".to_string();
         assert_eq!(
             seams
                 .storage
                 .get_flow(&flow_key("missing"))
                 .await
                 .expect("the read succeeds"),
-            Some(missing),
+            Some(stored),
             "an update is a put for the key the entry names"
         );
     }
@@ -494,18 +501,20 @@ mod tests {
         applier.replay().await.expect("the replay succeeds");
 
         let mut stale = flow("c", 100);
-        stale.meta.generation = 2;
+        stale.meta.resource_version = "from-the-entry".to_string();
         append_events(&seams.logstream, vec![Event::modified(stale.clone())]).await;
         applier.replay().await.expect("the replay succeeds");
 
+        let mut stored = stale;
+        stored.meta.resource_version = "3".to_string();
         assert_eq!(
             seams
                 .storage
                 .get_flow(&flow_key("c"))
                 .await
                 .expect("the read succeeds"),
-            Some(stale),
-            "the applier folds the entry without a second landing check"
+            Some(stored),
+            "the applier folds the entry without a second landing check and stamps its own LSN"
         );
     }
 
@@ -592,13 +601,17 @@ mod tests {
             .apply_next()
             .await
             .expect("the second record applies");
+        let mut expected_first = first;
+        expected_first.meta.resource_version = "1".to_string();
+        let mut expected_second = second;
+        expected_second.meta.resource_version = "2".to_string();
         assert_eq!(
             seams
                 .storage
                 .get_flow(&flow_key("first"))
                 .await
                 .expect("the read succeeds"),
-            Some(first)
+            Some(expected_first)
         );
         assert_eq!(
             seams
@@ -606,7 +619,7 @@ mod tests {
                 .get_flow(&flow_key("second"))
                 .await
                 .expect("the read succeeds"),
-            Some(second)
+            Some(expected_second)
         );
         assert_eq!(
             seams.storage.cursor().await.expect("the read succeeds"),

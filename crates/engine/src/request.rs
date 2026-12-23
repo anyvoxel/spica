@@ -99,11 +99,6 @@ pub enum Request {
     /// A claimed Job's lease has run out; the timer asks for it to be reconciled again so the job can be
     /// released back to `Pending`. The timer is the only sender, so there is no caller to answer.
     WakeJob { job: ObjectKey },
-
-    // TODO：删除这个 Request
-    /// A parent asks for the object at `key` to be deleted. The mark is written by the object's own
-    /// reconciler, from an intent the parent re-derives on every look.
-    DeleteObject { key: ObjectKey },
 }
 
 impl Request {
@@ -119,7 +114,7 @@ impl Request {
             Self::ClaimJob { reply, .. } => reply.reject(error),
             Self::CompleteJob { reply, .. } => reply.reject(error),
             Self::FailJob { reply, .. } => reply.reject(error),
-            Self::WakeActivity { .. } | Self::WakeJob { .. } | Self::DeleteObject { .. } => {}
+            Self::WakeActivity { .. } | Self::WakeJob { .. } => {}
         }
     }
 }

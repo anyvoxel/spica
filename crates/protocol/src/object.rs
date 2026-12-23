@@ -709,10 +709,11 @@ pub struct ObjectMeta<K: ObjectKindMarker> {
     pub uid: ObjectUid,
     /// Unix seconds the object was created at; unlike [`updated_at`](Self::updated_at) it never moves.
     pub created_at: i64,
-    /// Unix seconds of the last recorded update, moved together with [`generation`](Self::generation).
+    /// Unix seconds of the last recorded update.
     pub updated_at: i64,
-    /// How many updates have been recorded, so an observer can tell its view is behind.
-    pub generation: u64,
+    /// Opaque revision assigned by the applier from the log entry's LSN; an observer compares it against
+    /// the view's cursor to tell whether its view is behind. Writers never set it.
+    pub resource_version: String,
     /// Unix seconds at which deletion was *requested*, not when it completed; `None` means the object
     /// is not being deleted.
     pub deletion_timestamp: Option<i64>,
@@ -731,7 +732,8 @@ struct MetaRepr<K: ObjectKindMarker> {
     uid: ObjectUid,
     created_at: i64,
     updated_at: i64,
-    generation: u64,
+    #[serde(default)]
+    resource_version: String,
     deletion_timestamp: Option<i64>,
     #[serde(default)]
     owner: Option<K::OwnedBy>,
@@ -749,7 +751,7 @@ impl<K: ObjectKindMarker> TryFrom<MetaRepr<K>> for ObjectMeta<K> {
             uid: repr.uid,
             created_at: repr.created_at,
             updated_at: repr.updated_at,
-            generation: repr.generation,
+            resource_version: repr.resource_version,
             deletion_timestamp: repr.deletion_timestamp,
             owner: K::OwnedBy::from_wire(K::KIND, repr.owner)?,
         })
@@ -757,8 +759,8 @@ impl<K: ObjectKindMarker> TryFrom<MetaRepr<K>> for ObjectMeta<K> {
 }
 
 impl<K: ObjectKindMarker> ObjectMeta<K> {
-    /// A fresh object of kind `K`: generation one, not being deleted, owned by `owner` — the slot's
-    /// own type, so a wrong-kind owner does not compile and an owned slot cannot be left empty.
+    /// A fresh object of kind `K`: without a resource version yet, not being deleted, owned by `owner` —
+    /// the slot's own type, so a wrong-kind owner does not compile and an owned slot cannot be left empty.
     ///
     /// ```compile_fail
     /// use spica_protocol::{ActivityKind, JobKind, ObjectMeta, ObjectName, ObjectRef, ObjectUid};
@@ -777,7 +779,7 @@ impl<K: ObjectKindMarker> ObjectMeta<K> {
             uid,
             created_at: now,
             updated_at: now,
-            generation: 1,
+            resource_version: String::new(),
             deletion_timestamp: None,
             owner,
         }
@@ -876,6 +878,18 @@ impl Object {
             Self::Fiber(fiber) => &fiber.meta.name,
             Self::Activity(activity) => &activity.meta.name,
             Self::Job(job) => &job.meta.name,
+        }
+    }
+
+    /// Replace the opaque revision with the one the applier derived from the log entry.
+    pub fn set_resource_version(&mut self, resource_version: String) {
+        match self {
+            Self::Flow(flow) => flow.meta.resource_version = resource_version,
+            Self::FlowVersion(version) => version.meta.resource_version = resource_version,
+            Self::Execution(execution) => execution.meta.resource_version = resource_version,
+            Self::Fiber(fiber) => fiber.meta.resource_version = resource_version,
+            Self::Activity(activity) => activity.meta.resource_version = resource_version,
+            Self::Job(job) => job.meta.resource_version = resource_version,
         }
     }
 }
@@ -990,7 +1004,7 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_meta_starts_at_its_first_generation() {
+    fn a_fresh_meta_starts_without_a_resource_version() {
         let meta = flow_meta(100);
 
         assert_eq!(meta.tenant, DEFAULT_TENANT);
@@ -1000,9 +1014,24 @@ mod tests {
         assert_eq!(meta.uid, ObjectUid::from(1u128));
         assert_eq!(meta.created_at, 100);
         assert_eq!(meta.updated_at, 100);
-        assert_eq!(meta.generation, 1);
+        assert!(meta.resource_version.is_empty());
         assert_eq!(meta.deletion_timestamp, None);
         assert_eq!(meta.owner, NoOwner::new());
+    }
+
+    #[test]
+    fn a_meta_ignores_a_legacy_generation_field() {
+        let mut encoded = serde_json::to_value(flow_meta(100)).expect("the meta encodes");
+        encoded
+            .as_object_mut()
+            .expect("the meta is an object")
+            .remove("resource_version");
+        encoded["generation"] = json!(7);
+
+        let decoded =
+            serde_json::from_value::<ObjectMeta<FlowKind>>(encoded).expect("the old meta decodes");
+
+        assert!(decoded.resource_version.is_empty());
     }
 
     #[test]
