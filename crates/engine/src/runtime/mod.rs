@@ -6,6 +6,7 @@
 //! the same hop from the informer on, without an entry of its own.
 
 pub(crate) mod applier;
+pub(crate) mod committer;
 pub(crate) mod controller;
 pub(crate) mod ctx;
 pub(crate) mod deps;

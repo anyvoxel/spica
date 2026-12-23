@@ -19,8 +19,8 @@ impl From<ExecutionError> for MachineError {
     }
 }
 
-/// Whether the owner chain above `fiber` is still active. `Ok(false)` means an owner is being deleted,
-/// so the frame's work should stop without recording a new outcome.
+/// Whether the owner chain above `fiber` is still active. `Ok(false)` means an owner is stopping or
+/// being deleted, so the frame's work should stop without recording a new outcome.
 pub(crate) async fn chain_is_active(
     ctx: &mut ReconcileCtx<'_>,
     fiber: &Fiber,
@@ -63,6 +63,9 @@ async fn active_execution(
 ) -> Result<Option<Execution>, MachineError> {
     let mut frame = fiber.clone();
     loop {
+        if frame.meta.deletion_timestamp.is_some() || frame.spec.stop.is_some() {
+            return Ok(None);
+        }
         match frame.meta.owner.clone() {
             FiberOwner::Execution(owner) => return active_execution_by_ref(ctx, &owner).await,
             FiberOwner::Activity(owner) => {
@@ -77,7 +80,7 @@ async fn active_execution(
                         "the step {activity_key} was recreated after this frame was opened"
                     )));
                 }
-                if activity.meta.deletion_timestamp.is_some() {
+                if activity.meta.deletion_timestamp.is_some() || activity.spec.stop.is_some() {
                     return Ok(None);
                 }
                 let parent = activity.meta.owner.clone();
@@ -116,7 +119,7 @@ async fn active_execution_by_ref(
             "the run {execution_key} was recreated after this frame was opened"
         )));
     }
-    if execution.meta.deletion_timestamp.is_some() {
+    if execution.meta.deletion_timestamp.is_some() || execution.spec.stop.is_some() {
         return Ok(None);
     }
     Ok(Some(execution))

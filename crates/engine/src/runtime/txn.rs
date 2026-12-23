@@ -1,26 +1,24 @@
-use std::future::Future;
-
-use tracing::debug;
-
 use spica_logstream::Lsn;
 use spica_protocol::{
     Activity, Batch, ChangeKind, Event, Execution, ExecutionError, Fiber, Flow, FlowVersion, Job,
-    Object, ObjectKey, ObjectKindMarker, ObjectMeta,
+    Object, ObjectKey,
 };
 use spica_storage::{Mutation, ReadSet, Session, Storage, WriteSet};
+use std::sync::Arc;
+
+use crate::runtime::committer::{ActiveTransaction, Committer};
 
 /// One reconcile's writes, staged in a snapshot session and read back through it.
 ///
-/// A write lands according to the row it replaces: creates always stage, while updates and deletes need the
-/// row they name, in the same incarnation, in what this session can see. That is what keeps a stale write
-/// from resurrecting a deleted row or overwriting the next incarnation of a name.
+/// Writes are blind puts and deletes under their keys; whether they may commit against the snapshot they
+/// were computed from is decided by the committer when the batch is reserved.
 pub struct Txn<'a> {
     session: Box<dyn Session + 'a>,
     events: Vec<Event>,
-    /// The first failure of a guard's read or a staged write. A write that could not be guarded must not be
-    /// staged, and a batch missing a write it was asked for must not land silently, so the fault fails the
-    /// whole batch.
+    /// The first staged write that failed: a batch missing a write it was asked for must not land silently,
+    /// so the fault fails the whole batch.
     fault: Option<String>,
+    active: Option<ActiveTransaction>,
 }
 
 impl<'a> Txn<'a> {
@@ -29,6 +27,21 @@ impl<'a> Txn<'a> {
             session: storage.begin()?,
             events: Vec::new(),
             fault: None,
+            active: None,
+        })
+    }
+
+    pub(crate) fn new_tracked(
+        storage: &'a dyn Storage,
+        committer: Arc<Committer>,
+    ) -> Result<Self, ExecutionError> {
+        let session = storage.begin()?;
+        let active = committer.track(Lsn::new(session.snapshot()));
+        Ok(Self {
+            session,
+            events: Vec::new(),
+            fault: None,
+            active: Some(active),
         })
     }
 
@@ -49,35 +62,13 @@ impl<'a> Txn<'a> {
     }
 
     pub async fn update_flow(&mut self, flow: Flow) {
-        let key = flow.meta.key();
-        let Some(current) = read_or_fault(&mut self.fault, self.session.get_flow(&key)).await
-        else {
-            debug!(key = %key, "dropped an update: the row no longer exists");
-            return;
-        };
-        if current.meta.uid != flow.meta.uid {
-            debug!(key = %key, "dropped an update: the row belongs to another incarnation");
-            return;
-        }
-        let mut flow = flow;
-        keep_deletion_timestamp(&mut flow.meta, current.meta.deletion_timestamp);
         if self.stage_mutation(Mutation::PutFlow(flow.clone())) {
             self.events.push(Event::modified(flow));
         }
     }
 
     pub async fn delete_flow(&mut self, flow: Flow) {
-        let key = flow.meta.key();
-        let Some(current) = read_or_fault(&mut self.fault, self.session.get_flow(&key)).await
-        else {
-            debug!(key = %key, "dropped a delete: the row no longer exists");
-            return;
-        };
-        if current.meta.uid != flow.meta.uid {
-            debug!(key = %key, "dropped a delete: the row belongs to another incarnation");
-            return;
-        }
-        if self.stage_mutation(Mutation::DeleteFlow(key)) {
+        if self.stage_mutation(Mutation::DeleteFlow(flow.meta.key())) {
             self.events.push(Event::deleted(flow));
         }
     }
@@ -89,37 +80,13 @@ impl<'a> Txn<'a> {
     }
 
     pub async fn update_flow_version(&mut self, version: FlowVersion) {
-        let key = version.meta.key();
-        let Some(current) =
-            read_or_fault(&mut self.fault, self.session.get_flow_version(&key)).await
-        else {
-            debug!(key = %key, "dropped an update: the row no longer exists");
-            return;
-        };
-        if current.meta.uid != version.meta.uid {
-            debug!(key = %key, "dropped an update: the row belongs to another incarnation");
-            return;
-        }
-        let mut version = version;
-        keep_deletion_timestamp(&mut version.meta, current.meta.deletion_timestamp);
         if self.stage_mutation(Mutation::PutFlowVersion(version.clone())) {
             self.events.push(Event::modified(version));
         }
     }
 
     pub async fn delete_flow_version(&mut self, version: FlowVersion) {
-        let key = version.meta.key();
-        let Some(current) =
-            read_or_fault(&mut self.fault, self.session.get_flow_version(&key)).await
-        else {
-            debug!(key = %key, "dropped a delete: the row no longer exists");
-            return;
-        };
-        if current.meta.uid != version.meta.uid {
-            debug!(key = %key, "dropped a delete: the row belongs to another incarnation");
-            return;
-        }
-        if self.stage_mutation(Mutation::DeleteFlowVersion(key)) {
+        if self.stage_mutation(Mutation::DeleteFlowVersion(version.meta.key())) {
             self.events.push(Event::deleted(version));
         }
     }
@@ -131,35 +98,13 @@ impl<'a> Txn<'a> {
     }
 
     pub async fn update_execution(&mut self, execution: Execution) {
-        let key = execution.meta.key();
-        let Some(current) = read_or_fault(&mut self.fault, self.session.get_execution(&key)).await
-        else {
-            debug!(key = %key, "dropped an update: the row no longer exists");
-            return;
-        };
-        if current.meta.uid != execution.meta.uid {
-            debug!(key = %key, "dropped an update: the row belongs to another incarnation");
-            return;
-        }
-        let mut execution = execution;
-        keep_deletion_timestamp(&mut execution.meta, current.meta.deletion_timestamp);
         if self.stage_mutation(Mutation::PutExecution(execution.clone())) {
             self.events.push(Event::modified(execution));
         }
     }
 
     pub async fn delete_execution(&mut self, execution: Execution) {
-        let key = execution.meta.key();
-        let Some(current) = read_or_fault(&mut self.fault, self.session.get_execution(&key)).await
-        else {
-            debug!(key = %key, "dropped a delete: the row no longer exists");
-            return;
-        };
-        if current.meta.uid != execution.meta.uid {
-            debug!(key = %key, "dropped a delete: the row belongs to another incarnation");
-            return;
-        }
-        if self.stage_mutation(Mutation::DeleteExecution(key)) {
+        if self.stage_mutation(Mutation::DeleteExecution(execution.meta.key())) {
             self.events.push(Event::deleted(execution));
         }
     }
@@ -171,35 +116,13 @@ impl<'a> Txn<'a> {
     }
 
     pub async fn update_fiber(&mut self, fiber: Fiber) {
-        let key = fiber.meta.key();
-        let Some(current) = read_or_fault(&mut self.fault, self.session.get_fiber(&key)).await
-        else {
-            debug!(key = %key, "dropped an update: the row no longer exists");
-            return;
-        };
-        if current.meta.uid != fiber.meta.uid {
-            debug!(key = %key, "dropped an update: the row belongs to another incarnation");
-            return;
-        }
-        let mut fiber = fiber;
-        keep_deletion_timestamp(&mut fiber.meta, current.meta.deletion_timestamp);
         if self.stage_mutation(Mutation::PutFiber(fiber.clone())) {
             self.events.push(Event::modified(fiber));
         }
     }
 
     pub async fn delete_fiber(&mut self, fiber: Fiber) {
-        let key = fiber.meta.key();
-        let Some(current) = read_or_fault(&mut self.fault, self.session.get_fiber(&key)).await
-        else {
-            debug!(key = %key, "dropped a delete: the row no longer exists");
-            return;
-        };
-        if current.meta.uid != fiber.meta.uid {
-            debug!(key = %key, "dropped a delete: the row belongs to another incarnation");
-            return;
-        }
-        if self.stage_mutation(Mutation::DeleteFiber(key)) {
+        if self.stage_mutation(Mutation::DeleteFiber(fiber.meta.key())) {
             self.events.push(Event::deleted(fiber));
         }
     }
@@ -211,35 +134,13 @@ impl<'a> Txn<'a> {
     }
 
     pub async fn update_activity(&mut self, activity: Activity) {
-        let key = activity.meta.key();
-        let Some(current) = read_or_fault(&mut self.fault, self.session.get_activity(&key)).await
-        else {
-            debug!(key = %key, "dropped an update: the row no longer exists");
-            return;
-        };
-        if current.meta.uid != activity.meta.uid {
-            debug!(key = %key, "dropped an update: the row belongs to another incarnation");
-            return;
-        }
-        let mut activity = activity;
-        keep_deletion_timestamp(&mut activity.meta, current.meta.deletion_timestamp);
         if self.stage_mutation(Mutation::PutActivity(activity.clone())) {
             self.events.push(Event::modified(activity));
         }
     }
 
     pub async fn delete_activity(&mut self, activity: Activity) {
-        let key = activity.meta.key();
-        let Some(current) = read_or_fault(&mut self.fault, self.session.get_activity(&key)).await
-        else {
-            debug!(key = %key, "dropped a delete: the row no longer exists");
-            return;
-        };
-        if current.meta.uid != activity.meta.uid {
-            debug!(key = %key, "dropped a delete: the row belongs to another incarnation");
-            return;
-        }
-        if self.stage_mutation(Mutation::DeleteActivity(key)) {
+        if self.stage_mutation(Mutation::DeleteActivity(activity.meta.key())) {
             self.events.push(Event::deleted(activity));
         }
     }
@@ -251,33 +152,13 @@ impl<'a> Txn<'a> {
     }
 
     pub async fn update_job(&mut self, job: Job) {
-        let key = job.meta.key();
-        let Some(current) = read_or_fault(&mut self.fault, self.session.get_job(&key)).await else {
-            debug!(key = %key, "dropped an update: the row no longer exists");
-            return;
-        };
-        if current.meta.uid != job.meta.uid {
-            debug!(key = %key, "dropped an update: the row belongs to another incarnation");
-            return;
-        }
-        let mut job = job;
-        keep_deletion_timestamp(&mut job.meta, current.meta.deletion_timestamp);
         if self.stage_mutation(Mutation::PutJob(job.clone())) {
             self.events.push(Event::modified(job));
         }
     }
 
     pub async fn delete_job(&mut self, job: Job) {
-        let key = job.meta.key();
-        let Some(current) = read_or_fault(&mut self.fault, self.session.get_job(&key)).await else {
-            debug!(key = %key, "dropped a delete: the row no longer exists");
-            return;
-        };
-        if current.meta.uid != job.meta.uid {
-            debug!(key = %key, "dropped a delete: the row belongs to another incarnation");
-            return;
-        }
-        if self.stage_mutation(Mutation::DeleteJob(key)) {
+        if self.stage_mutation(Mutation::DeleteJob(job.meta.key())) {
             self.events.push(Event::deleted(job));
         }
     }
@@ -339,12 +220,25 @@ impl<'a> Txn<'a> {
         self.session.write_set()
     }
 
-    pub(crate) fn into_batch(self) -> Batch {
-        Batch::new(self.events)
+    pub(crate) fn finish(mut self) -> (Batch, Option<ActiveTransaction>) {
+        if let Some(active) = &mut self.active {
+            active.set_sets(
+                self.session.read_set().clone(),
+                self.session.write_set().clone(),
+            );
+        }
+        let active = self.active.take();
+        (Batch::new(self.events), active)
     }
 
-    /// Stage an event the applier is folding into the projection, through the same landing guards a
-    /// reconcile uses: the rules must hold for log entries as well as for the writes that produced them.
+    #[cfg(test)]
+    pub(crate) fn into_batch(self) -> Batch {
+        let (batch, active) = self.finish();
+        drop(active);
+        batch
+    }
+
+    /// Stage one event the applier is folding into the projection as a blind put or delete.
     pub(crate) async fn stage_event(&mut self, event: &Event) {
         match (&event.object, event.kind) {
             (Object::Flow(flow), ChangeKind::Created) => self.create_flow(flow.clone()),
@@ -391,29 +285,11 @@ impl<'a> Txn<'a> {
     }
 
     pub(crate) fn into_writes(self) -> Vec<Mutation> {
-        self.session.into_mutations()
-    }
-}
-
-async fn read_or_fault<T>(
-    fault: &mut Option<String>,
-    read: impl Future<Output = Result<Option<T>, ExecutionError>>,
-) -> Option<T> {
-    match read.await {
-        Ok(row) => row,
-        Err(error) => {
-            fault.get_or_insert_with(|| error.to_string());
-            None
-        }
-    }
-}
-
-/// Deletion is sticky: a parent marks the Activity it owns through the parent's transaction, so an update
-/// computed before that mark must not clear it. The uid guard cannot catch this — both writes name the same
-/// incarnation.
-fn keep_deletion_timestamp<K: ObjectKindMarker>(meta: &mut ObjectMeta<K>, committed: Option<i64>) {
-    if committed.is_some() {
-        meta.deletion_timestamp = committed;
+        let Self {
+            session, active, ..
+        } = self;
+        drop(active);
+        session.into_mutations()
     }
 }
 
@@ -425,10 +301,10 @@ mod tests {
 
     use crate::testing::{TestSeams, apply_events, generated_job, txn};
 
-    /// A session reads its own writes back — a staged create is visible before commit, and a staged removal
-    /// hides the committed row — while another incarnation's update and delete stage nothing.
+    /// A session reads its own writes back and stages blind updates and deletes without an incarnation
+    /// guard: conflicts are the committer's business, not the transaction's.
     #[tokio::test]
-    async fn a_transaction_reads_its_own_writes_and_guards_by_incarnation() {
+    async fn a_transaction_reads_its_own_writes_and_stages_blind_writes() {
         let seams = TestSeams::open();
         let storage = seams.storage();
         let job = generated_job(7);
@@ -453,8 +329,8 @@ mod tests {
         session.delete_job(other).await;
         assert_eq!(
             session.events.len(),
-            1,
-            "a write for another incarnation stages nothing"
+            3,
+            "an update and a delete are staged for any incarnation"
         );
 
         session.delete_job(job.clone()).await;

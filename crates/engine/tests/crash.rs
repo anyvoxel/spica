@@ -19,6 +19,14 @@ use spica_testing::{
 /// through an Activity and back.
 const DEFINITION: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","End":true}}}"#;
 
+/// A Wait long enough that a run stays on its first Activity while the test acts on it.
+const WAIT_LONG: &str =
+    r#"{"StartAt":"Init","States":{"Init":{"Type":"Wait","Seconds":60,"End":true}}}"#;
+
+/// A Wait that still completes after a restart, so a run with no cancel finishes on its own.
+const WAIT_ACROSS_RESTART: &str =
+    r#"{"StartAt":"Init","States":{"Init":{"Type":"Wait","Seconds":2,"End":true}}}"#;
+
 fn name(value: &str) -> ObjectName {
     ObjectName::new(value).expect("the fixture name is a label")
 }
@@ -1063,8 +1071,8 @@ fn a_deletion_whose_activity_was_removed_before_the_crash_completes_after_a_rest
     });
 }
 
-/// A run can be deleted while it is still running. Here the Activity's completion is held, so the deletion
-/// marks both rows and neither removal can happen before the crash.
+/// A run can be deleted while it waits. Its mark reaches the frame and the Activity, and the crash lands
+/// after every mark is durable but while the Activity's own removal is still held.
 #[test]
 fn a_deletion_of_a_running_run_finishes_after_a_restart() {
     let log = tempfile::tempdir().expect("a temporary directory is available");
@@ -1075,41 +1083,41 @@ fn a_deletion_of_a_running_run_finishes_after_a_restart() {
         let (server, mut watcher) = support::start(log.path(), storage.path()).await;
         server
             .engine
-            .create_flow("orders", DEFINITION)
+            .create_flow("orders", WAIT_LONG)
             .await
             .expect("the flow is created");
         flow_until(&server.engine, "orders").await;
-
-        // Hold the Activity's completion: the run stays Running and its job keeps the Activity occupied.
-        server
-            .gate
-            .hold_kind(Point::BeforeAppend, ObjectKind::Activity, 2);
         server
             .engine
             .create_execution("run-1", "orders", None, None)
             .await
             .expect("the run is created");
-        let hit = watcher.next().await;
-        assert_eq!(hit.point(), Point::BeforeAppend);
-        assert_eq!(server.entries().await, 6);
+        activity_until(&server.engine, "run-1", "Init", |activity| {
+            activity.status.wait_until.is_some()
+        })
+        .await;
+        assert_eq!(server.entries().await, 7);
 
+        // Keep the Activity's removal parked so the crash lands after every mark is durable but before the
+        // row is gone.
+        server
+            .gate
+            .hold_kind(Point::BeforeAppend, ObjectKind::Activity, 2);
         server
             .engine
             .delete_execution("run-1")
             .await
             .expect("the deletion is requested");
-        // The run's frame marks the Activity, but the Activity's own job cannot remove it while the completion
-        // is held, so every mark is durable and nothing has been removed.
         activity_until(&server.engine, "run-1", "Init", |activity| {
             activity.meta.deletion_timestamp.is_some()
         })
         .await;
         assert_eq!(
             server.entries().await,
-            9,
+            10,
             "the run's mark, the frame's mark and the Activity's mark are recorded"
         );
-        (server, hit)
+        (server, watcher.next().await)
     });
 
     support::crash(server, runtime);
@@ -1121,8 +1129,8 @@ fn a_deletion_of_a_running_run_finishes_after_a_restart() {
         deleted_by(&server, "run-1").await;
         assert_eq!(
             server.entries().await,
-            12,
-            "a marked running Activity is removed without being run to its end"
+            13,
+            "a marked waiting Activity is removed without being run to its end"
         );
     });
 }
@@ -1355,28 +1363,25 @@ fn a_cancel_whose_mark_was_applied_before_the_crash_ends_the_run_after_a_restart
     let storage = tempfile::tempdir().expect("a temporary directory is available");
     let runtime = support::runtime();
 
-    let (server, completion, mark) = runtime.block_on(async {
+    let (server, mark) = runtime.block_on(async {
         let (server, mut watcher) = support::start(log.path(), storage.path()).await;
         server
             .engine
-            .create_flow("orders", DEFINITION)
+            .create_flow("orders", WAIT_LONG)
             .await
             .expect("the flow is created");
         flow_until(&server.engine, "orders").await;
 
-        // Hold the Activity's completion so the run and its child are both still Running when the cancel
-        // arrives: a cancel with nothing to stop would end the run before the crash could matter.
-        server
-            .gate
-            .hold_kind(Point::BeforeAppend, ObjectKind::Activity, 2);
         server
             .engine
             .create_execution("run-1", "orders", None, None)
             .await
             .expect("the run is created");
-        let completion = watcher.next().await;
-        assert_eq!(completion.point(), Point::BeforeAppend);
-        assert_eq!(server.entries().await, 6);
+        activity_until(&server.engine, "run-1", "Init", |activity| {
+            activity.status.wait_until.is_some()
+        })
+        .await;
+        assert_eq!(server.entries().await, 7);
 
         server
             .gate
@@ -1387,18 +1392,17 @@ fn a_cancel_whose_mark_was_applied_before_the_crash_ends_the_run_after_a_restart
         });
         let mark = watcher.next().await;
         assert_eq!(mark.point(), Point::AfterApply);
-        assert_eq!(mark.position(), 7);
+        assert_eq!(mark.position(), 8);
         let row = execution_until(&server.engine, "run-1", |run| run.spec.stop.is_some()).await;
         assert_eq!(
             row.status.state,
             ExecutionState::Running,
             "the mark is recorded, but the run has not acted on it yet"
         );
-        (server, completion, mark)
+        (server, mark)
     });
 
     support::crash(server, runtime);
-    drop(completion);
     drop(mark);
 
     let runtime = support::runtime();
@@ -1440,26 +1444,25 @@ fn a_cancel_whose_mark_was_never_appended_is_lost_with_the_crash() {
     let storage = tempfile::tempdir().expect("a temporary directory is available");
     let runtime = support::runtime();
 
-    let (server, completion, lost) = runtime.block_on(async {
+    let (server, lost) = runtime.block_on(async {
         let (server, mut watcher) = support::start(log.path(), storage.path()).await;
         server
             .engine
-            .create_flow("orders", DEFINITION)
+            .create_flow("orders", WAIT_ACROSS_RESTART)
             .await
             .expect("the flow is created");
         flow_until(&server.engine, "orders").await;
 
         server
-            .gate
-            .hold_kind(Point::BeforeAppend, ObjectKind::Activity, 2);
-        server
             .engine
             .create_execution("run-1", "orders", None, None)
             .await
             .expect("the run is created");
-        let completion = watcher.next().await;
-        assert_eq!(completion.point(), Point::BeforeAppend);
-        assert_eq!(server.entries().await, 6);
+        activity_until(&server.engine, "run-1", "Init", |activity| {
+            activity.status.wait_until.is_some()
+        })
+        .await;
+        assert_eq!(server.entries().await, 7);
 
         server
             .gate
@@ -1472,14 +1475,13 @@ fn a_cancel_whose_mark_was_never_appended_is_lost_with_the_crash() {
         assert_eq!(lost.point(), Point::BeforeAppend);
         assert_eq!(
             server.entries().await,
-            6,
+            7,
             "the mark never became durable, so the caller's intent is gone with the process"
         );
-        (server, completion, lost)
+        (server, lost)
     });
 
     support::crash(server, runtime);
-    drop(completion);
     drop(lost);
 
     let runtime = support::runtime();
@@ -1491,7 +1493,7 @@ fn a_cancel_whose_mark_was_never_appended_is_lost_with_the_crash() {
         .await;
         assert_eq!(
             server.entries().await,
-            9,
+            10,
             "the restart finishes the run that nothing cancelled"
         );
 
@@ -1506,7 +1508,7 @@ fn a_cancel_whose_mark_was_never_appended_is_lost_with_the_crash() {
         );
         assert_eq!(
             server.entries().await,
-            9,
+            10,
             "the refused retry appends nothing"
         );
     });
@@ -1520,26 +1522,25 @@ fn a_cancel_whose_mark_was_appended_but_never_applied_ends_the_run_after_a_resta
     let storage = tempfile::tempdir().expect("a temporary directory is available");
     let runtime = support::runtime();
 
-    let (server, completion, mark) = runtime.block_on(async {
+    let (server, mark) = runtime.block_on(async {
         let (server, mut watcher) = support::start(log.path(), storage.path()).await;
         server
             .engine
-            .create_flow("orders", DEFINITION)
+            .create_flow("orders", WAIT_LONG)
             .await
             .expect("the flow is created");
         flow_until(&server.engine, "orders").await;
 
         server
-            .gate
-            .hold_kind(Point::BeforeAppend, ObjectKind::Activity, 2);
-        server
             .engine
             .create_execution("run-1", "orders", None, None)
             .await
             .expect("the run is created");
-        let completion = watcher.next().await;
-        assert_eq!(completion.point(), Point::BeforeAppend);
-        assert_eq!(server.entries().await, 6);
+        activity_until(&server.engine, "run-1", "Init", |activity| {
+            activity.status.wait_until.is_some()
+        })
+        .await;
+        assert_eq!(server.entries().await, 7);
 
         server
             .gate
@@ -1550,10 +1551,10 @@ fn a_cancel_whose_mark_was_appended_but_never_applied_ends_the_run_after_a_resta
         });
         let mark = watcher.next().await;
         assert_eq!(mark.point(), Point::BeforeApply);
-        assert_eq!(mark.position(), 7);
+        assert_eq!(mark.position(), 8);
         assert_eq!(
             server.entries().await,
-            7,
+            8,
             "the mark is durable before the engine answers"
         );
         let row = server
@@ -1566,11 +1567,10 @@ fn a_cancel_whose_mark_was_appended_but_never_applied_ends_the_run_after_a_resta
             row.spec.stop.is_none(),
             "the mark is on the log, not yet in the projection"
         );
-        (server, completion, mark)
+        (server, mark)
     });
 
     support::crash(server, runtime);
-    drop(completion);
     drop(mark);
 
     let runtime = support::runtime();
@@ -1609,29 +1609,27 @@ fn a_cancel_whose_mark_reached_its_activity_before_the_crash_ends_the_run_after_
     let storage = tempfile::tempdir().expect("a temporary directory is available");
     let runtime = support::runtime();
 
-    let (server, completion, mark) = runtime.block_on(async {
+    let (server, mark) = runtime.block_on(async {
         let (server, mut watcher) = support::start(log.path(), storage.path()).await;
         server
             .engine
-            .create_flow("orders", DEFINITION)
+            .create_flow("orders", WAIT_LONG)
             .await
             .expect("the flow is created");
         flow_until(&server.engine, "orders").await;
 
         server
-            .gate
-            .hold_kind(Point::BeforeAppend, ObjectKind::Activity, 2);
-        server
             .engine
             .create_execution("run-1", "orders", None, None)
             .await
             .expect("the run is created");
-        let completion = watcher.next().await;
-        assert_eq!(completion.point(), Point::BeforeAppend);
-        assert_eq!(server.entries().await, 6);
+        activity_until(&server.engine, "run-1", "Init", |activity| {
+            activity.status.wait_until.is_some()
+        })
+        .await;
+        assert_eq!(server.entries().await, 7);
 
-        // The child's only remaining append is the mark the frame is about to write, since its completion is
-        // still held.
+        // The child's only remaining append is the mark the frame is about to write.
         server
             .gate
             .hold_kind(Point::BeforeApply, ObjectKind::Activity, 1);
@@ -1652,10 +1650,10 @@ fn a_cancel_whose_mark_reached_its_activity_before_the_crash_ends_the_run_after_
 
         let mark = watcher.next().await;
         assert_eq!(mark.point(), Point::BeforeApply);
-        assert_eq!(mark.position(), 11);
+        assert_eq!(mark.position(), 12);
         assert_eq!(
             server.entries().await,
-            11,
+            12,
             "the frame's mark on its child is durable"
         );
         let activity = server
@@ -1668,11 +1666,10 @@ fn a_cancel_whose_mark_reached_its_activity_before_the_crash_ends_the_run_after_
             activity.spec.stop.is_none(),
             "the child's mark is on the log, not yet in the projection"
         );
-        (server, completion, mark)
+        (server, mark)
     });
 
     support::crash(server, runtime);
-    drop(completion);
     drop(mark);
 
     let runtime = support::runtime();
@@ -1695,7 +1692,7 @@ fn a_cancel_whose_mark_reached_its_activity_before_the_crash_ends_the_run_after_
         );
         assert_eq!(
             server.entries().await,
-            15,
+            16,
             "the restart records the child's stop, its end, the frame's and the run's"
         );
     });

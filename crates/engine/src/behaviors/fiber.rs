@@ -194,6 +194,12 @@ impl FiberReconciler {
             debug!(fiber = %self.key, execution = %execution_key, "the owning execution is being deleted");
             return Ok(());
         }
+        if execution.spec.stop.is_some() {
+            // A stop written on the run reaches the frame next; activating now would race that mark and
+            // leave a step nobody is going to run.
+            debug!(fiber = %self.key, execution = %execution_key, "the owning execution is stopping; not activating a step");
+            return Ok(());
+        }
         let machine = match machine::resolve_machine(ctx, &fiber).await {
             Ok(Some(machine)) => machine,
             Ok(None) => return Ok(()),

@@ -12,8 +12,7 @@ use crate::runtime::informer::Informer;
 use crate::runtime::scheduler::Scheduler;
 use crate::runtime::txn::Txn;
 
-/// Apply one batch's events through the same landing guards a reconcile uses, folding the rows, the cursor
-/// and the generated-name high-water into one atomic commit.
+/// Fold one batch's events into rows, the cursor and the generated-name high-water in one atomic commit.
 pub(crate) async fn apply_events(
     storage: &Arc<dyn Storage>,
     events: &[Event],
@@ -78,6 +77,7 @@ impl<L: LogStream + ?Sized + 'static> EventApplier<L> {
     pub(crate) async fn replay(&mut self) -> Result<(), ExecutionError> {
         // Where the projection stopped is what keeps a restart from applying a log it already has.
         self.cursor = Lsn::new(self.deps.storage.cursor().await?);
+        self.deps.committer.applied(self.cursor);
         self.buffer = BatchBuffer::default();
         self.live = None;
 
@@ -151,6 +151,7 @@ impl<L: LogStream + ?Sized + 'static> EventApplier<L> {
     ) -> Result<(), ExecutionError> {
         apply_events(&self.deps.storage, events, last_lsn.as_u64()).await?;
         self.cursor = last_lsn;
+        self.deps.committer.applied(last_lsn);
         debug!(
             last_lsn = %last_lsn,
             events = events.len(),
@@ -436,13 +437,13 @@ mod tests {
         );
     }
 
-    /// The landing rules apply to log entries as much as to staged writes: an update or delete names the row
-    /// it replaces, in the same incarnation, or lands nowhere.
+    /// A log entry is applied as written: the applier is a blind fold, and conflicts were settled before
+    /// the entry reached the log.
     #[tokio::test]
-    async fn applying_an_event_for_a_missing_or_other_incarnation_row_lands_nowhere() {
+    async fn applying_a_log_entry_replaces_the_row_under_its_key() {
         let (mut applier, seams) = applier();
         let original = flow("c", 100);
-        append(&seams.logstream, original.clone()).await;
+        append(&seams.logstream, original).await;
         applier.apply_next().await.expect("the apply succeeds");
 
         let mut other = flow("c", 100);
@@ -452,7 +453,7 @@ mod tests {
         append_events(
             &seams.logstream,
             vec![
-                Event::modified(missing),
+                Event::modified(missing.clone()),
                 Event::modified(other.clone()),
                 Event::deleted(other),
             ],
@@ -466,15 +467,23 @@ mod tests {
                 .get_flow(&flow_key("c"))
                 .await
                 .expect("the read succeeds"),
-            Some(original),
-            "the row that is there is untouched"
+            None,
+            "the deletion removes the key the entry names"
+        );
+        assert_eq!(
+            seams
+                .storage
+                .get_flow(&flow_key("missing"))
+                .await
+                .expect("the read succeeds"),
+            Some(missing),
+            "an update is a put for the key the entry names"
         );
     }
 
-    /// A deletion is sticky: an update computed before the mark cannot clear it, while the rest of the
-    /// update lands.
+    /// An update carries the whole row, including the deletion mark it was computed with.
     #[tokio::test]
-    async fn applying_an_update_cannot_clear_the_deletion_timestamp() {
+    async fn applying_an_update_lands_the_row_the_entry_carries() {
         let (mut applier, seams) = applier();
         append(&seams.logstream, flow("c", 100)).await;
         applier.replay().await.expect("the replay succeeds");
@@ -486,17 +495,18 @@ mod tests {
 
         let mut stale = flow("c", 100);
         stale.meta.generation = 2;
-        append_events(&seams.logstream, vec![Event::modified(stale)]).await;
+        append_events(&seams.logstream, vec![Event::modified(stale.clone())]).await;
         applier.replay().await.expect("the replay succeeds");
 
-        let row = seams
-            .storage
-            .get_flow(&flow_key("c"))
-            .await
-            .expect("the read succeeds")
-            .expect("the row is there");
-        assert_eq!(row.meta.deletion_timestamp, Some(200), "the mark survives");
-        assert_eq!(row.meta.generation, 2, "the rest of the update landed");
+        assert_eq!(
+            seams
+                .storage
+                .get_flow(&flow_key("c"))
+                .await
+                .expect("the read succeeds"),
+            Some(stale),
+            "the applier folds the entry without a second landing check"
+        );
     }
 
     /// A deletion removes the row and the cursor and high-water survive reopening with it, so a restart
