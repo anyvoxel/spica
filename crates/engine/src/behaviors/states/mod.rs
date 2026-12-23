@@ -49,9 +49,9 @@ pub(crate) async fn reconcile_state(
             ChoiceStateReconciler::reconcile(ctx, activity, choice).await
         }
         CompiledState::Succeed(succeed) => {
-            SucceedStateReconciler::reconcile(ctx, activity, succeed)
+            SucceedStateReconciler::reconcile(ctx, activity, succeed).await
         }
-        CompiledState::Fail(fail) => FailStateReconciler::reconcile(ctx, activity, fail),
+        CompiledState::Fail(fail) => FailStateReconciler::reconcile(ctx, activity, fail).await,
         CompiledState::Map(map) => MapStateReconciler::reconcile(ctx, activity, map, fiber).await,
         CompiledState::Parallel(parallel) => {
             ParallelStateReconciler::reconcile(ctx, activity, parallel, fiber).await
@@ -126,7 +126,7 @@ pub(crate) fn evaluate_assign(
 }
 
 /// End the step as ASL's query evaluation error, carrying the cause that names what failed.
-pub(crate) fn fail_query_evaluation(
+pub(crate) async fn fail_query_evaluation(
     ctx: &mut ReconcileCtx,
     activity: Activity,
     cause: String,
@@ -137,6 +137,7 @@ pub(crate) fn fail_query_evaluation(
         Some(QUERY_EVALUATION_ERROR.to_string()),
         Some(cause),
     )
+    .await
 }
 
 /// Record that the definition ended the step as a failure: a `Fail` state, or an expression the state could
@@ -144,7 +145,7 @@ pub(crate) fn fail_query_evaluation(
 ///
 /// The step itself completed — it ran and produced an ending — so what settles the run is the ending, not
 /// the step's state.
-pub(crate) fn complete_failed_step(
+pub(crate) async fn complete_failed_step(
     ctx: &mut ReconcileCtx,
     mut activity: Activity,
     error: Option<String>,
@@ -157,7 +158,7 @@ pub(crate) fn complete_failed_step(
         None,
         ctx.now(),
     );
-    ctx.txn().update_activity(activity);
+    ctx.txn().update_activity(activity).await;
     Ok(())
 }
 

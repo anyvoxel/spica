@@ -159,7 +159,7 @@ mod tests {
         }
 
         async fn reconcile(&self, ctx: &mut ReconcileCtx) -> Result<(), ExecutionError> {
-            ctx.txn().update_flow(self.flow.clone());
+            ctx.txn().update_flow(self.flow.clone()).await;
             Ok(())
         }
     }
@@ -207,7 +207,7 @@ mod tests {
             match self.answer {
                 Answer::Accept => {
                     if let Some(flow) = &self.flow {
-                        ctx.txn().update_flow(flow.clone());
+                        ctx.txn().update_flow(flow.clone()).await;
                     }
                     ctx.append_side_effect(move || reply.accept(answered()));
                     Ok(())
@@ -231,12 +231,12 @@ mod tests {
     /// The seams a test runs on, holding the rows it starts from.
     async fn seams(flows: Vec<Flow>) -> TestSeams {
         let seams = TestSeams::open();
-        let mut txn = seams.storage().begin();
+        let mut txn = crate::testing::txn(&seams.storage());
         for flow in flows {
             txn.create_flow(flow);
         }
-        txn.set_cursor(0);
-        txn.commit().await.expect("the write succeeds");
+        let batch = txn.into_batch();
+        crate::testing::apply_events(&seams.storage(), batch.events()).await;
         seams
     }
 

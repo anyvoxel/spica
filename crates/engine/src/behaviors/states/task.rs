@@ -70,7 +70,7 @@ impl TaskStateReconciler {
                 arguments,
             ) {
                 Ok(arguments) => arguments,
-                Err(cause) => return fail_query_evaluation(ctx, activity, cause),
+                Err(cause) => return fail_query_evaluation(ctx, activity, cause).await,
             },
             // ASL hands the effective input to the task when the state gives no Arguments.
             None => activity.spec.input.clone(),
@@ -81,7 +81,7 @@ impl TaskStateReconciler {
                 return terminate_inconsistent(ctx, activity, reason).await;
             }
             Err(DeadlineError::Evaluation(cause)) => {
-                return fail_query_evaluation(ctx, activity, cause);
+                return fail_query_evaluation(ctx, activity, cause).await;
             }
         };
         let now = ctx.now();
@@ -114,7 +114,7 @@ impl TaskStateReconciler {
         ctx.txn().create_job(job);
         if let Some(deadline) = deadline {
             activity.enter_waiting(deadline, now);
-            ctx.txn().update_activity(activity);
+            ctx.txn().update_activity(activity).await;
         }
         Ok(())
     }
@@ -143,14 +143,14 @@ impl TaskStateReconciler {
                     debug!(activity = %activity.meta.key(), job = %job.meta.key(), deadline, "a task waits for a worker");
                     return Ok(());
                 }
-                Self::time_out(ctx, activity, job, deadline)
+                Self::time_out(ctx, activity, job, deadline).await
             }
             JobState::Completed { output } => {
-                Self::complete(ctx, activity, task, output, continuation)
+                Self::complete(ctx, activity, task, output, continuation).await
             }
             JobState::Failed { error, cause } => {
                 // TODO: Retry and Catch are not implemented; a failed job ends its step as a failure.
-                complete_failed_step(ctx, activity, Some(error.clone()), cause.clone())
+                complete_failed_step(ctx, activity, Some(error.clone()), cause.clone()).await
             }
             JobState::Terminated { termination } => {
                 terminate_activity(ctx, activity, termination.clone()).await
@@ -171,7 +171,7 @@ impl TaskStateReconciler {
 
     /// End the step as `States.Timeout` and ask for the job to stop: a worker may still be running it, and
     /// the job must not stay claimed by a step that is gone.
-    fn time_out(
+    async fn time_out(
         ctx: &mut ReconcileCtx,
         activity: Activity,
         job: Job,
@@ -200,11 +200,12 @@ impl TaskStateReconciler {
             Some(TIMEOUT_ERROR.to_string()),
             Some(termination.reason),
         )
+        .await
     }
 
     /// The state's data boundary: `Output` and `Assign` read the job's result as `$states.result`, and a
     /// state without an `Output` hands the result on.
-    fn complete(
+    async fn complete(
         ctx: &mut ReconcileCtx,
         mut activity: Activity,
         task: &CompiledTaskState,
@@ -224,7 +225,7 @@ impl TaskStateReconciler {
                         "the Output of {:?} could not be evaluated: {error}",
                         activity.spec.state.state_name()
                     );
-                    return fail_query_evaluation(ctx, activity, cause);
+                    return fail_query_evaluation(ctx, activity, cause).await;
                 }
             },
             None => result.clone(),
@@ -242,7 +243,7 @@ impl TaskStateReconciler {
                                 "the Assign of {:?} for the variable {name:?} could not be evaluated: {error}",
                                 activity.spec.state.state_name()
                             );
-                            return fail_query_evaluation(ctx, activity, cause);
+                            return fail_query_evaluation(ctx, activity, cause).await;
                         }
                     }
                 }
@@ -252,7 +253,7 @@ impl TaskStateReconciler {
         };
         info!(activity = %activity.meta.key(), "a task completed");
         activity.enter_completed(output, continuation, assigned, ctx.now());
-        ctx.txn().update_activity(activity);
+        ctx.txn().update_activity(activity).await;
         Ok(())
     }
 

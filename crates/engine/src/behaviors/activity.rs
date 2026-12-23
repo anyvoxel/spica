@@ -165,7 +165,7 @@ impl ActivityReconciler {
         let jobs = owned_jobs(ctx, &activity).await?;
         if children.is_empty() && jobs.is_empty() {
             info!(activity = %self.key, "an activity was removed");
-            ctx.txn().delete_activity(activity);
+            ctx.txn().delete_activity(activity).await;
             return Ok(());
         }
         let now = ctx.now();
@@ -178,7 +178,7 @@ impl ActivityReconciler {
             child.meta.generation += 1;
             child.meta.updated_at = now;
             info!(activity = %self.key, fiber = %child.meta.key(), "marked an owned frame for deletion");
-            ctx.txn().update_fiber(child);
+            ctx.txn().update_fiber(child).await;
         }
         // A job is a leaf, so it removes itself in one entry rather than waiting on a mark of its own; asking
         // again on the next look is how this step learns the removal has not landed yet.
@@ -242,7 +242,7 @@ async fn reconcile_stop(
         child.meta.generation += 1;
         child.meta.updated_at = now;
         info!(activity = %activity.meta.key(), fiber = %child.meta.key(), "asked an item frame to stop");
-        ctx.txn().update_fiber(child);
+        ctx.txn().update_fiber(child).await;
     }
     for job in owned_jobs(ctx, &activity).await? {
         if job.status.state.is_terminal() {
@@ -281,7 +281,7 @@ async fn reconcile_stop(
             activity.enter_terminating(termination.clone(), now);
         }
     }
-    ctx.txn().update_activity(activity);
+    ctx.txn().update_activity(activity).await;
     Ok(())
 }
 
@@ -311,7 +311,7 @@ pub(super) async fn terminate_activity(
     } else {
         activity.enter_terminated(termination, ctx.now());
     }
-    ctx.txn().update_activity(activity);
+    ctx.txn().update_activity(activity).await;
     Ok(())
 }
 
@@ -616,7 +616,7 @@ mod tests {
         children: Vec<Fiber>,
     ) -> TestSeams {
         let deps = TestSeams::open();
-        let mut txn = deps.storage().begin();
+        let mut txn = crate::testing::txn(&deps.storage());
         txn.create_flow_version(version.clone());
         txn.create_execution(execution.clone());
         txn.create_fiber(frame.clone());
@@ -624,8 +624,8 @@ mod tests {
         for child in children {
             txn.create_fiber(child);
         }
-        txn.set_cursor(0);
-        txn.commit().await.expect("the write succeeds");
+        let batch = txn.into_batch();
+        crate::testing::apply_events(&deps.storage(), batch.events()).await;
         deps
     }
 
@@ -677,7 +677,7 @@ mod tests {
         jobs: Vec<Job>,
     ) -> TestSeams {
         let deps = TestSeams::open();
-        let mut txn = deps.storage().begin();
+        let mut txn = crate::testing::txn(&deps.storage());
         txn.create_flow_version(version.clone());
         txn.create_execution(execution.clone());
         txn.create_fiber(frame.clone());
@@ -685,8 +685,8 @@ mod tests {
         for job in jobs {
             txn.create_job(job);
         }
-        txn.set_cursor(0);
-        txn.commit().await.expect("the write succeeds");
+        let batch = txn.into_batch();
+        crate::testing::apply_events(&deps.storage(), batch.events()).await;
         deps
     }
 

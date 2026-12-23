@@ -97,7 +97,7 @@ impl MapStateReconciler {
                 value,
             ) {
                 Ok(output) => output,
-                Err(cause) => return fail_query_evaluation(ctx, activity, cause),
+                Err(cause) => return fail_query_evaluation(ctx, activity, cause).await,
             },
             None => Value::Array(outputs),
         };
@@ -107,11 +107,11 @@ impl MapStateReconciler {
             format!("the Assign of {:?}", activity.spec.state.state_name()),
         ) {
             Ok(assigned) => assigned,
-            Err(cause) => return fail_query_evaluation(ctx, activity, cause),
+            Err(cause) => return fail_query_evaluation(ctx, activity, cause).await,
         };
         debug!(activity = %activity.meta.key(), items = children.len(), "a map state completed");
         activity.enter_completed(output, continuation, assigned, ctx.now());
-        ctx.txn().update_activity(activity);
+        ctx.txn().update_activity(activity).await;
         Ok(())
     }
 
@@ -134,9 +134,9 @@ impl MapStateReconciler {
             child.meta.generation += 1;
             child.meta.updated_at = now;
             debug!(activity = %activity.meta.key(), fiber = %child.meta.key(), "cancelling an item frame of a failed map");
-            ctx.txn().update_fiber(child);
+            ctx.txn().update_fiber(child).await;
         }
-        complete_failed_step(ctx, activity, error, cause)
+        complete_failed_step(ctx, activity, error, cause).await
     }
 
     // TODO：这个函数的名称有点奇怪
@@ -152,7 +152,7 @@ impl MapStateReconciler {
     ) -> Result<(), ExecutionError> {
         let items = match items(&activity, map) {
             Ok(items) => items,
-            Err(cause) => return fail_query_evaluation(ctx, activity, cause),
+            Err(cause) => return fail_query_evaluation(ctx, activity, cause).await,
         };
         if items.is_empty() {
             // The default output of a Map is its results, which is the empty array when there is no item —
@@ -164,7 +164,7 @@ impl MapStateReconciler {
                     value,
                 ) {
                     Ok(output) => output,
-                    Err(cause) => return fail_query_evaluation(ctx, activity, cause),
+                    Err(cause) => return fail_query_evaluation(ctx, activity, cause).await,
                 },
                 None => Value::Array(Vec::new()),
             };
@@ -174,10 +174,10 @@ impl MapStateReconciler {
                 format!("the Assign of {:?}", activity.spec.state.state_name()),
             ) {
                 Ok(assigned) => assigned,
-                Err(cause) => return fail_query_evaluation(ctx, activity, cause),
+                Err(cause) => return fail_query_evaluation(ctx, activity, cause).await,
             };
             activity.enter_completed(output, continuation, assigned, ctx.now());
-            ctx.txn().update_activity(activity);
+            ctx.txn().update_activity(activity).await;
             return Ok(());
         }
 

@@ -3,14 +3,38 @@ use std::sync::Arc;
 use tracing::debug;
 
 use spica_logstream::{LogEntry, LogReadStream, LogStream, Lsn, ReadEnd, TailState};
-use spica_protocol::{
-    Batch, BatchHeader, ChangeKind, Event, GeneratedSuffix, Object, decode_event,
-};
+use spica_protocol::{Batch, BatchHeader, Event, GeneratedSuffix, decode_event};
+use spica_storage::Storage;
 
 use crate::error::ExecutionError;
 use crate::runtime::deps::Deps;
 use crate::runtime::informer::Informer;
 use crate::runtime::scheduler::Scheduler;
+use crate::runtime::txn::Txn;
+
+/// Apply one batch's events through the same landing guards a reconcile uses, folding the rows, the cursor
+/// and the generated-name high-water into one atomic commit.
+pub(crate) async fn apply_events(
+    storage: &Arc<dyn Storage>,
+    events: &[Event],
+    cursor: u64,
+) -> Result<(), ExecutionError> {
+    let mut sequence = storage.last_generated_sequence().await?;
+    let mut txn = Txn::new(Arc::clone(storage));
+    for event in events {
+        txn.stage_event(event).await;
+    }
+    for event in events {
+        if let Some(GeneratedSuffix::Sequence(value)) = event.object.name().suffix() {
+            sequence = sequence.max(value);
+        }
+    }
+    if let Some(fault) = txn.take_fault() {
+        return Err(ExecutionError::Storage(fault));
+    }
+    let mutations = txn.into_writes();
+    storage.commit(mutations, cursor, sequence).await
+}
 
 /// §5.3 item 1's applier: what turns durable log records into the object view, and — only once a whole
 /// batch has been committed — hands the batch on.
@@ -119,69 +143,13 @@ impl<L: LogStream + ?Sized + 'static> EventApplier<L> {
     }
 
     /// Make one whole batch visible, and move the cursor with it: the rows and the LSN they came from
-    /// land in the same transaction, so the projection can never claim to have applied further than it
-    /// has.
-    ///
-    /// This is where recorded events become typed rows again, and the only place that has to name every
-    /// kind: folding a log is the one duty that cannot be written for a single kind.
+    /// land in the same write, so the projection can never claim to have applied further than it has.
     async fn commit_batch(
         &mut self,
         events: &[Event],
         last_lsn: Lsn,
     ) -> Result<(), ExecutionError> {
-        let mut txn = self.deps.storage.begin();
-        for event in events {
-            match (&event.object, event.kind) {
-                (Object::Flow(flow), ChangeKind::Created) => txn.create_flow(flow.clone()),
-                (Object::Flow(flow), ChangeKind::Modified) => txn.update_flow(flow.clone()),
-                (Object::Flow(flow), ChangeKind::Deleted) => txn.delete_flow(flow.clone()),
-                (Object::FlowVersion(version), ChangeKind::Created) => {
-                    txn.create_flow_version(version.clone())
-                }
-                (Object::FlowVersion(version), ChangeKind::Modified) => {
-                    txn.update_flow_version(version.clone())
-                }
-                (Object::FlowVersion(version), ChangeKind::Deleted) => {
-                    txn.delete_flow_version(version.clone())
-                }
-                (Object::Execution(execution), ChangeKind::Created) => {
-                    txn.create_execution(execution.clone())
-                }
-                (Object::Execution(execution), ChangeKind::Modified) => {
-                    txn.update_execution(execution.clone())
-                }
-                (Object::Execution(execution), ChangeKind::Deleted) => {
-                    txn.delete_execution(execution.clone())
-                }
-                (Object::Fiber(fiber), ChangeKind::Created) => txn.create_fiber(fiber.clone()),
-                (Object::Fiber(fiber), ChangeKind::Modified) => txn.update_fiber(fiber.clone()),
-                (Object::Fiber(fiber), ChangeKind::Deleted) => txn.delete_fiber(fiber.clone()),
-                (Object::Activity(activity), ChangeKind::Created) => {
-                    txn.create_activity(activity.clone())
-                }
-                (Object::Activity(activity), ChangeKind::Modified) => {
-                    txn.update_activity(activity.clone())
-                }
-                (Object::Activity(activity), ChangeKind::Deleted) => {
-                    txn.delete_activity(activity.clone())
-                }
-                (Object::Job(job), ChangeKind::Created) => txn.create_job(job.clone()),
-                (Object::Job(job), ChangeKind::Modified) => txn.update_job(job.clone()),
-                (Object::Job(job), ChangeKind::Deleted) => txn.delete_job(job.clone()),
-            }
-        }
-        if let Some(sequence) = events
-            .iter()
-            .filter_map(|event| match event.object.name().suffix() {
-                Some(GeneratedSuffix::Sequence(sequence)) => Some(sequence),
-                _ => None,
-            })
-            .max()
-        {
-            txn.set_generated_sequence_if_higher(sequence);
-        }
-        txn.set_cursor(last_lsn.as_u64());
-        txn.commit().await?;
+        apply_events(&self.deps.storage, events, last_lsn.as_u64()).await?;
         self.cursor = last_lsn;
         debug!(
             last_lsn = %last_lsn,
@@ -271,8 +239,9 @@ mod tests {
     use crate::runtime::scheduler::Scheduler;
     use crate::testing::{NoopTask, TestSeams, flow, flow_key, generated_job, handed_out};
     use spica_logstream::Lsn;
-    use spica_protocol::{Event, encode_batch};
+    use spica_protocol::{Event, Object, ObjectUid, encode_batch};
     use spica_storage::Storage;
+    use spica_storage_rocksdb::RocksDbStorage;
 
     /// The chain's two seams, plus the scheduler over them and the queue its runnable tasks land in: an object
     /// being occupied is a runnable task handed out for it, so a test watches the queue the pool would.
@@ -464,6 +433,109 @@ mod tests {
                 .expect("the read succeeds"),
             7,
             "the entry's generated sequence is folded as the high-water"
+        );
+    }
+
+    /// The landing rules apply to log entries as much as to staged writes: an update or delete names the row
+    /// it replaces, in the same incarnation, or lands nowhere.
+    #[tokio::test]
+    async fn applying_an_event_for_a_missing_or_other_incarnation_row_lands_nowhere() {
+        let (mut applier, seams) = applier();
+        let original = flow("c", 100);
+        append(&seams.logstream, original.clone()).await;
+        applier.apply_next().await.expect("the apply succeeds");
+
+        let mut other = flow("c", 100);
+        other.meta.uid = ObjectUid::from(99u128);
+        let mut missing = flow("missing", 100);
+        missing.meta.uid = ObjectUid::from(99u128);
+        append_events(
+            &seams.logstream,
+            vec![
+                Event::modified(missing),
+                Event::modified(other.clone()),
+                Event::deleted(other),
+            ],
+        )
+        .await;
+        applier.replay().await.expect("the replay succeeds");
+
+        assert_eq!(
+            seams
+                .storage
+                .get_flow(&flow_key("c"))
+                .await
+                .expect("the read succeeds"),
+            Some(original),
+            "the row that is there is untouched"
+        );
+    }
+
+    /// A deletion is sticky: an update computed before the mark cannot clear it, while the rest of the
+    /// update lands.
+    #[tokio::test]
+    async fn applying_an_update_cannot_clear_the_deletion_timestamp() {
+        let (mut applier, seams) = applier();
+        append(&seams.logstream, flow("c", 100)).await;
+        applier.replay().await.expect("the replay succeeds");
+
+        let mut marked = flow("c", 100);
+        marked.meta.deletion_timestamp = Some(200);
+        append_events(&seams.logstream, vec![Event::modified(marked)]).await;
+        applier.replay().await.expect("the replay succeeds");
+
+        let mut stale = flow("c", 100);
+        stale.meta.generation = 2;
+        append_events(&seams.logstream, vec![Event::modified(stale)]).await;
+        applier.replay().await.expect("the replay succeeds");
+
+        let row = seams
+            .storage
+            .get_flow(&flow_key("c"))
+            .await
+            .expect("the read succeeds")
+            .expect("the row is there");
+        assert_eq!(row.meta.deletion_timestamp, Some(200), "the mark survives");
+        assert_eq!(row.meta.generation, 2, "the rest of the update landed");
+    }
+
+    /// A deletion removes the row and the cursor and high-water survive reopening with it, so a restart
+    /// resumes where the projection stopped and generated names do not repeat.
+    #[tokio::test]
+    async fn applying_persists_rows_cursor_and_high_water_together() {
+        let dir = tempfile::tempdir().expect("a temporary directory is available");
+        let storage: Arc<dyn Storage> =
+            Arc::new(RocksDbStorage::open(dir.path()).expect("the projection opens"));
+        apply_events(&storage, &[Event::created(generated_job(7))], 7)
+            .await
+            .expect("the write succeeds");
+        drop(storage);
+
+        let reopened = RocksDbStorage::open(dir.path()).expect("the projection reopens");
+        assert_eq!(
+            reopened.list_jobs().await.expect("the read succeeds").len(),
+            1,
+            "the row survived"
+        );
+        assert_eq!(reopened.cursor().await.expect("the read succeeds"), 7);
+        assert_eq!(
+            reopened
+                .last_generated_sequence()
+                .await
+                .expect("the read succeeds"),
+            7
+        );
+        let storage: Arc<dyn Storage> = Arc::new(reopened);
+        apply_events(&storage, &[Event::created(generated_job(3))], 8)
+            .await
+            .expect("the write succeeds");
+        assert_eq!(
+            storage
+                .last_generated_sequence()
+                .await
+                .expect("the read succeeds"),
+            7,
+            "a lower sequence does not lower the high-water"
         );
     }
 

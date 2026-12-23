@@ -1,13 +1,13 @@
 use std::sync::Arc;
 
 use spica_protocol::{Batch, ObjectKey, ObjectUid};
-use spica_storage::Txn;
 use spica_timer::Timer;
 use tokio::sync::mpsc;
 
 use crate::request::Request;
 use crate::runtime::SideEffects;
 use crate::runtime::deps::{Clock, Deps, NameSequenceGenerator, UidGenerator};
+use crate::runtime::txn::Txn;
 
 /// One reconcile's session: the transaction it stages into, plus the inputs it cannot derive from the
 /// projection.
@@ -21,7 +21,7 @@ use crate::runtime::deps::{Clock, Deps, NameSequenceGenerator, UidGenerator};
 /// another forwarding method here. The executor takes the batch out at the end, so the projection is
 /// written by folding the entry back out of the log, never by the code that decided the change.
 pub struct ReconcileCtx {
-    txn: Box<dyn Txn>,
+    txn: Txn,
     clock: Arc<dyn Clock>,
     uids: Arc<dyn UidGenerator>,
     sequences: Arc<dyn NameSequenceGenerator>,
@@ -33,7 +33,7 @@ pub struct ReconcileCtx {
 impl ReconcileCtx {
     pub(crate) fn new(deps: &Deps) -> Self {
         Self {
-            txn: deps.storage.begin(),
+            txn: Txn::new(Arc::clone(&deps.storage)),
             clock: Arc::clone(&deps.clock),
             uids: Arc::clone(&deps.uids),
             sequences: Arc::clone(&deps.sequences),
@@ -45,8 +45,8 @@ impl ReconcileCtx {
 
     /// The transaction this reconcile stages into and reads back from: what is committed, with this
     /// reconcile's own writes applied, so a step can be decided and built on in one pass.
-    pub fn txn(&mut self) -> &mut dyn Txn {
-        &mut *self.txn
+    pub fn txn(&mut self) -> &mut Txn {
+        &mut self.txn
     }
 
     /// Unix seconds at the moment the reconcile reads it: what a task stamps a change with.

@@ -36,9 +36,9 @@ impl ChoiceStateReconciler {
                         Ok(Value::Bool(matched)) => matched,
                         Ok(_) => {
                             let cause = format!("{description} did not evaluate to a boolean");
-                            return fail_query_evaluation(ctx, activity, cause);
+                            return fail_query_evaluation(ctx, activity, cause).await;
                         }
-                        Err(cause) => return fail_query_evaluation(ctx, activity, cause),
+                        Err(cause) => return fail_query_evaluation(ctx, activity, cause).await,
                     }
                 }
             };
@@ -58,7 +58,7 @@ impl ChoiceStateReconciler {
                     ),
                 ) {
                     Ok(output) => output,
-                    Err(cause) => return fail_query_evaluation(ctx, activity, cause),
+                    Err(cause) => return fail_query_evaluation(ctx, activity, cause).await,
                 };
                 let assigned = match evaluate_assign(
                     &activity,
@@ -69,7 +69,7 @@ impl ChoiceStateReconciler {
                     ),
                 ) {
                     Ok(assigned) => assigned,
-                    Err(cause) => return fail_query_evaluation(ctx, activity, cause),
+                    Err(cause) => return fail_query_evaluation(ctx, activity, cause).await,
                 };
                 (rule.next.clone(), output, assigned)
             }
@@ -84,7 +84,8 @@ impl ChoiceStateReconciler {
                         activity,
                         Some("States.NoChoiceMatched".to_string()),
                         Some(cause),
-                    );
+                    )
+                    .await;
                 };
                 let output = match evaluate_output(
                     &activity,
@@ -92,7 +93,7 @@ impl ChoiceStateReconciler {
                     format!("the Output of {:?}", activity.spec.state.state_name()),
                 ) {
                     Ok(output) => output,
-                    Err(cause) => return fail_query_evaluation(ctx, activity, cause),
+                    Err(cause) => return fail_query_evaluation(ctx, activity, cause).await,
                 };
                 let assigned = match evaluate_assign(
                     &activity,
@@ -100,14 +101,14 @@ impl ChoiceStateReconciler {
                     format!("the Assign of {:?}", activity.spec.state.state_name()),
                 ) {
                     Ok(assigned) => assigned,
-                    Err(cause) => return fail_query_evaluation(ctx, activity, cause),
+                    Err(cause) => return fail_query_evaluation(ctx, activity, cause).await,
                 };
                 (default.clone(), output, assigned)
             }
         };
         debug!(activity = %activity.meta.key(), "a choice state completed");
         activity.enter_completed(output, Continuation::Next(next), assigned, ctx.now());
-        ctx.txn().update_activity(activity);
+        ctx.txn().update_activity(activity).await;
         Ok(())
     }
 }

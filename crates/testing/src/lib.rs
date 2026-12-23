@@ -10,15 +10,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 
 use spica_engine::{
-    Activity, Batch, Engine, EngineBuilder, Execution, ExecutionError, Fiber, Flow, FlowVersion,
-    Job, LogStream, ObjectKey, ObjectKind, Storage, Txn,
+    Activity, Engine, EngineBuilder, Execution, ExecutionError, Fiber, Flow, FlowVersion, Job,
+    LogStream, ObjectKey, ObjectKind, Storage,
 };
 use spica_logstream::{LogError, LogReadStream, Lsn, LsnRange, ReadEnd, Record, TailState};
 use spica_logstream_rocksdb::RocksDbLogStream;
 use spica_protocol::{Event, decode_event};
+use spica_storage::Mutation;
 use spica_storage_rocksdb::RocksDbStorage;
 
 /// The directories an engine's seams live in. RocksDB keeps its files open, so the guard owns the
@@ -342,8 +343,8 @@ pub async fn log_events(logstream: &Arc<dyn LogStream>) -> Vec<Event> {
     events
 }
 
-/// A projection that reports each committed transaction to the gate. Reads pass through untouched: a hold
-/// must not change what the engine can observe while it is held.
+/// A projection that reports each applied batch to the gate. Reads pass through untouched: a hold must not
+/// change what the engine can observe while it is held.
 pub struct PausingStorage {
     inner: RocksDbStorage,
     gate: Arc<Gate>,
@@ -416,191 +417,39 @@ impl Storage for PausingStorage {
         self.inner.last_generated_sequence().await
     }
 
-    fn begin(&self) -> Box<dyn Txn> {
-        Box::new(PausingTxn {
-            inner: AsyncMutex::new(self.inner.begin()),
-            gate: Arc::clone(&self.gate),
-            keys: Vec::new(),
-            position: None,
-        })
-    }
-}
-
-/// One transaction, recording what it stages so the gate can match on it once it commits.
-///
-/// The inner transaction sits behind a mutex because the trait's reads take `&self` while the object is only
-/// `Send`: a shared borrow of it could not be held across an await otherwise, and a reconcile's staged
-/// writes still need `&mut` access.
-pub struct PausingTxn {
-    inner: AsyncMutex<Box<dyn Txn>>,
-    gate: Arc<Gate>,
-    keys: Vec<ObjectKey>,
-    position: Option<u64>,
-}
-
-#[async_trait]
-impl Txn for PausingTxn {
-    fn create_flow(&mut self, flow: Flow) {
-        self.keys.push(flow.meta.key());
-        self.inner.get_mut().create_flow(flow);
-    }
-
-    fn update_flow(&mut self, flow: Flow) {
-        self.keys.push(flow.meta.key());
-        self.inner.get_mut().update_flow(flow);
-    }
-
-    fn delete_flow(&mut self, flow: Flow) {
-        self.keys.push(flow.meta.key());
-        self.inner.get_mut().delete_flow(flow);
-    }
-
-    fn create_flow_version(&mut self, version: FlowVersion) {
-        self.keys.push(version.meta.key());
-        self.inner.get_mut().create_flow_version(version);
-    }
-
-    fn update_flow_version(&mut self, version: FlowVersion) {
-        self.keys.push(version.meta.key());
-        self.inner.get_mut().update_flow_version(version);
-    }
-
-    fn delete_flow_version(&mut self, version: FlowVersion) {
-        self.keys.push(version.meta.key());
-        self.inner.get_mut().delete_flow_version(version);
-    }
-
-    fn create_execution(&mut self, execution: Execution) {
-        self.keys.push(execution.meta.key());
-        self.inner.get_mut().create_execution(execution);
-    }
-
-    fn update_execution(&mut self, execution: Execution) {
-        self.keys.push(execution.meta.key());
-        self.inner.get_mut().update_execution(execution);
-    }
-
-    fn delete_execution(&mut self, execution: Execution) {
-        self.keys.push(execution.meta.key());
-        self.inner.get_mut().delete_execution(execution);
-    }
-
-    fn create_fiber(&mut self, fiber: Fiber) {
-        self.keys.push(fiber.meta.key());
-        self.inner.get_mut().create_fiber(fiber);
-    }
-
-    fn update_fiber(&mut self, fiber: Fiber) {
-        self.keys.push(fiber.meta.key());
-        self.inner.get_mut().update_fiber(fiber);
-    }
-
-    fn delete_fiber(&mut self, fiber: Fiber) {
-        self.keys.push(fiber.meta.key());
-        self.inner.get_mut().delete_fiber(fiber);
-    }
-
-    fn create_activity(&mut self, activity: Activity) {
-        self.keys.push(activity.meta.key());
-        self.inner.get_mut().create_activity(activity);
-    }
-
-    fn update_activity(&mut self, activity: Activity) {
-        self.keys.push(activity.meta.key());
-        self.inner.get_mut().update_activity(activity);
-    }
-
-    fn delete_activity(&mut self, activity: Activity) {
-        self.keys.push(activity.meta.key());
-        self.inner.get_mut().delete_activity(activity);
-    }
-
-    fn create_job(&mut self, job: Job) {
-        self.keys.push(job.meta.key());
-        self.inner.get_mut().create_job(job);
-    }
-
-    fn update_job(&mut self, job: Job) {
-        self.keys.push(job.meta.key());
-        self.inner.get_mut().update_job(job);
-    }
-
-    fn delete_job(&mut self, job: Job) {
-        self.keys.push(job.meta.key());
-        self.inner.get_mut().delete_job(job);
-    }
-
-    async fn get_job(&self, key: &ObjectKey) -> Result<Option<Job>, ExecutionError> {
-        self.inner.lock().await.get_job(key).await
-    }
-
-    async fn list_jobs(&self) -> Result<Vec<Job>, ExecutionError> {
-        self.inner.lock().await.list_jobs().await
-    }
-
-    async fn get_flow(&self, key: &ObjectKey) -> Result<Option<Flow>, ExecutionError> {
-        self.inner.lock().await.get_flow(key).await
-    }
-
-    async fn get_flow_version(
+    async fn commit(
         &self,
-        key: &ObjectKey,
-    ) -> Result<Option<FlowVersion>, ExecutionError> {
-        self.inner.lock().await.get_flow_version(key).await
-    }
-
-    async fn get_execution(&self, key: &ObjectKey) -> Result<Option<Execution>, ExecutionError> {
-        self.inner.lock().await.get_execution(key).await
-    }
-
-    async fn get_fiber(&self, key: &ObjectKey) -> Result<Option<Fiber>, ExecutionError> {
-        self.inner.lock().await.get_fiber(key).await
-    }
-
-    async fn get_activity(&self, key: &ObjectKey) -> Result<Option<Activity>, ExecutionError> {
-        self.inner.lock().await.get_activity(key).await
-    }
-
-    async fn list_activities(&self) -> Result<Vec<Activity>, ExecutionError> {
-        self.inner.lock().await.list_activities().await
-    }
-
-    async fn list_fibers(&self) -> Result<Vec<Fiber>, ExecutionError> {
-        self.inner.lock().await.list_fibers().await
-    }
-
-    fn set_cursor(&mut self, position: u64) {
-        self.position = Some(position);
-        self.inner.get_mut().set_cursor(position);
-    }
-
-    fn set_generated_sequence_if_higher(&mut self, sequence: u64) {
-        self.inner
-            .get_mut()
-            .set_generated_sequence_if_higher(sequence);
-    }
-
-    fn into_batch(self: Box<Self>) -> Batch {
-        self.inner.into_inner().into_batch()
-    }
-
-    async fn commit(self: Box<Self>) -> Result<(), ExecutionError> {
-        let Self {
-            inner,
-            gate,
-            keys,
-            position,
-        } = *self;
-        if gate.should_fail_commit() {
+        mutations: Vec<Mutation>,
+        cursor: u64,
+        last_generated_sequence: u64,
+    ) -> Result<(), ExecutionError> {
+        let mut keys = Vec::new();
+        for mutation in &mutations {
+            match mutation {
+                Mutation::PutFlow(row) => keys.push(row.meta.key()),
+                Mutation::DeleteFlow(key) => keys.push(key.clone()),
+                Mutation::PutFlowVersion(row) => keys.push(row.meta.key()),
+                Mutation::DeleteFlowVersion(key) => keys.push(key.clone()),
+                Mutation::PutExecution(row) => keys.push(row.meta.key()),
+                Mutation::DeleteExecution(key) => keys.push(key.clone()),
+                Mutation::PutFiber(row) => keys.push(row.meta.key()),
+                Mutation::DeleteFiber(key) => keys.push(key.clone()),
+                Mutation::PutActivity(row) => keys.push(row.meta.key()),
+                Mutation::DeleteActivity(key) => keys.push(key.clone()),
+                Mutation::PutJob(row) => keys.push(row.meta.key()),
+                Mutation::DeleteJob(key) => keys.push(key.clone()),
+            }
+        }
+        if self.gate.should_fail_commit() {
             return Err(ExecutionError::Storage(
                 "the projection was made to fail this commit".to_string(),
             ));
         }
-        gate.reach(Point::BeforeApply, &keys, position.unwrap_or(0))
-            .await;
-        inner.into_inner().commit().await?;
-        gate.reach(Point::AfterApply, &keys, position.unwrap_or(0))
-            .await;
+        self.gate.reach(Point::BeforeApply, &keys, cursor).await;
+        self.inner
+            .commit(mutations, cursor, last_generated_sequence)
+            .await?;
+        self.gate.reach(Point::AfterApply, &keys, cursor).await;
         Ok(())
     }
 }

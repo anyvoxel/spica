@@ -17,6 +17,7 @@ pub(crate) mod runnable_task;
 pub(crate) mod scheduler;
 pub(crate) mod side_effect;
 pub(crate) mod task;
+pub(crate) mod txn;
 pub(crate) mod worker;
 
 pub use self::ctx::ReconcileCtx;
@@ -29,3 +30,4 @@ pub use self::enqueuer::Enqueuer;
 pub use self::reply::Reply;
 pub(crate) use self::side_effect::SideEffects;
 pub use self::task::Task;
+pub use self::txn::Txn;
