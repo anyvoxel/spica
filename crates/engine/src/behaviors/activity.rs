@@ -70,7 +70,6 @@ impl TaskDispatcher for ActivityTaskDispatcher {
             | Request::CompleteJob { .. }
             | Request::FailJob { .. }
             | Request::WakeJob { .. }
-            | Request::StopObject { .. }
             | Request::DeleteObject { .. } => false,
         }
     }
@@ -215,9 +214,9 @@ fn stop_cause(activity: &Activity) -> Option<StopCause> {
 /// so a step with work of its own has somewhere to wait for that work to stop.
 ///
 /// The work a step has in flight is the frames it opened, one per Map item, and the Job a Task state handed
-/// to a worker. Like a frame's own stop, the step never writes a child's end: it records the cause on a
-/// frame's `spec`, and asks a job's own reconciler to stop it with `StopObject` — the job's key is the only
-/// place its row is written. The child's reconcile settles it, and the child's change wakes this task.
+/// to a worker. It records the cause on a frame's `spec`, and writes an owned job's row directly in the same
+/// transaction; first-committer-wins serializes that write with claims and settlements on the job's key.
+/// The child's reconcile settles it, and the child's change wakes this task.
 async fn reconcile_stop(
     ctx: &mut ReconcileCtx<'_>,
     mut activity: Activity,
@@ -244,16 +243,17 @@ async fn reconcile_stop(
         info!(activity = %activity.meta.key(), fiber = %child.meta.key(), "asked an item frame to stop");
         ctx.txn().update_fiber(child).await;
     }
-    for job in owned_jobs(ctx, &activity).await? {
+    for mut job in owned_jobs(ctx, &activity).await? {
         if job.status.state.is_terminal() {
             continue;
         }
         moving = true;
-        info!(activity = %activity.meta.key(), job = %job.meta.key(), ?cause, "asked a job to stop");
-        ctx.send_request(Request::StopObject {
-            key: job.meta.key(),
-            cause: cause.clone(),
-        });
+        info!(activity = %activity.meta.key(), job = %job.meta.key(), ?cause, "a job was stopped");
+        match &cause {
+            StopCause::Cancel => job.enter_cancelled(now),
+            StopCause::Terminate(termination) => job.enter_terminated(termination.clone(), now),
+        }
+        ctx.txn().update_job(job).await;
     }
     // A child that settled under the cause is the event that wakes this task, so the step keeps its
     // stopping state until none is left.
@@ -2321,24 +2321,26 @@ mod tests {
         assert_eq!(cause.as_deref(), Some("the order was rejected"));
     }
 
-    /// A task that ran past its deadline ends as `States.Timeout` and asks the job to stop: a worker may
-    /// still be running it.
+    /// A task that ran past its deadline ends as `States.Timeout` and stops the job in the same batch: a
+    /// worker may still be running it.
     #[tokio::test]
     async fn a_task_that_ran_past_its_deadline_times_out() {
         let version = version("orders", TASK_TIMEOUT);
         let (run, frame, mut activity) = started(&version, json!({}), "Work");
         activity.status.wait_until = Some(100);
         let job = job(&activity, 6, JobState::Pending);
-        let (mut deps, _clock) =
+        let (deps, _clock) =
             seeded_with_jobs_at(&version, &run, &frame, &activity, vec![job.clone()], 100).await;
-        let (sender, mut requests) = mpsc::unbounded_channel();
-        deps.request_sender = Some(sender);
 
-        let (batch, side_effects) =
-            stage_with_effects(&reconcile(activity.meta.key()), &deps).await;
-        side_effects.flush();
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
 
-        let Object::Activity(activity) = &batch.events()[0].object else {
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            2,
+            "the step's end and the job's stop, one batch"
+        );
+        let Object::Activity(activity) = &events[0].object else {
             panic!("the entry carries the Activity");
         };
         let (error, cause) = failing_end(activity);
@@ -2347,12 +2349,11 @@ mod tests {
             cause.as_deref().is_some_and(|cause| cause.contains("100")),
             "the cause names the deadline"
         );
-        let request = requests.try_recv().expect("the job is asked to stop");
-        let Request::StopObject { key, cause } = request else {
-            panic!("the request stops the job: {request:?}");
+        let Object::Job(stopped) = &events[1].object else {
+            panic!("the entry carries the Job");
         };
-        assert_eq!(key, job.meta.key());
-        let StopCause::Terminate(termination) = cause else {
+        assert_eq!(stopped.meta.key(), job.meta.key());
+        let JobState::Terminated { termination } = &stopped.status.state else {
             panic!("the stop terminates the job");
         };
         assert_eq!(termination.code, TerminationCode::Timeout);
@@ -2402,34 +2403,34 @@ mod tests {
         assert_eq!(terminated(activity), &termination);
     }
 
-    /// A stop on a Task reaches the Job it handed work to and holds the step in `Cancelling` until the job
-    /// settles.
+    /// A stop on a Task cancels the Job it handed work to in the same batch and holds the step in
+    /// `Cancelling` until the job settles.
     #[tokio::test]
-    async fn cancelling_a_task_asks_its_job_to_stop() {
+    async fn cancelling_a_task_cancels_its_job_and_keeps_the_step_cancelling() {
         let version = version("orders", TASK_END);
         let (run, frame, mut activity) = started(&version, json!({}), "Work");
         activity.spec.stop = Some(StopCause::Cancel);
         let job = job(&activity, 6, JobState::Pending);
-        let (mut deps, _clock) =
+        let (deps, _clock) =
             seeded_with_jobs_at(&version, &run, &frame, &activity, vec![job.clone()], 100).await;
-        let (sender, mut requests) = mpsc::unbounded_channel();
-        deps.request_sender = Some(sender);
 
-        let (batch, side_effects) =
-            stage_with_effects(&reconcile(activity.meta.key()), &deps).await;
-        side_effects.flush();
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
 
         let events = batch.events();
-        assert_eq!(events.len(), 1, "the step's own state is the only entry");
-        let Object::Activity(activity) = &events[0].object else {
-            panic!("the entry carries the Activity");
+        assert_eq!(
+            events.len(),
+            2,
+            "the job's stop and the step's state, one batch"
+        );
+        let Object::Job(stopped) = &events[0].object else {
+            panic!("the job's stop comes first");
+        };
+        assert_eq!(stopped.meta.key(), job.meta.key());
+        assert_eq!(stopped.status.state, JobState::Cancelled);
+        let Object::Activity(activity) = &events[1].object else {
+            panic!("the step's state follows");
         };
         assert_eq!(activity.status.state, ActivityState::Cancelling);
-        let request = requests.try_recv().expect("the job is asked to stop");
-        assert!(
-            matches!(request, Request::StopObject { key, cause: StopCause::Cancel } if key == job.meta.key()),
-            "the stop names the job"
-        );
     }
 
     /// A marked Task waits for the Job it created to be removed before removing itself.

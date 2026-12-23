@@ -3,13 +3,12 @@ use spica_asl::{CompiledTaskState, CompiledTaskTimeoutSeconds, MAX_TASK_SECONDS}
 use spica_jsonata::EvaluationContext;
 use spica_protocol::{
     Activity, ActivityState, Continuation, Job, JobKind, JobSpec, JobState, JobStatus, ObjectMeta,
-    ObjectName, StopCause, Termination, TerminationCode,
+    ObjectName, Termination, TerminationCode,
 };
 use tracing::{debug, info};
 
 use crate::behaviors::activity::{owned_jobs, terminate_activity};
 use crate::error::ExecutionError;
-use crate::request::Request;
 use crate::runtime::ReconcileCtx;
 
 use super::{
@@ -169,12 +168,12 @@ impl TaskStateReconciler {
         }
     }
 
-    /// End the step as `States.Timeout` and ask for the job to stop: a worker may still be running it, and
-    /// the job must not stay claimed by a step that is gone.
+    /// End the step as `States.Timeout` and stop the job in the same batch: a worker may still be running
+    /// it, and the job must not stay claimed by a step that is gone.
     async fn time_out(
         ctx: &mut ReconcileCtx<'_>,
         activity: Activity,
-        job: Job,
+        mut job: Job,
         deadline: i64,
     ) -> Result<(), ExecutionError> {
         info!(
@@ -190,17 +189,11 @@ impl TaskStateReconciler {
                 activity.spec.state.state_name()
             ),
         };
-        ctx.send_request(Request::StopObject {
-            key: job.meta.key(),
-            cause: StopCause::Terminate(termination.clone()),
-        });
-        complete_failed_step(
-            ctx,
-            activity,
-            Some(TIMEOUT_ERROR.to_string()),
-            Some(termination.reason),
-        )
-        .await
+        let reason = termination.reason.clone();
+        complete_failed_step(ctx, activity, Some(TIMEOUT_ERROR.to_string()), Some(reason)).await?;
+        job.enter_terminated(termination, ctx.now());
+        ctx.txn().update_job(job).await;
+        Ok(())
     }
 
     /// The state's data boundary: `Output` and `Assign` read the job's result as `$states.result`, and a

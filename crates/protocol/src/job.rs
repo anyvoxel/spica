@@ -17,9 +17,8 @@ impl ObjectKindMarker for JobKind {
 /// One unit of work a Task state handed to an external worker.
 ///
 /// The row is the state's outbox: `spec` is the request, frozen when the state evaluated it, and `status`
-/// is what the worker and the engine have done with it. The state owns the row but never writes it; only
-/// the job's own reconciler moves the status, which is what keeps claims, settlements and stops
-/// serialized by one key.
+/// is what the worker and the engine have done with it. The owning step writes a stop directly while
+/// workers claim and settle by key; the committer serializes those writes on the job's key.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Job {
     pub meta: ObjectMeta<JobKind>,

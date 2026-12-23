@@ -56,7 +56,6 @@ impl TaskDispatcher for FiberTaskDispatcher {
             | Request::CompleteJob { .. }
             | Request::FailJob { .. }
             | Request::WakeJob { .. }
-            | Request::StopObject { .. }
             | Request::DeleteObject { .. } => false,
         }
     }

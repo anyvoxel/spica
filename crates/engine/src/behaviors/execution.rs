@@ -87,7 +87,6 @@ impl TaskDispatcher for ExecutionTaskDispatcher {
             | Request::CompleteJob { .. }
             | Request::FailJob { .. }
             | Request::WakeJob { .. }
-            | Request::StopObject { .. }
             | Request::DeleteObject { .. } => false,
         }
     }
