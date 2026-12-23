@@ -9,7 +9,8 @@ use std::collections::BTreeSet;
 use async_trait::async_trait;
 
 use spica_protocol::{
-    Activity, Execution, ExecutionError, Fiber, Flow, FlowVersion, Job, ObjectKey, ObjectKind,
+    Activity, Execution, ExecutionError, Fiber, FiberKind, Flow, FlowVersion, Job, ObjectKey,
+    ObjectKind, ObjectRef,
 };
 
 /// One object-row mutation committed through [`Storage::commit`].
@@ -52,6 +53,31 @@ impl ReadSet {
 
     pub fn kinds(&self) -> &BTreeSet<ObjectKind> {
         &self.kinds
+    }
+}
+
+/// What an Activity listing keeps. Every criterion that is set must match; no criteria means every row.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ActivityFilter {
+    owner: Option<ObjectRef<FiberKind>>,
+}
+
+impl ActivityFilter {
+    /// Keep every Activity row.
+    pub fn all() -> Self {
+        Self::default()
+    }
+
+    /// Keep only Activities owned by one Fiber incarnation.
+    pub fn owned_by(owner: ObjectRef<FiberKind>) -> Self {
+        Self { owner: Some(owner) }
+    }
+
+    /// Whether `activity` satisfies every criterion this filter sets.
+    pub fn matches(&self, activity: &Activity) -> bool {
+        self.owner
+            .as_ref()
+            .is_none_or(|owner| &activity.meta.owner == owner)
     }
 }
 
@@ -98,7 +124,10 @@ pub trait Session: Send {
 
     async fn get_activity(&mut self, key: &ObjectKey) -> Result<Option<Activity>, ExecutionError>;
 
-    async fn list_activities(&mut self) -> Result<Vec<Activity>, ExecutionError>;
+    async fn list_activities(
+        &mut self,
+        filter: ActivityFilter,
+    ) -> Result<Vec<Activity>, ExecutionError>;
 
     async fn get_job(&mut self, key: &ObjectKey) -> Result<Option<Job>, ExecutionError>;
 
@@ -151,8 +180,11 @@ pub trait Storage: Send + Sync {
 
     async fn get_activity(&self, key: &ObjectKey) -> Result<Option<Activity>, ExecutionError>;
 
-    /// Every Activity row.
-    async fn list_activities(&self) -> Result<Vec<Activity>, ExecutionError>;
+    /// Every Activity row that satisfies `filter`, in address order.
+    async fn list_activities(
+        &self,
+        filter: ActivityFilter,
+    ) -> Result<Vec<Activity>, ExecutionError>;
 
     async fn get_job(&self, key: &ObjectKey) -> Result<Option<Job>, ExecutionError>;
 

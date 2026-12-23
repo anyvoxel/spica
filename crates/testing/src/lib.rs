@@ -19,7 +19,7 @@ use spica_engine::{
 use spica_logstream::{LogError, LogReadStream, Lsn, LsnRange, ReadEnd, Record, TailState};
 use spica_logstream_rocksdb::RocksDbLogStream;
 use spica_protocol::{Event, decode_event};
-use spica_storage::{Mutation, Session};
+use spica_storage::{ActivityFilter, Mutation, Session};
 use spica_storage_rocksdb::RocksDbStorage;
 
 /// The directories an engine's seams live in. RocksDB keeps its files open, so the guard owns the
@@ -397,8 +397,11 @@ impl Storage for PausingStorage {
         self.inner.get_activity(key).await
     }
 
-    async fn list_activities(&self) -> Result<Vec<Activity>, ExecutionError> {
-        self.inner.list_activities().await
+    async fn list_activities(
+        &self,
+        filter: ActivityFilter,
+    ) -> Result<Vec<Activity>, ExecutionError> {
+        self.inner.list_activities(filter).await
     }
 
     async fn get_job(&self, key: &ObjectKey) -> Result<Option<Job>, ExecutionError> {

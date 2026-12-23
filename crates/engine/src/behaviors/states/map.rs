@@ -126,7 +126,9 @@ impl MapStateReconciler {
     ) -> Result<(), ExecutionError> {
         let now = ctx.now();
         for child in children {
-            if child.status.state.is_terminal() || child.spec.stop.is_some() {
+            if child.status.state.is_terminal()
+                || child.spec.stop.as_ref() == Some(&StopCause::Cancel)
+            {
                 continue;
             }
             let mut child = child.clone();

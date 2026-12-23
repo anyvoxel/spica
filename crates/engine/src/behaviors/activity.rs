@@ -6,7 +6,6 @@ use spica_protocol::{
     StopCause, Termination,
 };
 
-use super::machine::{self, MachineError};
 use super::states;
 use crate::error::ExecutionError;
 use crate::request::Request;
@@ -74,8 +73,8 @@ impl TaskDispatcher for ActivityTaskDispatcher {
     }
 }
 
-/// Reconciles an Activity: it checks the owning chain is still active, then hands the compiled state the
-/// Activity carries to the reconciler for its type.
+/// Reconciles an Activity: it checks the fiber it belongs to is still active, then hands the compiled state
+/// the Activity carries to the reconciler for its type.
 ///
 /// The ownership failures — a missing owner or a recreated one — belong here because no state can run
 /// without a frame to record its outcome on. What a state means, its transitions and data, belongs to
@@ -99,9 +98,9 @@ impl Task for ActivityReconciler {
         if activity.meta.deletion_timestamp.is_some() {
             return self.reconcile_deletion(ctx, activity).await;
         }
-        // A step under a stop ends it before anything else: the owner — or the step's own earlier look —
-        // decided its outcome, so running the state would only overwrite it.
-        if let Some(cause) = stop_cause(&activity) {
+        // A stop recorded on the step — by its frame or by a look of the step itself — ends its work and
+        // settles on the outcome that stop implies.
+        if let Some(cause) = activity.spec.stop.clone() {
             return reconcile_stop(ctx, activity, cause).await;
         }
         if activity.status.state != ActivityState::Running {
@@ -125,24 +124,15 @@ impl Task for ActivityReconciler {
             )
             .await;
         }
-        if fiber.meta.deletion_timestamp.is_some() {
-            // Running the step would write an outcome for a frame that is on its way out — and the frame's
-            // mark is about to reach this Activity as well.
-            debug!(activity = %self.key, fiber = %fiber_key, "the occupying fiber is being deleted");
+        if fiber.meta.deletion_timestamp.is_some() || fiber.spec.stop.is_some() {
+            // Running the step would write an outcome for a frame that is stopping or on its way out — and
+            // the frame's stop or mark is about to reach this Activity as well.
+            debug!(
+                activity = %self.key,
+                fiber = %fiber_key,
+                "the occupying fiber is stopping or being deleted"
+            );
             return Ok(());
-        }
-        // TODO：这个没必要，检查每一层是否 ok，每个对象关注自己的，等待上层把操作传下来即可
-        match machine::chain_is_active(ctx, &fiber).await {
-            Ok(true) => {}
-            // An owner on the chain is stopping or leaving; it carries the outcome to this Activity.
-            Ok(false) => {
-                debug!(activity = %self.key, "an owner of the activity is stopping or being deleted");
-                return Ok(());
-            }
-            Err(MachineError::Storage(error)) => return Err(error),
-            Err(MachineError::Inconsistent(reason)) => {
-                return states::terminate_inconsistent(ctx, activity, reason).await;
-            }
         }
         let state = activity.spec.definition.as_ref().clone();
         states::reconcile_state(ctx, activity, &state, &fiber).await
@@ -189,21 +179,6 @@ impl ActivityReconciler {
         }
         Ok(())
     }
-}
-
-/// The stop this step is under: the owner's request wins over the termination the step is ending by,
-/// because the owner is the one that settles the subtree's outcome.
-fn stop_cause(activity: &Activity) -> Option<StopCause> {
-    activity
-        .spec
-        .stop
-        .clone()
-        .or_else(|| match &activity.status.state {
-            ActivityState::Terminating { termination } => {
-                Some(StopCause::Terminate(termination.clone()))
-            }
-            _ => None,
-        })
 }
 
 // TODO：这里混合了太多东西，应该是每个不同的 State 的 Activity 的实现不同
@@ -285,31 +260,21 @@ async fn reconcile_stop(
 }
 
 // TODO：这里混合了太多东西，应该是每个不同的 State 的 Activity 的实现不同
-/// Decide the step cannot go on and record its end.
+/// Decide the step cannot go on and record the termination on its spec.
 ///
-/// A step with no children of its own — every state but a Map, and a Map that failed before opening any —
-/// settles in one entry. A step that owns frames or a job records the verdict in `Terminating` first: the
-/// stop it implies is carried out by the next look, which stops every child still moving and settles once
-/// none is.
+/// The next look carries the stop out through [`reconcile_stop`], stopping whatever work the step still
+/// has in flight and settling on the outcome the termination implies.
 pub(super) async fn terminate_activity(
     ctx: &mut ReconcileCtx<'_>,
     mut activity: Activity,
     termination: Termination,
 ) -> Result<(), ExecutionError> {
-    info!(activity = %activity.meta.key(), code = ?termination.code, reason = %termination.reason, "an activity terminated itself");
-    let moving = owned_fibers(ctx, &activity)
-        .await?
-        .iter()
-        .any(|child| !child.status.state.is_terminal())
-        || owned_jobs(ctx, &activity)
-            .await?
-            .iter()
-            .any(|job| !job.status.state.is_terminal());
-    if moving {
-        activity.enter_terminating(termination, ctx.now());
-    } else {
-        activity.enter_terminated(termination, ctx.now());
+    if activity.spec.stop.is_some() {
+        return Ok(());
     }
+    info!(activity = %activity.meta.key(), code = ?termination.code, reason = %termination.reason, "an activity terminated itself");
+    activity.spec.stop = Some(StopCause::Terminate(termination));
+    activity.meta.updated_at = ctx.now();
     ctx.txn().update_activity(activity).await;
     Ok(())
 }
@@ -738,6 +703,29 @@ mod tests {
             panic!("the activity was terminated: {:?}", activity.status.state);
         };
         termination
+    }
+
+    /// Keep looking until the Activity records a terminal state, applying each look's entries first.
+    async fn reconcile_activity_until_terminal(activity: &Activity, deps: &TestSeams) -> Activity {
+        for _ in 0..10 {
+            let batch = stage(&reconcile(activity.meta.key()), deps).await;
+            let events = batch.events();
+            assert!(
+                !events.is_empty(),
+                "a stopping activity keeps moving until it settles"
+            );
+            crate::testing::apply_events(&deps.storage(), events).await;
+            let updated = events.iter().rev().find_map(|event| match &event.object {
+                Object::Activity(activity) => Some(activity.clone()),
+                _ => None,
+            });
+            if let Some(activity) = updated
+                && activity.status.state.is_terminal()
+            {
+                return activity;
+            }
+        }
+        panic!("the activity did not settle within ten looks");
     }
 
     /// A Pass's literal `Output` is the state's output; the input it was started with is not consulted.
@@ -1376,20 +1364,94 @@ mod tests {
         );
     }
 
-    /// A run being deleted stops its step too, even before the mark reaches the frame: the step reaches the
-    /// run through the frame it belongs to.
+    /// A frame being stopped stops its step: running it would only write an outcome the frame is already
+    /// ending, and the stop is about to reach this Activity anyway.
     #[tokio::test]
-    async fn an_activity_whose_run_is_being_deleted_stages_nothing() {
+    async fn an_activity_whose_fiber_is_stopping_stages_nothing() {
         let version = version("orders", PASS_OUTPUT);
-        let (mut run, frame, activity) = started(&version, json!({}), "Init");
-        run.meta.deletion_timestamp = Some(200);
+        let (run, mut frame, activity) = started(&version, json!({}), "Init");
+        frame.spec.stop = Some(StopCause::Cancel);
         let deps = seeded(&version, &run, &frame, &activity).await;
 
         let batch = stage(&reconcile(activity.meta.key()), &deps).await;
 
         assert!(
             batch.events().is_empty(),
-            "a step of a deleted run must not append an entry"
+            "a step of a stopping frame must not append an entry"
+        );
+    }
+
+    /// A step whose frame is gone cannot record an outcome anywhere, so it terminates itself instead of
+    /// running the state.
+    #[tokio::test]
+    async fn an_activity_whose_fiber_is_gone_terminates_itself() {
+        let version = version("orders", PASS_OUTPUT);
+        let (run, _frame, activity) = started(&version, json!({}), "Init");
+        let deps = TestSeams::open();
+        let storage = deps.storage();
+        let mut txn = crate::testing::txn(&storage);
+        txn.create_flow_version(version.clone());
+        txn.create_execution(run.clone());
+        txn.create_activity(activity.clone());
+        let batch = txn.into_batch();
+        crate::testing::apply_events(&deps.storage(), batch.events()).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "deciding to terminate is one entry");
+        let Object::Activity(accepted) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert!(
+            matches!(accepted.spec.stop, Some(StopCause::Terminate(_))),
+            "the step records the verdict on its spec"
+        );
+        assert_eq!(accepted.status.state, ActivityState::Running);
+        crate::testing::apply_events(&deps.storage(), events).await;
+
+        let updated = reconcile_activity_until_terminal(accepted, &deps).await;
+        let ActivityState::Terminated { termination } = &updated.status.state else {
+            panic!("the step was terminated: {:?}", updated.status.state);
+        };
+        assert!(
+            termination.reason.contains("no longer exists"),
+            "the reason names the missing frame: {}",
+            termination.reason
+        );
+    }
+
+    /// A step whose frame was recreated is not the step that frame activated: the uid mismatch terminates
+    /// the step instead of running under the replacement.
+    #[tokio::test]
+    async fn an_activity_whose_fiber_was_recreated_terminates_itself() {
+        let version = version("orders", PASS_OUTPUT);
+        let (run, mut frame, activity) = started(&version, json!({}), "Init");
+        frame.meta.uid = ObjectUid::from(999u128);
+        let deps = seeded(&version, &run, &frame, &activity).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "deciding to terminate is one entry");
+        let Object::Activity(accepted) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert!(
+            matches!(accepted.spec.stop, Some(StopCause::Terminate(_))),
+            "the step records the verdict on its spec"
+        );
+        assert_eq!(accepted.status.state, ActivityState::Running);
+        crate::testing::apply_events(&deps.storage(), events).await;
+
+        let updated = reconcile_activity_until_terminal(accepted, &deps).await;
+        let ActivityState::Terminated { termination } = &updated.status.state else {
+            panic!("the step was terminated: {:?}", updated.status.state);
+        };
+        assert!(
+            termination.reason.contains("recreated"),
+            "the reason names the recreated frame: {}",
+            termination.reason
         );
     }
 
@@ -1526,6 +1588,9 @@ mod tests {
     async fn a_terminating_activity_settles_a_recorded_verdict() {
         let version = version("orders", PASS_OUTPUT);
         let (run, frame, mut activity) = started(&version, json!({}), "Init");
+        activity.spec.stop = Some(StopCause::Terminate(Termination::inconsistent(
+            "the state is a Task",
+        )));
         activity.status.state = ActivityState::Terminating {
             termination: Termination::inconsistent("the state is a Task"),
         };
@@ -1543,6 +1608,25 @@ mod tests {
             ActivityState::Terminated {
                 termination: Termination::inconsistent("the state is a Task")
             }
+        );
+    }
+
+    /// A terminating status without a stop on the spec drives nothing: the spec is the decision, the
+    /// status is only what a look recorded.
+    #[tokio::test]
+    async fn an_activity_ignores_a_stopping_status_without_a_recorded_stop() {
+        let version = version("orders", PASS_OUTPUT);
+        let (run, frame, mut activity) = started(&version, json!({}), "Init");
+        activity.status.state = ActivityState::Terminating {
+            termination: Termination::inconsistent("the state is a Task"),
+        };
+        let deps = seeded(&version, &run, &frame, &activity).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        assert!(
+            batch.events().is_empty(),
+            "a stopping status alone must not append an entry"
         );
     }
 
@@ -1699,7 +1783,10 @@ mod tests {
                 cause: Some("b was rejected".to_string()),
             }),
         );
-        let third = item(&run, &activity, 2, ExecutionState::Running);
+        let mut third = item(&run, &activity, 2, ExecutionState::Running);
+        third.spec.stop = Some(StopCause::Terminate(Termination::inconsistent(
+            "the item decided to terminate",
+        )));
         let deps = seeded_with_fibers(
             &version,
             &run,
@@ -1742,13 +1829,10 @@ mod tests {
         let second = item(&run, &activity, 1, succeeded(json!({ "n": 1 })));
         let deps = seeded_with_fibers(&version, &run, &frame, &activity, vec![first, second]).await;
 
-        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+        let activity = reconcile_activity_until_terminal(&activity, &deps).await;
 
-        let Object::Activity(activity) = &batch.events()[0].object else {
-            panic!("the entry carries the Activity");
-        };
         assert_eq!(
-            terminated(activity),
+            terminated(&activity),
             &Termination::inconsistent("the item could not run")
         );
     }
@@ -1781,11 +1865,15 @@ mod tests {
     }
 
     /// A stop on a Map reaches its item frames first and holds the step in `Cancelling` until they settle.
+    /// The step's cause wins over one an item frame chose itself.
     #[tokio::test]
     async fn cancelling_a_map_asks_its_item_frames_to_stop_first() {
         let version = version("orders", MAP_ITEMS);
         let (run, frame, mut activity) = started(&version, json!({}), "Each");
-        let first = item(&run, &activity, 0, ExecutionState::Running);
+        let mut first = item(&run, &activity, 0, ExecutionState::Running);
+        first.spec.stop = Some(StopCause::Terminate(Termination::inconsistent(
+            "the item decided to terminate",
+        )));
         let second = item(&run, &activity, 1, ExecutionState::Running);
         activity.spec.stop = Some(StopCause::Cancel);
         let deps = seeded_with_fibers(&version, &run, &frame, &activity, vec![first, second]).await;
@@ -2051,7 +2139,10 @@ mod tests {
                 cause: Some("b was rejected".to_string()),
             }),
         );
-        let third = branch(&run, &activity, 2, input, ExecutionState::Running);
+        let mut third = branch(&run, &activity, 2, input, ExecutionState::Running);
+        third.spec.stop = Some(StopCause::Terminate(Termination::inconsistent(
+            "the branch decided to terminate",
+        )));
         let deps = seeded_with_fibers(
             &version,
             &run,
@@ -2095,25 +2186,25 @@ mod tests {
         let second = branch(&run, &activity, 1, input, succeeded(json!("b")));
         let deps = seeded_with_fibers(&version, &run, &frame, &activity, vec![first, second]).await;
 
-        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+        let activity = reconcile_activity_until_terminal(&activity, &deps).await;
 
-        let Object::Activity(activity) = &batch.events()[0].object else {
-            panic!("the entry carries the Activity");
-        };
         assert_eq!(
-            terminated(activity),
+            terminated(&activity),
             &Termination::inconsistent("the branch could not run")
         );
     }
 
     /// A stop on a Parallel reaches its branch frames first and holds the step in `Cancelling` until they
-    /// settle.
+    /// settle. The step's cause wins over one a branch frame chose itself.
     #[tokio::test]
     async fn cancelling_a_parallel_asks_its_branch_frames_to_stop_first() {
         let version = version("orders", PARALLEL_BRANCHES);
         let (run, frame, mut activity) = started(&version, json!({}), "Fan");
         let input = json!({});
-        let first = branch(&run, &activity, 0, input.clone(), ExecutionState::Running);
+        let mut first = branch(&run, &activity, 0, input.clone(), ExecutionState::Running);
+        first.spec.stop = Some(StopCause::Terminate(Termination::inconsistent(
+            "the branch decided to terminate",
+        )));
         let second = branch(&run, &activity, 1, input, ExecutionState::Running);
         activity.spec.stop = Some(StopCause::Cancel);
         let deps = seeded_with_fibers(&version, &run, &frame, &activity, vec![first, second]).await;
@@ -2362,12 +2453,8 @@ mod tests {
         let job = job(&activity, 6, JobState::Cancelled);
         let deps = seeded_with_jobs(&version, &run, &frame, &activity, vec![job]).await;
 
-        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
-
-        let Object::Activity(activity) = &batch.events()[0].object else {
-            panic!("the entry carries the Activity");
-        };
-        let reason = &terminated(activity).reason;
+        let activity = reconcile_activity_until_terminal(&activity, &deps).await;
+        let reason = &terminated(&activity).reason;
         assert!(
             reason.contains("cancelled"),
             "the reason says what happened: {reason}"
@@ -2389,12 +2476,8 @@ mod tests {
         );
         let deps = seeded_with_jobs(&version, &run, &frame, &activity, vec![job]).await;
 
-        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
-
-        let Object::Activity(activity) = &batch.events()[0].object else {
-            panic!("the entry carries the Activity");
-        };
-        assert_eq!(terminated(activity), &termination);
+        let activity = reconcile_activity_until_terminal(&activity, &deps).await;
+        assert_eq!(terminated(&activity), &termination);
     }
 
     /// A stop on a Task cancels the Job it handed work to in the same batch and holds the step in

@@ -1,12 +1,13 @@
 use async_trait::async_trait;
 use serde_json::{Map, Value};
-use tracing::{debug, info};
+use tracing::{debug, error, info};
 
 use spica_protocol::{
     Activity, ActivityKind, ActivitySpec, ActivityState, ActivityStatus, ChangeKind, Completion,
     Continuation, Ending, Event, ExecutionState, Fiber, Object, ObjectKey, ObjectKind, ObjectMeta,
     ObjectName, ObjectRef, StopCause, Termination,
 };
+use spica_storage::ActivityFilter;
 
 use super::machine::{self, MachineError};
 use crate::error::ExecutionError;
@@ -20,18 +21,12 @@ pub struct FiberTaskDispatcher;
 impl TaskDispatcher for FiberTaskDispatcher {
     fn changed(&self, event: &Event, queue: &Enqueuer) {
         match &event.object {
-            Object::Fiber(fiber)
-                if event.kind != ChangeKind::Deleted
-                    && (!fiber.status.state.is_terminal()
-                        || fiber.meta.deletion_timestamp.is_some()) =>
-            {
-                // A frame still moving, and a marked one whose finalization is to remove what it owns and
-                // then itself: neither is covered by the state alone.
+            Object::Fiber(fiber) if event.kind != ChangeKind::Deleted => {
                 queue.enqueue(Box::new(FiberReconciler {
                     key: fiber.meta.key(),
                 }));
             }
-            // A terminal frame has nothing left to advance, and a removed one cannot be read.
+            // A removed frame is gone from the projection and cannot be read.
             Object::Fiber(_) => {}
             // A step is run by the frame that owns it, so its outcome is read from there — and its removal,
             // in particular, is what tells the frame its last child is gone.
@@ -84,10 +79,9 @@ impl Task for FiberReconciler {
         if fiber.meta.deletion_timestamp.is_some() {
             return self.reconcile_deletion(ctx, fiber).await;
         }
-        // A frame the run — or a later look of the frame itself — asked to stop stops activating and
-        // converges on its children reaching their end, whether it is already stopping or the cause arrived
-        // while it was still `Running`.
-        if let Some(cause) = stop_cause(&fiber) {
+        // A stop recorded on the frame — by the run or by a look of the frame itself — ends activation and
+        // converges on its children reaching their end.
+        if let Some(cause) = fiber.spec.stop.clone() {
             return self.reconcile_stop(ctx, fiber, cause).await;
         }
         if fiber.status.state != ExecutionState::Running {
@@ -106,32 +100,27 @@ impl FiberReconciler {
         fiber: Fiber,
     ) -> Result<(), ExecutionError> {
         let Some(current) = fiber.status.current_activity.clone() else {
-            return self.activate_start(ctx, fiber).await;
+            return self.start_fiber(ctx, fiber).await;
         };
         let activity_key = ObjectKey::from(&current);
         let Some(activity) = ctx.txn().get_activity(&activity_key).await? else {
-            // TODO：同上，这里为什么要 terminate fiber？
-            return self
-                .terminate_fiber(
-                    ctx,
-                    fiber,
-                    Termination::inconsistent(format!(
-                        "the frame points at the activity {activity_key}, which no longer exists"
-                    )),
-                )
-                .await;
+            error!(
+                fiber = %self.key,
+                activity = %activity_key,
+                uid = %current.uid(),
+                "a fiber points at an activity that no longer exists"
+            );
+            return Ok(());
         };
         if activity.meta.uid != current.uid() {
-            // TODO：为什么这里反而要 terminate fiber？
-            return self
-                .terminate_fiber(
-                    ctx,
-                    fiber,
-                    Termination::inconsistent(format!(
-                        "the activity {activity_key} was recreated after this frame activated it"
-                    )),
-                )
-                .await;
+            error!(
+                fiber = %self.key,
+                activity = %activity_key,
+                expected_uid = %current.uid(),
+                actual_uid = %activity.meta.uid,
+                "a fiber points at an activity that was recreated after it was activated"
+            );
+            return Ok(());
         }
         match activity.status.state.clone() {
             // The step has not finished; its own change brings this task back. A stopping one is still
@@ -144,8 +133,15 @@ impl FiberReconciler {
                 continuation,
                 assigned,
             } => {
-                self.complete_step(ctx, fiber, activity, output, continuation, assigned)
-                    .await
+                self.process_activity_completed(
+                    ctx,
+                    fiber,
+                    activity,
+                    output,
+                    continuation,
+                    assigned,
+                )
+                .await
             }
             // A step the engine had to stop ends the frame the same way: the verdict that could not let the
             // step go on cannot let the rest of the frame's work go on either.
@@ -160,47 +156,13 @@ impl FiberReconciler {
 
     /// Activate `StartAt` for a frame that has not started yet, with the input the frame starts from and the
     /// scope it holds.
-    async fn activate_start(
+    async fn start_fiber(
         &self,
         ctx: &mut ReconcileCtx<'_>,
         mut fiber: Fiber,
     ) -> Result<(), ExecutionError> {
-        let execution_key = ObjectKey::from(&fiber.spec.execution);
-        let Some(execution) = ctx.txn().get_execution(&execution_key).await? else {
-            return self
-                .terminate_fiber(
-                    ctx,
-                    fiber,
-                    Termination::inconsistent(format!("the run {execution_key} no longer exists")),
-                )
-                .await;
-        };
-        if execution.meta.uid != fiber.spec.execution.uid() {
-            return self
-                .terminate_fiber(
-                    ctx,
-                    fiber,
-                    Termination::inconsistent(format!(
-                        "the run {execution_key} was recreated after this frame was opened"
-                    )),
-                )
-                .await;
-        }
-        if execution.meta.deletion_timestamp.is_some() {
-            // The run is going away, so starting a step would write an outcome nobody will read — and its
-            // mark is about to reach this frame as well.
-            debug!(fiber = %self.key, execution = %execution_key, "the owning execution is being deleted");
-            return Ok(());
-        }
-        if execution.spec.stop.is_some() {
-            // A stop written on the run reaches the frame next; activating now would race that mark and
-            // leave a step nobody is going to run.
-            debug!(fiber = %self.key, execution = %execution_key, "the owning execution is stopping; not activating a step");
-            return Ok(());
-        }
-        let machine = match machine::resolve_machine(ctx, &fiber).await {
-            Ok(Some(machine)) => machine,
-            Ok(None) => return Ok(()),
+        let resolved = match machine::resolve_machine(ctx, &fiber).await {
+            Ok(resolved) => resolved,
             Err(MachineError::Storage(error)) => return Err(error),
             Err(MachineError::Inconsistent(reason)) => {
                 return self
@@ -208,6 +170,7 @@ impl FiberReconciler {
                     .await;
             }
         };
+        let machine::ResolvedMachine { execution, machine } = resolved;
         let start_at = fiber
             .spec
             .start_at
@@ -260,10 +223,9 @@ impl FiberReconciler {
         Ok(())
     }
 
-    // TODO：这个函数的名称很奇怪，而且实现貌似有点问题
     /// Follow what a completed step recorded: its assignments join the frame's scope, then either the frame
     /// ends with the step's output or the step that runs next is activated.
-    async fn complete_step(
+    async fn process_activity_completed(
         &self,
         ctx: &mut ReconcileCtx<'_>,
         mut fiber: Fiber,
@@ -299,7 +261,7 @@ impl FiberReconciler {
             Continuation::Next(next) => next,
         };
         let definition = match machine::resolve_machine(ctx, &fiber).await {
-            Ok(Some(machine)) => match machine.states.get(&next) {
+            Ok(resolved) => match resolved.machine.states.get(&next) {
                 Some(state) => state.clone(),
                 None => {
                     return self
@@ -313,8 +275,6 @@ impl FiberReconciler {
                         .await;
                 }
             },
-            // An owner on the chain is leaving: its mark is about to reach this frame as well.
-            Ok(None) => return Ok(()),
             Err(MachineError::Storage(error)) => return Err(error),
             Err(MachineError::Inconsistent(reason)) => {
                 return self
@@ -366,7 +326,8 @@ impl FiberReconciler {
         mut fiber: Fiber,
         cause: StopCause,
     ) -> Result<(), ExecutionError> {
-        let running: Vec<Activity> = owned_activities(ctx, &fiber)
+        let running: Vec<Activity> = self
+            .list_activities_owned_by(ctx, &fiber)
             .await?
             .into_iter()
             .filter(|activity| {
@@ -398,7 +359,7 @@ impl FiberReconciler {
             },
         };
         for mut activity in running {
-            if activity.spec.stop.is_some() {
+            if activity.spec.stop.as_ref() == Some(&cause) {
                 // Its own reconcile will record the end; that event wakes this task to look again.
                 debug!(fiber = %self.key, activity = %activity.meta.key(), "waiting for a stopped activity to settle");
                 continue;
@@ -417,17 +378,21 @@ impl FiberReconciler {
         Ok(())
     }
 
-    /// Decide the frame cannot go on: record the termination it implies and carry out the stop, so the
-    /// steps still running are ended before the frame settles `Terminated`.
+    /// Decide the frame cannot go on: record the termination on its spec so the next look carries it out.
     async fn terminate_fiber(
         &self,
         ctx: &mut ReconcileCtx<'_>,
-        fiber: Fiber,
+        mut fiber: Fiber,
         termination: Termination,
     ) -> Result<(), ExecutionError> {
+        if fiber.spec.stop.is_some() {
+            return Ok(());
+        }
         info!(fiber = %self.key, code = ?termination.code, reason = %termination.reason, "a fiber is terminating itself");
-        self.reconcile_stop(ctx, fiber, StopCause::Terminate(termination))
-            .await
+        fiber.spec.stop = Some(StopCause::Terminate(termination));
+        fiber.meta.updated_at = ctx.now();
+        ctx.txn().update_fiber(fiber).await;
+        Ok(())
     }
 
     /// Converge a marked frame towards deletion: mark every step it owns, and remove the frame itself once
@@ -440,7 +405,7 @@ impl FiberReconciler {
         ctx: &mut ReconcileCtx<'_>,
         fiber: Fiber,
     ) -> Result<(), ExecutionError> {
-        let owned = owned_activities(ctx, &fiber).await?;
+        let owned = self.list_activities_owned_by(ctx, &fiber).await?;
         if owned.is_empty() {
             info!(fiber = %self.key, "a fiber was removed");
             ctx.txn().delete_fiber(fiber).await;
@@ -460,37 +425,18 @@ impl FiberReconciler {
         }
         Ok(())
     }
-}
 
-/// The stop this frame is under: the owner's request wins over the termination the frame is ending by,
-/// because the owner is the one that settles the subtree's outcome.
-fn stop_cause(fiber: &Fiber) -> Option<StopCause> {
-    fiber
-        .spec
-        .stop
-        .clone()
-        .or_else(|| match &fiber.status.state {
-            ExecutionState::Terminating { termination } => {
-                Some(StopCause::Terminate(termination.clone()))
-            }
-            _ => None,
-        })
-}
-
-/// Every Activity this frame owns, addressed by the frame's own reference so a recreated frame's children
-/// are not taken for this one's.
-async fn owned_activities(
-    ctx: &mut ReconcileCtx<'_>,
-    fiber: &Fiber,
-) -> Result<Vec<Activity>, ExecutionError> {
-    let owner = fiber.meta.reference();
-    Ok(ctx
-        .txn()
-        .list_activities()
-        .await?
-        .into_iter()
-        .filter(|activity| activity.meta.owner == owner)
-        .collect())
+    /// Every Activity owned by this frame's incarnation, addressed by the frame's own reference so a
+    /// recreated frame's children are not taken for this one's.
+    async fn list_activities_owned_by(
+        &self,
+        ctx: &mut ReconcileCtx<'_>,
+        fiber: &Fiber,
+    ) -> Result<Vec<Activity>, ExecutionError> {
+        ctx.txn()
+            .list_activities(ActivityFilter::owned_by(fiber.meta.reference()))
+            .await
+    }
 }
 
 #[cfg(test)]
@@ -694,6 +640,29 @@ mod tests {
         FiberReconciler {
             key: frame.meta.key(),
         }
+    }
+
+    /// Keep looking until the frame records a terminal state, applying each look's entries first.
+    async fn reconcile_fiber_until_terminal(frame: &Fiber, deps: &TestSeams) -> Fiber {
+        for _ in 0..10 {
+            let batch = stage(&reconcile(frame), deps).await;
+            let events = batch.events();
+            assert!(
+                !events.is_empty(),
+                "a terminating frame keeps moving until it settles"
+            );
+            crate::testing::apply_events(&deps.storage(), events).await;
+            let updated = events.iter().rev().find_map(|event| match &event.object {
+                Object::Fiber(fiber) => Some(fiber.clone()),
+                _ => None,
+            });
+            if let Some(fiber) = updated
+                && fiber.status.state.is_terminal()
+            {
+                return fiber;
+            }
+        }
+        panic!("the frame did not settle within ten looks");
     }
 
     /// A frame that has not started activates its `StartAt` step, owned by this frame's incarnation and
@@ -1024,11 +993,7 @@ mod tests {
         let frame = fiber(&run);
         let deps = seeded(&version, &run, &frame, Vec::new()).await;
 
-        let batch = stage(&reconcile(&frame), &deps).await;
-
-        let Object::Fiber(updated) = &batch.events()[0].object else {
-            panic!("the entry carries the Fiber");
-        };
+        let updated = reconcile_fiber_until_terminal(&frame, &deps).await;
         let ExecutionState::Terminated { termination } = &updated.status.state else {
             panic!("the frame was terminated: {:?}", updated.status.state);
         };
@@ -1053,11 +1018,7 @@ mod tests {
         let batch = txn.into_batch();
         crate::testing::apply_events(&deps.storage(), batch.events()).await;
 
-        let batch = stage(&reconcile(&frame), &deps).await;
-
-        let Object::Fiber(updated) = &batch.events()[0].object else {
-            panic!("the entry carries the Fiber");
-        };
+        let updated = reconcile_fiber_until_terminal(&frame, &deps).await;
         let ExecutionState::Terminated { termination } = &updated.status.state else {
             panic!("the frame was terminated: {:?}", updated.status.state);
         };
@@ -1068,10 +1029,10 @@ mod tests {
         );
     }
 
-    /// A pointer to a step that is not there terminates the frame: nothing can reach the outcome it waits
-    /// for.
+    /// A pointer to a step that is not there cannot be repaired by the frame: it keeps its state and
+    /// records an error instead of terminating the run.
     #[tokio::test]
-    async fn a_fiber_pointing_at_a_missing_step_is_terminated() {
+    async fn a_fiber_pointing_at_a_missing_step_records_an_error_and_waits() {
         let version = version("orders", PASS_END);
         let run = execution(&version, json!({}));
         let frame = pointed_at(fiber(&run), &running_step(&fiber(&run), "Init"));
@@ -1079,26 +1040,58 @@ mod tests {
 
         let batch = stage(&reconcile(&frame), &deps).await;
 
-        let Object::Fiber(updated) = &batch.events()[0].object else {
-            panic!("the entry carries the Fiber");
-        };
-        let ExecutionState::Terminated { termination } = &updated.status.state else {
-            panic!("the frame was terminated: {:?}", updated.status.state);
-        };
         assert!(
-            termination.reason.contains("no longer exists"),
-            "the reason names the missing step: {}",
-            termination.reason
+            batch.events().is_empty(),
+            "a missing step must not stage termination"
         );
+        let stored = deps
+            .storage()
+            .get_fiber(&frame.meta.key())
+            .await
+            .expect("the read succeeds")
+            .expect("the frame remains");
+        assert_eq!(stored.status.state, ExecutionState::Running);
+    }
+
+    /// A pointer to a step whose uid changed is not the step this frame activated: the frame records an
+    /// error and keeps its state instead of adopting or terminating it.
+    #[tokio::test]
+    async fn a_fiber_pointing_at_a_recreated_step_records_an_error_and_waits() {
+        let version = version("orders", PASS_END);
+        let run = execution(&version, json!({}));
+        let frame = fiber(&run);
+        let step = running_step(&frame, "Init");
+        let frame = pointed_at(frame, &step);
+        let mut recreated = step;
+        recreated.meta.uid = ObjectUid::from(999u128);
+        let deps = seeded(&version, &run, &frame, vec![recreated]).await;
+
+        let batch = stage(&reconcile(&frame), &deps).await;
+
+        assert!(
+            batch.events().is_empty(),
+            "a recreated step must not stage termination"
+        );
+        let stored = deps
+            .storage()
+            .get_fiber(&frame.meta.key())
+            .await
+            .expect("the read succeeds")
+            .expect("the frame remains");
+        assert_eq!(stored.status.state, ExecutionState::Running);
     }
 
     /// A cancelling frame enters `Cancelling` and, in the same batch, marks the step that is still running:
-    /// the frame never writes the step's state, so the mark is the whole of its request.
+    /// the frame never writes the step's state, so the mark is the whole of its request. The frame's cause
+    /// wins over one the step chose itself.
     #[tokio::test]
     async fn a_cancelling_fiber_marks_the_running_step_and_enters_cancelling() {
         let version = version("orders", PASS_END);
         let run = execution(&version, json!({}));
-        let running = running_step(&fiber(&run), "Init");
+        let mut running = running_step(&fiber(&run), "Init");
+        running.spec.stop = Some(StopCause::Terminate(Termination::inconsistent(
+            "the state is a Task",
+        )));
         let mut frame = pointed_at(fiber(&run), &running);
         frame.spec.stop = Some(StopCause::Cancel);
         let deps = seeded(&version, &run, &frame, vec![running]).await;
@@ -1211,7 +1204,22 @@ mod tests {
         let deps = seeded(&version, &run, &frame, vec![failed, other]).await;
 
         let batch = stage(&reconcile(&frame), &deps).await;
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "the first look only records the stop");
+        let Object::Fiber(accepted) = &events[0].object else {
+            panic!("the entry carries the Fiber");
+        };
+        assert_eq!(
+            accepted.spec.stop,
+            Some(StopCause::Terminate(Termination::inconsistent(
+                "the state is a Task"
+            ))),
+            "the frame records the verdict on its spec"
+        );
+        assert_eq!(accepted.status.state, ExecutionState::Running);
+        crate::testing::apply_events(&deps.storage(), events).await;
 
+        let batch = stage(&reconcile(&frame), &deps).await;
         let events = batch.events();
         assert_eq!(
             events.len(),
@@ -1241,7 +1249,7 @@ mod tests {
     }
 
     /// A termination recorded by an earlier look is still known on the next one: once nothing it owns is
-    /// running, the frame settles `Terminated` from the verdict on the row, though the owner asked for no
+    /// running, the frame settles `Terminated` from the verdict on its spec, though the owner asked for no
     /// stop.
     #[tokio::test]
     async fn a_fiber_settles_a_termination_recorded_by_a_previous_look() {
@@ -1249,9 +1257,9 @@ mod tests {
         let run = execution(&version, json!({}));
         let stopped = terminated_step(&fiber(&run), "Init", "the state is a Task");
         let mut frame = pointed_at(fiber(&run), &stopped);
-        frame.status.state = ExecutionState::Terminating {
-            termination: Termination::inconsistent("the state is a Task"),
-        };
+        frame.spec.stop = Some(StopCause::Terminate(Termination::inconsistent(
+            "the state is a Task",
+        )));
         let deps = seeded(&version, &run, &frame, vec![stopped]).await;
 
         let batch = stage(&reconcile(&frame), &deps).await;
@@ -1267,6 +1275,27 @@ mod tests {
                 termination: Termination::inconsistent("the state is a Task")
             },
             "the verdict settles into the termination"
+        );
+    }
+
+    /// A terminating status without a stop on the spec drives nothing: the spec is the decision, the
+    /// status is only what a look recorded.
+    #[tokio::test]
+    async fn a_fiber_ignores_a_stopping_status_without_a_recorded_stop() {
+        let version = version("orders", PASS_END);
+        let run = execution(&version, json!({}));
+        let stopped = terminated_step(&fiber(&run), "Init", "the state is a Task");
+        let mut frame = pointed_at(fiber(&run), &stopped);
+        frame.status.state = ExecutionState::Terminating {
+            termination: Termination::inconsistent("the state is a Task"),
+        };
+        let deps = seeded(&version, &run, &frame, vec![stopped]).await;
+
+        let batch = stage(&reconcile(&frame), &deps).await;
+
+        assert!(
+            batch.events().is_empty(),
+            "a stopping status alone must not append an entry"
         );
     }
 
@@ -1390,6 +1419,21 @@ mod tests {
         let mut frame = fiber(&run);
         frame.status.state = ExecutionState::Completed(Completion::Succeeded { output: json!({}) });
         frame.meta.deletion_timestamp = Some(200);
+
+        FiberTaskDispatcher.changed(&Event::modified(frame.clone()), &queue);
+
+        assert_eq!(handed_out(&runnable_tasks), Some(frame.meta.key()));
+    }
+
+    /// Every present frame event raises its reconciler, including a terminal one: the frame itself
+    /// decides whether it has work left.
+    #[test]
+    fn every_present_fiber_event_raises_its_reconciler() {
+        let (queue, runnable_tasks, _seams) = queue();
+        let version = version("orders", PASS_END);
+        let run = execution(&version, json!({}));
+        let mut frame = fiber(&run);
+        frame.status.state = ExecutionState::Completed(Completion::Succeeded { output: json!({}) });
 
         FiberTaskDispatcher.changed(&Event::modified(frame.clone()), &queue);
 
@@ -1585,11 +1629,7 @@ mod tests {
         let batch = txn.into_batch();
         crate::testing::apply_events(&deps.storage(), batch.events()).await;
 
-        let batch = stage(&reconcile(&child), &deps).await;
-
-        let Object::Fiber(updated) = &batch.events()[0].object else {
-            panic!("the entry carries the Fiber");
-        };
+        let updated = reconcile_fiber_until_terminal(&child, &deps).await;
         let ExecutionState::Terminated { termination } = &updated.status.state else {
             panic!("the frame was terminated: {:?}", updated.status.state);
         };

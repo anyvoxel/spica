@@ -16,7 +16,7 @@ use serde::de::DeserializeOwned;
 use spica_protocol::{
     Activity, Execution, ExecutionError, Fiber, Flow, FlowVersion, Job, ObjectKey, ObjectKind,
 };
-use spica_storage::{Mutation, ReadSet, Session, Storage, WriteSet};
+use spica_storage::{ActivityFilter, Mutation, ReadSet, Session, Storage, WriteSet};
 
 const FLOWS: &str = "flows";
 const FLOW_VERSIONS: &str = "flow_versions";
@@ -222,8 +222,15 @@ impl Storage for RocksDbStorage {
         self.read_row(ACTIVITIES, key)
     }
 
-    async fn list_activities(&self) -> Result<Vec<Activity>, ExecutionError> {
-        let mut activities: Vec<Activity> = self.list_rows(ACTIVITIES)?;
+    async fn list_activities(
+        &self,
+        filter: ActivityFilter,
+    ) -> Result<Vec<Activity>, ExecutionError> {
+        let mut activities: Vec<Activity> = self
+            .list_rows::<Activity>(ACTIVITIES)?
+            .into_iter()
+            .filter(|activity| filter.matches(activity))
+            .collect();
         activities.sort_by_key(|activity| activity.meta.key());
         Ok(activities)
     }
@@ -481,8 +488,15 @@ impl Session for RocksDbSession<'_> {
         self.read_row(ACTIVITIES, key)
     }
 
-    async fn list_activities(&mut self) -> Result<Vec<Activity>, ExecutionError> {
-        let mut activities: Vec<Activity> = self.list_rows(ACTIVITIES, ObjectKind::Activity)?;
+    async fn list_activities(
+        &mut self,
+        filter: ActivityFilter,
+    ) -> Result<Vec<Activity>, ExecutionError> {
+        let mut activities: Vec<Activity> = self
+            .list_rows::<Activity>(ACTIVITIES, ObjectKind::Activity)?
+            .into_iter()
+            .filter(|activity| filter.matches(activity))
+            .collect();
         activities.sort_by_key(|activity| activity.meta.key());
         Ok(activities)
     }
@@ -562,10 +576,11 @@ mod tests {
 
     use serde_json::json;
 
+    use spica_asl::{CompiledPassState, CompiledState, CompiledTransition, StatePath};
     use spica_protocol::{
-        ActivityKind, ExecutionKind, ExecutionSpec, ExecutionState, ExecutionStatus, JobKind,
-        JobSpec, JobState, JobStatus, NoOwner, ObjectKind, ObjectMeta, ObjectName, ObjectRef,
-        ObjectUid,
+        ActivityKind, ActivitySpec, ActivityState, ActivityStatus, ExecutionKind, ExecutionSpec,
+        ExecutionState, ExecutionStatus, FiberKind, JobKind, JobSpec, JobState, JobStatus, NoOwner,
+        ObjectKind, ObjectMeta, ObjectName, ObjectRef, ObjectUid,
     };
 
     fn key(name: &str) -> ObjectKey {
@@ -597,6 +612,32 @@ mod tests {
         }
     }
 
+    fn activity(owner: &ObjectRef<FiberKind>, name: &str, uid: u64) -> Activity {
+        Activity {
+            meta: ObjectMeta::<ActivityKind>::new(
+                ObjectName::new(name).expect("the fixture name is valid"),
+                ObjectUid::from(u128::from(uid)),
+                100,
+                owner.clone(),
+            ),
+            spec: ActivitySpec {
+                state: StatePath::root().state("Work"),
+                definition: Box::new(CompiledState::Pass(CompiledPassState {
+                    output: None,
+                    assign: None,
+                    transition: CompiledTransition::End,
+                })),
+                input: json!({}),
+                variables: Default::default(),
+                stop: None,
+            },
+            status: ActivityStatus {
+                state: ActivityState::Running,
+                wait_until: None,
+            },
+        }
+    }
+
     fn job(uid: u64) -> Job {
         let execution = ObjectName::new("run-1").expect("the fixture name is valid");
         let name = ObjectName::generated_sequence(execution.base(), uid);
@@ -612,6 +653,60 @@ mod tests {
                 state: JobState::Pending,
             },
         }
+    }
+
+    /// Listing activities by owner returns only that Fiber incarnation's rows, in address order.
+    #[tokio::test]
+    async fn activities_can_be_listed_by_owner() {
+        let dir = tempfile::tempdir().expect("a temporary directory is available");
+        let storage = RocksDbStorage::open(dir.path()).expect("the projection opens");
+        let run = ObjectName::new("run-1").expect("the fixture name is valid");
+        let owner = ObjectRef::<FiberKind>::new(run.clone(), ObjectUid::from(1u128));
+        let recreated = ObjectRef::<FiberKind>::new(run, ObjectUid::from(2u128));
+        let first = activity(&owner, "activity-1", 1);
+        let foreign = activity(&recreated, "activity-2", 2);
+        let second = activity(&owner, "activity-3", 3);
+        storage
+            .commit(
+                vec![
+                    Mutation::PutActivity(second.clone()),
+                    Mutation::PutActivity(foreign.clone()),
+                    Mutation::PutActivity(first.clone()),
+                ],
+                1,
+                0,
+            )
+            .await
+            .expect("the commit succeeds");
+
+        assert_eq!(
+            storage
+                .list_activities(ActivityFilter::owned_by(owner.clone()))
+                .await
+                .expect("the read succeeds"),
+            vec![first.clone(), second.clone()]
+        );
+        assert_eq!(
+            storage
+                .list_activities(ActivityFilter::all())
+                .await
+                .expect("the read succeeds"),
+            vec![first.clone(), foreign, second.clone()]
+        );
+
+        let staged = activity(&owner, "activity-4", 4);
+        let mut session = storage.begin().expect("the session opens");
+        session
+            .stage(Mutation::PutActivity(staged.clone()))
+            .expect("the stage succeeds");
+        assert_eq!(
+            session
+                .list_activities(ActivityFilter::owned_by(owner))
+                .await
+                .expect("the read succeeds"),
+            vec![first, second, staged],
+            "a staged row of the owner is visible to the filtered list"
+        );
     }
 
     async fn read(storage: &RocksDbStorage, name: &str) -> Option<Execution> {

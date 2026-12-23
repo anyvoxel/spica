@@ -27,8 +27,8 @@ pub struct Activity {
     pub status: ActivityStatus,
 }
 
-/// What activating the state decided: which state of the pinned version runs, with what data, and whether
-/// the run has asked it to stop.
+/// What activating the state decided: which state of the pinned version runs, with what data, and the stop
+/// it is under, if any.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivitySpec {
     /// The full path of the state this Activity runs in the version's flattened state table.
@@ -46,7 +46,8 @@ pub struct ActivitySpec {
     /// is everything the state's expressions can read, fixed at entry.
     #[serde(default)]
     pub variables: Map<String, Value>,
-    /// The stop the owning object asked for. The Activity's own reconcile takes it to its end.
+    /// The stop this step is under: the owning frame asked for it, or the step itself decided to terminate.
+    /// An owner's request overwrites a self-issued cause; the step's own reconcile carries it out.
     pub stop: Option<StopCause>,
 }
 
