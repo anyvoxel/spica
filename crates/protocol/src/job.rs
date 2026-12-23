@@ -17,8 +17,9 @@ impl ObjectKindMarker for JobKind {
 /// One unit of work a Task state handed to an external worker.
 ///
 /// The row is the state's outbox: `spec` is the request, frozen when the state evaluated it, and `status`
-/// is what the worker and the engine have done with it. The owning step writes a stop directly while
-/// workers claim and settle by key; the committer serializes those writes on the job's key.
+/// is what the worker and the engine have done with it. The owning step writes a stop directly and marks
+/// the job for deletion while workers claim and settle by key; the committer serializes those writes on
+/// the job's key, and a marked job's own reconciler removes it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Job {
     pub meta: ObjectMeta<JobKind>,
@@ -123,11 +124,9 @@ impl Job {
         self.enter(JobState::Terminated { termination }, now);
     }
 
-    /// The one place a job moves: generation and updated_at travel with the status, so no reader is
-    /// left seeing a changed state on a revision that did not move.
+    /// The one place a job moves, so a caller cannot change the state without moving updated_at with it.
     fn enter(&mut self, state: JobState, now: i64) {
         self.status.state = state;
-        self.meta.generation += 1;
         self.meta.updated_at = now;
     }
 }
@@ -253,9 +252,9 @@ mod tests {
         );
     }
 
-    /// A job's address starts with its run's name, and a moving status moves the revision with it.
+    /// A job's address starts with its run's name, and a moving status records when it moved.
     #[test]
-    fn transitions_move_the_generation_and_keep_the_address() {
+    fn transitions_move_updated_at_and_keep_the_address() {
         let mut job = pending_job();
         let key = job.meta.key();
         assert_eq!(
@@ -271,12 +270,11 @@ mod tests {
             },
             101,
         );
-        assert_eq!(job.meta.generation, 2);
         assert_eq!(job.meta.updated_at, 101);
         assert_eq!(job.meta.key(), key, "a transition moves no address");
 
         job.enter_pending(102);
-        assert_eq!(job.meta.generation, 3);
+        assert_eq!(job.meta.updated_at, 102);
         assert_eq!(job.status.state, JobState::Pending);
     }
 }

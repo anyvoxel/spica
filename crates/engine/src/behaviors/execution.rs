@@ -86,8 +86,7 @@ impl TaskDispatcher for ExecutionTaskDispatcher {
             | Request::ClaimJob { .. }
             | Request::CompleteJob { .. }
             | Request::FailJob { .. }
-            | Request::WakeJob { .. }
-            | Request::DeleteObject { .. } => false,
+            | Request::WakeJob { .. } => false,
         }
     }
 }
@@ -205,7 +204,6 @@ impl Task for DeleteExecution {
         }
         let now = ctx.now();
         execution.meta.deletion_timestamp = Some(now);
-        execution.meta.generation += 1;
         execution.meta.updated_at = now;
         info!(execution = %self.key, "marked an execution for deletion");
         ctx.txn().update_execution(execution.clone()).await;
@@ -261,7 +259,6 @@ impl Task for CancelExecution {
         }
         let now = ctx.now();
         execution.spec.stop = Some(StopCause::Cancel);
-        execution.meta.generation += 1;
         execution.meta.updated_at = now;
         info!(execution = %self.key, "asked an execution to cancel");
         ctx.txn().update_execution(execution.clone()).await;
@@ -383,7 +380,6 @@ impl ExecutionReconciler {
     ) -> Result<(), ExecutionError> {
         if fiber.spec.stop.is_none() {
             fiber.spec.stop = Some(cause.clone());
-            fiber.meta.generation += 1;
             fiber.meta.updated_at = ctx.now();
             info!(execution = %self.key, ?cause, "asked the root fiber to stop");
             ctx.txn().update_fiber(fiber).await;
@@ -395,7 +391,6 @@ impl ExecutionReconciler {
         if !execution.status.state.is_terminal() && execution.status.state != stopping {
             info!(execution = %self.key, ?stopping, "an execution is stopping");
             execution.status.state = stopping;
-            execution.meta.generation += 1;
             execution.meta.updated_at = ctx.now();
             ctx.txn().update_execution(execution).await;
         }
@@ -416,7 +411,6 @@ impl ExecutionReconciler {
         }
         info!(execution = %self.key, ?state, "an execution reached its outcome");
         execution.status.state = state;
-        execution.meta.generation += 1;
         execution.meta.updated_at = ctx.now();
         ctx.txn().update_execution(execution).await;
         Ok(())
@@ -446,7 +440,6 @@ impl ExecutionReconciler {
         }
         let now = ctx.now();
         fiber.meta.deletion_timestamp = Some(now);
-        fiber.meta.generation += 1;
         fiber.meta.updated_at = now;
         info!(execution = %self.key, "marked the root fiber for deletion");
         ctx.txn().update_fiber(fiber).await;
@@ -857,7 +850,6 @@ mod tests {
                 output: json!({"total": 3}),
             })
         );
-        assert_eq!(execution.meta.generation, 2, "the outcome moved it once");
     }
 
     /// A frame that ended as a failure completes the run as that failure: the error and cause the frame
@@ -979,12 +971,10 @@ mod tests {
             Some(StopCause::Cancel),
             "the frame is told to stop"
         );
-        assert_eq!(fiber.meta.generation, 2, "the flag moved it once");
         let Object::Execution(execution) = &events[1].object else {
             panic!("the run's state follows");
         };
         assert_eq!(execution.status.state, ExecutionState::Cancelling);
-        assert_eq!(execution.meta.generation, 2, "the state moved it once");
     }
 
     /// Once the frame already carries the flag, a repeated look writes nothing: the frame's own reconcile
@@ -1119,7 +1109,6 @@ mod tests {
             fiber.meta.deletion_timestamp.is_some(),
             "the frame is now marked for deletion"
         );
-        assert_eq!(fiber.meta.generation, 2, "the mark moved it once");
     }
 
     /// A frame that is already marked holds the run back: the frame's own removal is what wakes the run to

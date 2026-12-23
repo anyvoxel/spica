@@ -57,15 +57,24 @@ async fn a_created_flow_is_readable_with_its_first_version() {
             ObjectName::new("orders").expect("the name is valid")
         )
     );
-    assert_eq!(orders.meta.generation, 1, "the first incarnation");
+    assert_eq!(
+        orders.meta.resource_version, "1",
+        "the revision names the entry that created the flow"
+    );
     assert_eq!(
         orders.status.latest_version, 1,
         "a flow always names a version"
     );
     assert_ne!(orders.meta.uid, ObjectUid::from(0u128), "a uid was minted");
+    assert!(
+        created.meta.resource_version.is_empty(),
+        "the answer precedes the applier's stamp"
+    );
+    let mut applied = created.clone();
+    applied.meta.resource_version = orders.meta.resource_version.clone();
     assert_eq!(
-        created, orders,
-        "the answer is the row the projection applied"
+        applied, orders,
+        "the answer is the row the projection applied before the revision is stamped"
     );
 
     let version = engine
@@ -150,7 +159,7 @@ async fn creating_the_same_flow_twice_keeps_the_first_incarnation() {
         again.meta.uid, created.meta.uid,
         "the repeated request left the existing incarnation alone"
     );
-    assert_eq!(again.meta.generation, created.meta.generation);
+    assert_eq!(again.meta.resource_version, created.meta.resource_version);
     assert_eq!(
         again.status.latest_version, 1,
         "a duplicated create does not publish a version"
@@ -237,7 +246,10 @@ async fn publishing_appends_a_version_and_moves_the_pointer() {
         third_publish.spec.version, 3,
         "each publish answers its own version"
     );
-    assert_eq!(flow.meta.generation, 3, "two publishes, two updates");
+    assert_eq!(
+        flow.meta.resource_version, "6",
+        "the revision names the entry that last updated the flow"
+    );
     assert_eq!(flow.status.latest_version, 3);
 
     let second = engine
@@ -245,9 +257,16 @@ async fn publishing_appends_a_version_and_moves_the_pointer() {
         .await
         .expect("the read succeeds")
         .expect("v2 was published");
+    assert!(
+        second_publish.meta.resource_version.is_empty(),
+        "the answer precedes the applier's stamp"
+    );
+    let mut applied = second_publish.clone();
+    applied.meta.resource_version = second.meta.resource_version.clone();
+    assert_eq!(second.meta.resource_version, "3");
     assert_eq!(
-        second_publish, second,
-        "the answer is the version row the projection applied"
+        applied, second,
+        "the answer is the version row the projection applied before the revision is stamped"
     );
     assert_eq!(second.spec.definition, SECOND);
     assert_eq!(second.meta.name.as_str(), "orders.v2");

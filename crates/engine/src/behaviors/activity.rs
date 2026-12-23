@@ -69,8 +69,7 @@ impl TaskDispatcher for ActivityTaskDispatcher {
             | Request::ClaimJob { .. }
             | Request::CompleteJob { .. }
             | Request::FailJob { .. }
-            | Request::WakeJob { .. }
-            | Request::DeleteObject { .. } => false,
+            | Request::WakeJob { .. } => false,
         }
     }
 }
@@ -152,9 +151,9 @@ impl Task for ActivityReconciler {
 
 impl ActivityReconciler {
     // TODO：这里混合了太多东西，应该是每个不同的 State 的 Activity 的实现不同
-    /// Converge a marked step towards deletion: mark every frame it owns and ask every job it owns to be
-    /// removed, then remove the step itself once none are left. A child's own reconcile removes it, and its
-    /// removal wakes this step to look again.
+    /// Converge a marked step towards deletion: mark every frame and job it owns, then remove the step
+    /// itself once none are left. A child's own reconcile removes it, and its removal wakes this step to look
+    /// again.
     async fn reconcile_deletion(
         &self,
         ctx: &mut ReconcileCtx<'_>,
@@ -174,18 +173,19 @@ impl ActivityReconciler {
                 continue;
             }
             child.meta.deletion_timestamp = Some(now);
-            child.meta.generation += 1;
             child.meta.updated_at = now;
             info!(activity = %self.key, fiber = %child.meta.key(), "marked an owned frame for deletion");
             ctx.txn().update_fiber(child).await;
         }
-        // A job is a leaf, so it removes itself in one entry rather than waiting on a mark of its own; asking
-        // again on the next look is how this step learns the removal has not landed yet.
-        for job in jobs {
-            info!(activity = %self.key, job = %job.meta.key(), "asked a job to be removed");
-            ctx.send_request(Request::DeleteObject {
-                key: job.meta.key(),
-            });
+        for mut job in jobs {
+            if job.meta.deletion_timestamp.is_some() {
+                debug!(activity = %self.key, job = %job.meta.key(), "waiting for a marked job to be removed");
+                continue;
+            }
+            job.meta.deletion_timestamp = Some(now);
+            job.meta.updated_at = now;
+            info!(activity = %self.key, job = %job.meta.key(), "marked an owned job for deletion");
+            ctx.txn().update_job(job).await;
         }
         Ok(())
     }
@@ -238,7 +238,6 @@ async fn reconcile_stop(
             continue;
         }
         child.spec.stop = Some(cause.clone());
-        child.meta.generation += 1;
         child.meta.updated_at = now;
         info!(activity = %activity.meta.key(), fiber = %child.meta.key(), "asked an item frame to stop");
         ctx.txn().update_fiber(child).await;
@@ -759,7 +758,6 @@ mod tests {
         assert_eq!(completed(activity).0, &json!({"total": 3}));
         assert_eq!(completed(activity).1, &Continuation::End(Ending::Succeed));
         assert!(completed(activity).2.is_none());
-        assert_eq!(activity.meta.generation, 2, "the completion moved it once");
     }
 
     /// A Pass without an `Output` hands its input on unchanged, which is what makes a run end with the
@@ -798,7 +796,6 @@ mod tests {
         };
         assert_eq!(activity.status.state, ActivityState::Running);
         assert_eq!(activity.status.wait_until, Some(110));
-        assert_eq!(activity.meta.generation, 2, "the wait moved it once");
         assert_eq!(activity.meta.updated_at, 100);
     }
 
@@ -1458,7 +1455,6 @@ mod tests {
             panic!("the entry carries the Activity");
         };
         assert_eq!(activity.status.state, ActivityState::Cancelling);
-        assert_eq!(activity.meta.generation, 2, "the stop moved it once");
     }
 
     /// With nothing outside the reconcile to wait for, the next look records the end — the step a longer
@@ -1480,7 +1476,6 @@ mod tests {
             panic!("the entry carries the Activity");
         };
         assert_eq!(activity.status.state, ActivityState::Cancelled);
-        assert_eq!(activity.meta.generation, 2, "the end moved it once");
     }
 
     /// A stop the engine decided enters `Terminating` carrying its cause and then settles `Terminated` with
@@ -1870,7 +1865,6 @@ mod tests {
             panic!("the entry carries the Fiber");
         };
         assert!(marked.meta.deletion_timestamp.is_some());
-        assert_eq!(marked.meta.generation, 2, "the mark moved it once");
     }
 
     /// A marked Map with no item frames left removes itself.
@@ -2433,30 +2427,29 @@ mod tests {
         assert_eq!(activity.status.state, ActivityState::Cancelling);
     }
 
-    /// A marked Task waits for the Job it created to be removed before removing itself.
+    /// A marked Task marks the Job it created for deletion and stays until the Job is removed.
     #[tokio::test]
-    async fn a_marked_task_asks_its_job_to_be_removed() {
+    async fn a_marked_task_marks_its_job_for_deletion() {
         let version = version("orders", TASK_END);
         let (run, frame, mut activity) = started(&version, json!({}), "Work");
         activity.meta.deletion_timestamp = Some(100);
         let job = job(&activity, 6, JobState::Pending);
-        let (mut deps, _clock) =
+        let (deps, _clock) =
             seeded_with_jobs_at(&version, &run, &frame, &activity, vec![job.clone()], 100).await;
-        let (sender, mut requests) = mpsc::unbounded_channel();
-        deps.request_sender = Some(sender);
 
-        let (batch, side_effects) =
-            stage_with_effects(&reconcile(activity.meta.key()), &deps).await;
-        side_effects.flush();
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
 
-        assert!(
-            batch.events().is_empty(),
-            "the step stays until its job is gone"
-        );
-        let request = requests.try_recv().expect("the job is asked to leave");
-        assert!(
-            matches!(request, Request::DeleteObject { key } if key == job.meta.key()),
-            "the request names the job"
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "the step stays until its job is gone");
+        let Object::Job(marked) = &events[0].object else {
+            panic!("the entry carries the Job");
+        };
+        assert_eq!(events[0].kind, ChangeKind::Modified);
+        assert_eq!(marked.meta.key(), job.meta.key());
+        assert_eq!(
+            marked.meta.deletion_timestamp,
+            Some(100),
+            "the job is marked for its own reconciler to remove"
         );
     }
 }

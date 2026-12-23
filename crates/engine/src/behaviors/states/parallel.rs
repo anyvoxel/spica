@@ -130,7 +130,6 @@ impl ParallelStateReconciler {
             }
             let mut child = child.clone();
             child.spec.stop = Some(StopCause::Cancel);
-            child.meta.generation += 1;
             child.meta.updated_at = now;
             debug!(activity = %activity.meta.key(), fiber = %child.meta.key(), "cancelling a branch frame of a failed parallel");
             ctx.txn().update_fiber(child).await;

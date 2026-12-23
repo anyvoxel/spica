@@ -51,6 +51,9 @@ impl<T> Reply<T> {
         )
     }
 
+    // TODO: accepted replies carry the writer-built row, so `resource_version` is still empty even
+    // though projection and watchers receive the LSN stamped by the applier. Thread the appended
+    // entry's LSN into replies so callers read the same revision the write produced.
     /// Tell the caller the write it asked for is durable, handing back the row it left. Only the commit
     /// boundary calls this, because only it knows the append got through.
     pub(crate) fn accept(&self, value: T) {

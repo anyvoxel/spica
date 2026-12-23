@@ -132,7 +132,6 @@ impl Activity {
     pub fn enter_waiting(&mut self, until: i64, now: i64) {
         self.status.state = ActivityState::Running;
         self.status.wait_until = Some(until);
-        self.meta.generation += 1;
         self.meta.updated_at = now;
     }
 
@@ -174,12 +173,10 @@ impl Activity {
         );
     }
 
-    /// The one place a state moves: generation and updated_at travel with the status, so no reader is left
-    /// seeing a changed state on a revision that did not move.
+    /// The one place a state moves, so a caller cannot change the state without moving updated_at with it.
     fn enter(&mut self, state: ActivityState, now: i64) {
         self.status.state = state;
         self.status.wait_until = None;
-        self.meta.generation += 1;
         self.meta.updated_at = now;
     }
 }
@@ -330,10 +327,9 @@ mod tests {
         assert!(spec.stop.is_none());
     }
 
-    /// A completion carries what the state produced, what it assigned, and what follows it, and the write
-    /// moves the revision so an observer can tell its view is behind.
+    /// A completion carries what the state produced, what it assigned, and what follows it.
     #[test]
-    fn entering_completed_records_the_outcome_and_moves_the_generation() {
+    fn entering_completed_records_the_outcome_and_its_time() {
         let mut activity = running_activity();
         let mut assigned = Map::new();
         assigned.insert("memo".to_string(), json!("a-memo"));
@@ -353,21 +349,18 @@ mod tests {
                 assigned: Some(assigned),
             }
         );
-        assert_eq!(activity.meta.generation, 2);
         assert_eq!(activity.meta.updated_at, 200);
     }
 
-    /// A waiting Activity stays running with the instant it can continue, and the write that put it
-    /// there moves the revision so an observer can tell its view is behind.
+    /// A waiting Activity stays running with the instant it can continue.
     #[test]
-    fn entering_waiting_records_the_deadline_and_moves_the_generation() {
+    fn entering_waiting_records_the_deadline_and_its_time() {
         let mut activity = running_activity();
 
         activity.enter_waiting(250, 200);
 
         assert_eq!(activity.status.state, ActivityState::Running);
         assert_eq!(activity.status.wait_until, Some(250));
-        assert_eq!(activity.meta.generation, 2);
         assert_eq!(activity.meta.updated_at, 200);
     }
 
@@ -408,7 +401,6 @@ mod tests {
         );
 
         assert_eq!(activity.status.wait_until, None);
-        assert_eq!(activity.meta.generation, 3);
         assert_eq!(activity.meta.updated_at, 300);
     }
 
@@ -445,7 +437,6 @@ mod tests {
                 assigned: None,
             }
         );
-        assert_eq!(activity.meta.generation, 3);
         assert_eq!(activity.meta.updated_at, 200);
     }
 
@@ -459,7 +450,6 @@ mod tests {
 
         activity.enter_cancelled(300);
         assert_eq!(activity.status.state, ActivityState::Cancelled);
-        assert_eq!(activity.meta.generation, 3);
         assert_eq!(activity.meta.updated_at, 300);
     }
 
