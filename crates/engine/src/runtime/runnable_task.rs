@@ -56,7 +56,16 @@ pub(crate) fn bind<L: LogStream + ?Sized + 'static>(
     RunnableTask {
         key,
         run: Box::pin(async move {
-            let mut ctx = ReconcileCtx::new(&deps);
+            let mut ctx = match ReconcileCtx::new(&deps) {
+                Ok(ctx) => ctx,
+                Err(error) => {
+                    error!(key = %held, %error, "opening a reconcile session failed");
+                    if let Some(scheduler) = scheduler.upgrade() {
+                        scheduler.release(&held);
+                    }
+                    return;
+                }
+            };
             if let Err(error) = task.reconcile(&mut ctx).await {
                 // Not fatal, and not a lost cause either: the change that raised this task is still on the
                 // log, so the next change to the object raises it again. The object goes back rather than
@@ -158,7 +167,7 @@ mod tests {
             &self.key
         }
 
-        async fn reconcile(&self, ctx: &mut ReconcileCtx) -> Result<(), ExecutionError> {
+        async fn reconcile(&self, ctx: &mut ReconcileCtx<'_>) -> Result<(), ExecutionError> {
             ctx.txn().update_flow(self.flow.clone()).await;
             Ok(())
         }
@@ -173,7 +182,7 @@ mod tests {
             &self.0
         }
 
-        async fn reconcile(&self, _ctx: &mut ReconcileCtx) -> Result<(), ExecutionError> {
+        async fn reconcile(&self, _ctx: &mut ReconcileCtx<'_>) -> Result<(), ExecutionError> {
             Err(ExecutionError::Storage(
                 "the projection is gone".to_string(),
             ))
@@ -202,7 +211,7 @@ mod tests {
             &self.key
         }
 
-        async fn reconcile(&self, ctx: &mut ReconcileCtx) -> Result<(), ExecutionError> {
+        async fn reconcile(&self, ctx: &mut ReconcileCtx<'_>) -> Result<(), ExecutionError> {
             let reply = self.reply.clone();
             match self.answer {
                 Answer::Accept => {
@@ -231,7 +240,8 @@ mod tests {
     /// The seams a test runs on, holding the rows it starts from.
     async fn seams(flows: Vec<Flow>) -> TestSeams {
         let seams = TestSeams::open();
-        let mut txn = crate::testing::txn(&seams.storage());
+        let storage = seams.storage();
+        let mut txn = crate::testing::txn(&storage);
         for flow in flows {
             txn.create_flow(flow);
         }

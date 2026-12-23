@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use spica_protocol::{Batch, ObjectKey, ObjectUid};
+use spica_protocol::{Batch, ExecutionError, ObjectKey, ObjectUid};
 use spica_timer::Timer;
 use tokio::sync::mpsc;
 
@@ -20,8 +20,8 @@ use crate::runtime::txn::Txn;
 /// The transaction is handed out rather than mirrored: a new staged operation is a method on [`Txn`], not
 /// another forwarding method here. The executor takes the batch out at the end, so the projection is
 /// written by folding the entry back out of the log, never by the code that decided the change.
-pub struct ReconcileCtx {
-    txn: Txn,
+pub struct ReconcileCtx<'a> {
+    txn: Txn<'a>,
     clock: Arc<dyn Clock>,
     uids: Arc<dyn UidGenerator>,
     sequences: Arc<dyn NameSequenceGenerator>,
@@ -30,22 +30,22 @@ pub struct ReconcileCtx {
     side_effects: SideEffects,
 }
 
-impl ReconcileCtx {
-    pub(crate) fn new(deps: &Deps) -> Self {
-        Self {
-            txn: Txn::new(Arc::clone(&deps.storage)),
+impl<'a> ReconcileCtx<'a> {
+    pub(crate) fn new(deps: &'a Deps) -> Result<Self, ExecutionError> {
+        Ok(Self {
+            txn: Txn::new(deps.storage.as_ref())?,
             clock: Arc::clone(&deps.clock),
             uids: Arc::clone(&deps.uids),
             sequences: Arc::clone(&deps.sequences),
             timer: Arc::clone(&deps.timer),
             request_sender: deps.request_sender.clone(),
             side_effects: SideEffects::default(),
-        }
+        })
     }
 
     /// The transaction this reconcile stages into and reads back from: what is committed, with this
     /// reconcile's own writes applied, so a step can be decided and built on in one pass.
-    pub fn txn(&mut self) -> &mut Txn {
+    pub fn txn(&mut self) -> &mut Txn<'a> {
         &mut self.txn
     }
 

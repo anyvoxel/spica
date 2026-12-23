@@ -19,7 +19,7 @@ use spica_engine::{
 use spica_logstream::{LogError, LogReadStream, Lsn, LsnRange, ReadEnd, Record, TailState};
 use spica_logstream_rocksdb::RocksDbLogStream;
 use spica_protocol::{Event, decode_event};
-use spica_storage::Mutation;
+use spica_storage::{Mutation, Session};
 use spica_storage_rocksdb::RocksDbStorage;
 
 /// The directories an engine's seams live in. RocksDB keeps its files open, so the guard owns the
@@ -415,6 +415,10 @@ impl Storage for PausingStorage {
 
     async fn last_generated_sequence(&self) -> Result<u64, ExecutionError> {
         self.inner.last_generated_sequence().await
+    }
+
+    fn begin(&self) -> Result<Box<dyn Session + '_>, ExecutionError> {
+        self.inner.begin()
     }
 
     async fn commit(

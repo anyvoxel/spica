@@ -25,7 +25,7 @@ pub(crate) struct ParallelStateReconciler;
 
 impl ParallelStateReconciler {
     pub(crate) async fn reconcile(
-        ctx: &mut ReconcileCtx,
+        ctx: &mut ReconcileCtx<'_>,
         mut activity: Activity,
         parallel: &CompiledParallelState,
         fiber: &Fiber,
@@ -117,7 +117,7 @@ impl ParallelStateReconciler {
 
     /// End the state as its branch's failure, and stop the branches still running.
     async fn fail(
-        ctx: &mut ReconcileCtx,
+        ctx: &mut ReconcileCtx<'_>,
         activity: Activity,
         children: &[Fiber],
         error: Option<String>,
@@ -142,7 +142,7 @@ impl ParallelStateReconciler {
     /// slot, so the frame runs the branch's machine like a run runs a definition and its result keeps its
     /// place.
     async fn open_branches(
-        ctx: &mut ReconcileCtx,
+        ctx: &mut ReconcileCtx<'_>,
         activity: Activity,
         parallel: &CompiledParallelState,
         fiber: &Fiber,

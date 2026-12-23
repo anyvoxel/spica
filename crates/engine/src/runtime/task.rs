@@ -19,5 +19,5 @@ pub trait Task: Send + Sync {
     ///
     /// Staging is all a task can do: it holds no log and no cursor, so the commit boundary stays with the
     /// chain, outside the code that decides where it goes.
-    async fn reconcile(&self, ctx: &mut ReconcileCtx) -> Result<(), ExecutionError>;
+    async fn reconcile(&self, ctx: &mut ReconcileCtx<'_>) -> Result<(), ExecutionError>;
 }

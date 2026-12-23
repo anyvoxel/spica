@@ -25,7 +25,7 @@ pub(crate) struct MapStateReconciler;
 
 impl MapStateReconciler {
     pub(crate) async fn reconcile(
-        ctx: &mut ReconcileCtx,
+        ctx: &mut ReconcileCtx<'_>,
         mut activity: Activity,
         map: &CompiledMapState,
         fiber: &Fiber,
@@ -118,7 +118,7 @@ impl MapStateReconciler {
     /// End the state as its item's failure, and stop the items still running: ASL fails the Map on the first
     /// failure when none is tolerated, so a sibling left running would spend work nobody will read.
     async fn fail(
-        ctx: &mut ReconcileCtx,
+        ctx: &mut ReconcileCtx<'_>,
         activity: Activity,
         children: &[Fiber],
         error: Option<String>,
@@ -144,7 +144,7 @@ impl MapStateReconciler {
     /// none. Each frame carries its item as its input and its index as its slot, so the item runs the
     /// processor like a run runs a definition and its result keeps its place.
     async fn open_items(
-        ctx: &mut ReconcileCtx,
+        ctx: &mut ReconcileCtx<'_>,
         mut activity: Activity,
         map: &CompiledMapState,
         fiber: &Fiber,

@@ -12,7 +12,7 @@ pub(crate) struct PassStateReconciler;
 
 impl PassStateReconciler {
     pub(crate) async fn reconcile(
-        ctx: &mut ReconcileCtx,
+        ctx: &mut ReconcileCtx<'_>,
         mut activity: Activity,
         pass: &CompiledPassState,
     ) -> Result<(), ExecutionError> {

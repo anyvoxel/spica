@@ -112,7 +112,7 @@ impl Task for CreateExecution {
         &self.key
     }
 
-    async fn reconcile(&self, ctx: &mut ReconcileCtx) -> Result<(), ExecutionError> {
+    async fn reconcile(&self, ctx: &mut ReconcileCtx<'_>) -> Result<(), ExecutionError> {
         if ctx.txn().get_execution(&self.key).await?.is_some() {
             // The name is taken, and a create may not take it over: an Execution is one run, so answering
             // with someone else's would hide that this request did nothing.
@@ -187,7 +187,7 @@ impl Task for DeleteExecution {
         &self.key
     }
 
-    async fn reconcile(&self, ctx: &mut ReconcileCtx) -> Result<(), ExecutionError> {
+    async fn reconcile(&self, ctx: &mut ReconcileCtx<'_>) -> Result<(), ExecutionError> {
         let Some(mut execution) = ctx.txn().get_execution(&self.key).await? else {
             let error = ExecutionError::NotFound(self.key.to_string());
             let reply = self.reply.clone();
@@ -233,7 +233,7 @@ impl Task for CancelExecution {
         &self.key
     }
 
-    async fn reconcile(&self, ctx: &mut ReconcileCtx) -> Result<(), ExecutionError> {
+    async fn reconcile(&self, ctx: &mut ReconcileCtx<'_>) -> Result<(), ExecutionError> {
         let Some(mut execution) = ctx.txn().get_execution(&self.key).await? else {
             let error = ExecutionError::NotFound(self.key.to_string());
             let reply = self.reply.clone();
@@ -285,7 +285,7 @@ impl Task for ExecutionReconciler {
         &self.key
     }
 
-    async fn reconcile(&self, ctx: &mut ReconcileCtx) -> Result<(), ExecutionError> {
+    async fn reconcile(&self, ctx: &mut ReconcileCtx<'_>) -> Result<(), ExecutionError> {
         let Some(execution) = ctx.txn().get_execution(&self.key).await? else {
             return Ok(());
         };
@@ -328,7 +328,7 @@ impl ExecutionReconciler {
     /// every step of the definition is that frame's business.
     async fn open_root(
         &self,
-        ctx: &mut ReconcileCtx,
+        ctx: &mut ReconcileCtx<'_>,
         execution: Execution,
     ) -> Result<(), ExecutionError> {
         if let Some(cause) = execution.spec.stop.clone() {
@@ -377,7 +377,7 @@ impl ExecutionReconciler {
     /// again (the frame's own cause makes that a no-op) and enters the stopping state.
     async fn ask_fiber_to_stop(
         &self,
-        ctx: &mut ReconcileCtx,
+        ctx: &mut ReconcileCtx<'_>,
         mut execution: Execution,
         mut fiber: Fiber,
         cause: StopCause,
@@ -408,7 +408,7 @@ impl ExecutionReconciler {
     /// apply, a restart — from appending a second completion.
     async fn converge(
         &self,
-        ctx: &mut ReconcileCtx,
+        ctx: &mut ReconcileCtx<'_>,
         mut execution: Execution,
         state: ExecutionState,
     ) -> Result<(), ExecutionError> {
@@ -431,7 +431,7 @@ impl ExecutionReconciler {
     /// so a crash on either side is settled by the replay raising that half again.
     async fn reconcile_deletion(
         &self,
-        ctx: &mut ReconcileCtx,
+        ctx: &mut ReconcileCtx<'_>,
         execution: Execution,
         fiber: Option<Fiber>,
     ) -> Result<(), ExecutionError> {
@@ -475,7 +475,8 @@ mod tests {
         fibers: Vec<Fiber>,
     ) -> TestSeams {
         let deps = TestSeams::open();
-        let mut txn = crate::testing::txn(&deps.storage());
+        let storage = deps.storage();
+        let mut txn = crate::testing::txn(&storage);
         for flow in flows {
             txn.create_flow(flow);
         }

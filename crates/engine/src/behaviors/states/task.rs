@@ -30,7 +30,7 @@ enum DeadlineError {
 
 impl TaskStateReconciler {
     pub(crate) async fn reconcile(
-        ctx: &mut ReconcileCtx,
+        ctx: &mut ReconcileCtx<'_>,
         activity: Activity,
         task: &CompiledTaskState,
         execution: &ObjectName,
@@ -58,7 +58,7 @@ impl TaskStateReconciler {
     /// Freeze the state's request into a Job and let a worker find it. The step records its timeout beside
     /// the job, so a job a worker never claims still ends the step.
     async fn create(
-        ctx: &mut ReconcileCtx,
+        ctx: &mut ReconcileCtx<'_>,
         mut activity: Activity,
         task: &CompiledTaskState,
         execution: &ObjectName,
@@ -122,7 +122,7 @@ impl TaskStateReconciler {
     /// Read the job's outcome and act on it. A job still waiting or running keeps the step waiting, unless
     /// the step's deadline has passed; a settled one ends the step.
     async fn advance(
-        ctx: &mut ReconcileCtx,
+        ctx: &mut ReconcileCtx<'_>,
         activity: Activity,
         task: &CompiledTaskState,
         job: Job,
@@ -172,7 +172,7 @@ impl TaskStateReconciler {
     /// End the step as `States.Timeout` and ask for the job to stop: a worker may still be running it, and
     /// the job must not stay claimed by a step that is gone.
     async fn time_out(
-        ctx: &mut ReconcileCtx,
+        ctx: &mut ReconcileCtx<'_>,
         activity: Activity,
         job: Job,
         deadline: i64,
@@ -206,7 +206,7 @@ impl TaskStateReconciler {
     /// The state's data boundary: `Output` and `Assign` read the job's result as `$states.result`, and a
     /// state without an `Output` hands the result on.
     async fn complete(
-        ctx: &mut ReconcileCtx,
+        ctx: &mut ReconcileCtx<'_>,
         mut activity: Activity,
         task: &CompiledTaskState,
         result: &Value,

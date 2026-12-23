@@ -20,7 +20,7 @@ pub(crate) async fn apply_events(
     cursor: u64,
 ) -> Result<(), ExecutionError> {
     let mut sequence = storage.last_generated_sequence().await?;
-    let mut txn = Txn::new(Arc::clone(storage));
+    let mut txn = Txn::new(storage.as_ref())?;
     for event in events {
         txn.stage_event(event).await;
     }

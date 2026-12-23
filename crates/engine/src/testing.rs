@@ -135,7 +135,7 @@ impl Task for NoopTask {
         &self.key
     }
 
-    async fn reconcile(&self, _ctx: &mut ReconcileCtx) -> Result<(), ExecutionError> {
+    async fn reconcile(&self, _ctx: &mut ReconcileCtx<'_>) -> Result<(), ExecutionError> {
         Ok(())
     }
 }
@@ -173,8 +173,8 @@ impl Clock for FixedClock {
     }
 }
 
-pub(crate) fn txn(storage: &Arc<dyn Storage>) -> Txn {
-    Txn::new(Arc::clone(storage))
+pub(crate) fn txn(storage: &Arc<dyn Storage>) -> Txn<'_> {
+    Txn::new(storage.as_ref()).expect("the session opens")
 }
 
 pub(crate) async fn apply_events(storage: &Arc<dyn Storage>, events: &[Event]) {
@@ -184,7 +184,7 @@ pub(crate) async fn apply_events(storage: &Arc<dyn Storage>, events: &[Event]) {
 }
 
 pub(crate) async fn stage_with_effects(task: &dyn Task, deps: &Deps) -> (Batch, SideEffects) {
-    let mut ctx = ReconcileCtx::new(deps);
+    let mut ctx = ReconcileCtx::new(deps).expect("the session opens");
     task.reconcile(&mut ctx)
         .await
         .expect("the reconcile succeeds");

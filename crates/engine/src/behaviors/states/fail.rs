@@ -13,7 +13,7 @@ pub(crate) struct FailStateReconciler;
 
 impl FailStateReconciler {
     pub(crate) async fn reconcile(
-        ctx: &mut ReconcileCtx,
+        ctx: &mut ReconcileCtx<'_>,
         activity: Activity,
         fail: &CompiledFailState,
     ) -> Result<(), ExecutionError> {

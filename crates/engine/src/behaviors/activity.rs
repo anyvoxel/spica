@@ -92,7 +92,7 @@ impl Task for ActivityReconciler {
         &self.key
     }
 
-    async fn reconcile(&self, ctx: &mut ReconcileCtx) -> Result<(), ExecutionError> {
+    async fn reconcile(&self, ctx: &mut ReconcileCtx<'_>) -> Result<(), ExecutionError> {
         let Some(activity) = ctx.txn().get_activity(&self.key).await? else {
             return Ok(());
         };
@@ -158,7 +158,7 @@ impl ActivityReconciler {
     /// removal wakes this step to look again.
     async fn reconcile_deletion(
         &self,
-        ctx: &mut ReconcileCtx,
+        ctx: &mut ReconcileCtx<'_>,
         activity: Activity,
     ) -> Result<(), ExecutionError> {
         let children = owned_fibers(ctx, &activity).await?;
@@ -219,7 +219,7 @@ fn stop_cause(activity: &Activity) -> Option<StopCause> {
 /// frame's `spec`, and asks a job's own reconciler to stop it with `StopObject` — the job's key is the only
 /// place its row is written. The child's reconcile settles it, and the child's change wakes this task.
 async fn reconcile_stop(
-    ctx: &mut ReconcileCtx,
+    ctx: &mut ReconcileCtx<'_>,
     mut activity: Activity,
     cause: StopCause,
 ) -> Result<(), ExecutionError> {
@@ -293,7 +293,7 @@ async fn reconcile_stop(
 /// stop it implies is carried out by the next look, which stops every child still moving and settles once
 /// none is.
 pub(super) async fn terminate_activity(
-    ctx: &mut ReconcileCtx,
+    ctx: &mut ReconcileCtx<'_>,
     mut activity: Activity,
     termination: Termination,
 ) -> Result<(), ExecutionError> {
@@ -319,7 +319,7 @@ pub(super) async fn terminate_activity(
 /// Every frame this step opened for its items, addressed by the step's own reference so a recreated step's
 /// children are not taken for this one's.
 pub(super) async fn owned_fibers(
-    ctx: &mut ReconcileCtx,
+    ctx: &mut ReconcileCtx<'_>,
     activity: &Activity,
 ) -> Result<Vec<Fiber>, ExecutionError> {
     let owner = activity.meta.reference();
@@ -337,7 +337,7 @@ pub(super) async fn owned_fibers(
 /// Every Job this step created, addressed by the step's own reference so a recreated step's jobs are not
 /// taken for this one's.
 pub(super) async fn owned_jobs(
-    ctx: &mut ReconcileCtx,
+    ctx: &mut ReconcileCtx<'_>,
     activity: &Activity,
 ) -> Result<Vec<Job>, ExecutionError> {
     let owner = activity.meta.reference();
@@ -616,7 +616,8 @@ mod tests {
         children: Vec<Fiber>,
     ) -> TestSeams {
         let deps = TestSeams::open();
-        let mut txn = crate::testing::txn(&deps.storage());
+        let storage = deps.storage();
+        let mut txn = crate::testing::txn(&storage);
         txn.create_flow_version(version.clone());
         txn.create_execution(execution.clone());
         txn.create_fiber(frame.clone());
@@ -677,7 +678,8 @@ mod tests {
         jobs: Vec<Job>,
     ) -> TestSeams {
         let deps = TestSeams::open();
-        let mut txn = crate::testing::txn(&deps.storage());
+        let storage = deps.storage();
+        let mut txn = crate::testing::txn(&storage);
         txn.create_flow_version(version.clone());
         txn.create_execution(execution.clone());
         txn.create_fiber(frame.clone());

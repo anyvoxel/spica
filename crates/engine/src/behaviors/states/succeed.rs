@@ -12,7 +12,7 @@ pub(crate) struct SucceedStateReconciler;
 
 impl SucceedStateReconciler {
     pub(crate) async fn reconcile(
-        ctx: &mut ReconcileCtx,
+        ctx: &mut ReconcileCtx<'_>,
         mut activity: Activity,
         succeed: &CompiledSucceedState,
     ) -> Result<(), ExecutionError> {
