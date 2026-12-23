@@ -9,7 +9,7 @@ use spica_protocol::{
     Activity, Execution, Fiber, Flow, FlowVersion, GeneratedSuffix, Job, JobState, ObjectKey,
     ObjectKind, ObjectName, PlainName,
 };
-use spica_storage::Storage;
+use spica_storage::{ActivityFilter, Storage};
 
 use crate::behaviors::activity::ActivityTaskDispatcher;
 use crate::behaviors::execution::ExecutionTaskDispatcher;
@@ -272,7 +272,7 @@ impl Engine {
         };
         let activities = self
             .storage
-            .list_activities()
+            .list_activities(ActivityFilter::all())
             .await?
             .into_iter()
             .filter(|activity| {

@@ -3,7 +3,7 @@ use spica_protocol::{
     Activity, Batch, ChangeKind, Event, Execution, ExecutionError, Fiber, Flow, FlowVersion, Job,
     Object, ObjectKey,
 };
-use spica_storage::{Mutation, ReadSet, Session, Storage, WriteSet};
+use spica_storage::{ActivityFilter, Mutation, ReadSet, Session, Storage, WriteSet};
 use std::sync::Arc;
 
 use crate::runtime::committer::{ActiveTransaction, Committer};
@@ -200,8 +200,11 @@ impl<'a> Txn<'a> {
         self.session.list_jobs().await
     }
 
-    pub async fn list_activities(&mut self) -> Result<Vec<Activity>, ExecutionError> {
-        self.session.list_activities().await
+    pub async fn list_activities(
+        &mut self,
+        filter: ActivityFilter,
+    ) -> Result<Vec<Activity>, ExecutionError> {
+        self.session.list_activities(filter).await
     }
 
     pub async fn list_fibers(&mut self) -> Result<Vec<Fiber>, ExecutionError> {

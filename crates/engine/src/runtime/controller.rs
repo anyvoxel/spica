@@ -7,6 +7,7 @@ use tracing::info;
 
 use spica_logstream::LogStream;
 use spica_protocol::{Batch, Event, GeneratedSuffix};
+use spica_storage::ActivityFilter;
 
 use crate::error::ExecutionError;
 use crate::request::Request;
@@ -60,7 +61,11 @@ impl<L: LogStream + ?Sized + 'static> Controller<L> {
         let versions = self.deps.storage.list_flow_versions().await?;
         let executions = self.deps.storage.list_executions().await?;
         let fibers = self.deps.storage.list_fibers().await?;
-        let activities = self.deps.storage.list_activities().await?;
+        let activities = self
+            .deps
+            .storage
+            .list_activities(ActivityFilter::all())
+            .await?;
         let jobs = self.deps.storage.list_jobs().await?;
         // The generator must not mint a sequence suffix the log already used, and it has to be raised before
         // any worker runs — the synthetic round below is what starts them looking, and replay has already

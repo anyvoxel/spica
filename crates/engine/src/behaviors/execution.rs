@@ -378,7 +378,7 @@ impl ExecutionReconciler {
         mut fiber: Fiber,
         cause: StopCause,
     ) -> Result<(), ExecutionError> {
-        if fiber.spec.stop.is_none() {
+        if fiber.spec.stop.as_ref() != Some(&cause) {
             fiber.spec.stop = Some(cause.clone());
             fiber.meta.updated_at = ctx.now();
             info!(execution = %self.key, ?cause, "asked the root fiber to stop");
@@ -941,17 +941,21 @@ mod tests {
     }
 
     /// The caller's stop reaches the frame first, and the run records that the stop is under way — the frame
-    /// is the one that asks the running step to stop.
+    /// is the one that asks the running step to stop. The caller's cause wins over one the frame chose.
     #[tokio::test]
     async fn cancelling_asks_the_fiber_to_stop_and_enters_cancelling() {
         let version = version("orders", 1, 100);
         let mut run = execution("run-1", &version, json!({}), 100);
         run.spec.stop = Some(StopCause::Cancel);
+        let mut frame = fiber(&run);
+        frame.spec.stop = Some(StopCause::Terminate(Termination::inconsistent(
+            "the state is a Task",
+        )));
         let deps = seeded(
             vec![flow("orders", 100)],
             vec![version],
-            vec![run.clone()],
-            vec![fiber(&run)],
+            vec![run],
+            vec![frame],
         )
         .await;
 

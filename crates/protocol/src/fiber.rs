@@ -87,8 +87,9 @@ pub struct FiberSpec {
     /// leaves this unset and starts at the compiled machine's `start_at`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_at: Option<StatePath>,
-    /// The stop the owning run or frame asked for. The flag is recorded by the owner; the frame's own
-    /// reconcile carries it out.
+    /// The stop this frame is under: the owning run or frame asked for it, or a look of the frame itself
+    /// decided to terminate. An owner's request overwrites a self-issued cause; the frame's own reconcile
+    /// carries it out.
     pub stop: Option<StopCause>,
 }
 

@@ -1,14 +1,14 @@
 //! Resolving the compiled definition a frame runs.
 
 use spica_asl::CompiledStateMachine;
-use spica_protocol::{Execution, ExecutionKind, Fiber, FiberOwner, ObjectKey, ObjectRef};
+use spica_protocol::{Execution, Fiber, ObjectKey};
 
 use crate::error::ExecutionError;
 use crate::runtime::ReconcileCtx;
 
 /// Why a frame's machine could not be produced.
 pub(crate) enum MachineError {
-    /// The chain no longer matches a compiled machine: an owner is missing or recreated.
+    /// The pinned execution or version is missing or recreated.
     Inconsistent(String),
     Storage(ExecutionError),
 }
@@ -19,29 +19,34 @@ impl From<ExecutionError> for MachineError {
     }
 }
 
-/// Whether the owner chain above `fiber` is still active. `Ok(false)` means an owner is stopping or
-/// being deleted, so the frame's work should stop without recording a new outcome.
-pub(crate) async fn chain_is_active(
-    ctx: &mut ReconcileCtx<'_>,
-    fiber: &Fiber,
-) -> Result<bool, MachineError> {
-    Ok(active_execution(ctx, fiber).await?.is_some())
+/// The compiled definition a frame runs and the execution whose pinned version carries it.
+pub(crate) struct ResolvedMachine {
+    pub(crate) execution: Execution,
+    pub(crate) machine: CompiledStateMachine,
 }
 
-/// The compiled machine the frame's run is pinned to, or `None` when an owner on its chain is being
-/// deleted.
+/// The compiled machine the frame's run is pinned to.
 ///
-/// The frame reads the compiled machine from the version its run pinned; walking the owning steps and
-/// frames first catches a recreated owner by uid instead of trusting a stale chain.
+/// Resolving a machine checks only the pinned identities: the execution the frame names and the version it
+/// pinned must still exist with the same uid.
 pub(crate) async fn resolve_machine(
     ctx: &mut ReconcileCtx<'_>,
     fiber: &Fiber,
-) -> Result<Option<CompiledStateMachine>, MachineError> {
-    let Some(execution) = active_execution(ctx, fiber).await? else {
-        return Ok(None);
+) -> Result<ResolvedMachine, MachineError> {
+    let execution_ref = &fiber.spec.execution;
+    let execution_key = ObjectKey::from(execution_ref);
+    let Some(execution) = ctx.txn().get_execution(&execution_key).await? else {
+        return Err(MachineError::Inconsistent(format!(
+            "the run {execution_key} no longer exists"
+        )));
     };
-    let flow_version = &execution.spec.flow_version;
-    let version_key = ObjectKey::from(flow_version);
+    if execution.meta.uid != execution_ref.uid() {
+        return Err(MachineError::Inconsistent(format!(
+            "the run {execution_key} was recreated after this frame was opened"
+        )));
+    }
+    let flow_version = execution.spec.flow_version.clone();
+    let version_key = ObjectKey::from(&flow_version);
     let Some(version) = ctx.txn().get_flow_version(&version_key).await? else {
         return Err(MachineError::Inconsistent(format!(
             "the pinned version {version_key} no longer exists"
@@ -52,75 +57,8 @@ pub(crate) async fn resolve_machine(
             "the pinned version {version_key} was recreated after this run was pinned to it"
         )));
     }
-    Ok(Some(version.spec.compiled))
-}
-
-/// Walk the frame's owner chain to its execution, validating every link by uid and checking that no owner
-/// is being deleted. Returns the execution when the chain is intact.
-async fn active_execution(
-    ctx: &mut ReconcileCtx<'_>,
-    fiber: &Fiber,
-) -> Result<Option<Execution>, MachineError> {
-    let mut frame = fiber.clone();
-    loop {
-        if frame.meta.deletion_timestamp.is_some() || frame.spec.stop.is_some() {
-            return Ok(None);
-        }
-        match frame.meta.owner.clone() {
-            FiberOwner::Execution(owner) => return active_execution_by_ref(ctx, &owner).await,
-            FiberOwner::Activity(owner) => {
-                let activity_key = ObjectKey::from(&owner);
-                let Some(activity) = ctx.txn().get_activity(&activity_key).await? else {
-                    return Err(MachineError::Inconsistent(format!(
-                        "the step {activity_key} that opened this frame no longer exists"
-                    )));
-                };
-                if activity.meta.uid != owner.uid() {
-                    return Err(MachineError::Inconsistent(format!(
-                        "the step {activity_key} was recreated after this frame was opened"
-                    )));
-                }
-                if activity.meta.deletion_timestamp.is_some() || activity.spec.stop.is_some() {
-                    return Ok(None);
-                }
-                let parent = activity.meta.owner.clone();
-                let parent_key = ObjectKey::from(&parent);
-                let Some(parent_frame) = ctx.txn().get_fiber(&parent_key).await? else {
-                    return Err(MachineError::Inconsistent(format!(
-                        "the fiber {parent_key} that opened this frame no longer exists"
-                    )));
-                };
-                if parent_frame.meta.uid != parent.uid() {
-                    return Err(MachineError::Inconsistent(format!(
-                        "the fiber {parent_key} was recreated after this frame was opened"
-                    )));
-                }
-                if parent_frame.meta.deletion_timestamp.is_some() {
-                    return Ok(None);
-                }
-                frame = parent_frame;
-            }
-        }
-    }
-}
-
-async fn active_execution_by_ref(
-    ctx: &mut ReconcileCtx<'_>,
-    owner: &ObjectRef<ExecutionKind>,
-) -> Result<Option<Execution>, MachineError> {
-    let execution_key = ObjectKey::from(owner);
-    let Some(execution) = ctx.txn().get_execution(&execution_key).await? else {
-        return Err(MachineError::Inconsistent(format!(
-            "the run {execution_key} no longer exists"
-        )));
-    };
-    if execution.meta.uid != owner.uid() {
-        return Err(MachineError::Inconsistent(format!(
-            "the run {execution_key} was recreated after this frame was opened"
-        )));
-    }
-    if execution.meta.deletion_timestamp.is_some() || execution.spec.stop.is_some() {
-        return Ok(None);
-    }
-    Ok(Some(execution))
+    Ok(ResolvedMachine {
+        execution,
+        machine: version.spec.compiled,
+    })
 }
