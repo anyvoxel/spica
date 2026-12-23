@@ -2,9 +2,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tracing::{debug, info};
 
-use spica_protocol::{
-    ChangeKind, Event, Job, JobClaim, JobState, Object, ObjectKey, ObjectKind, StopCause,
-};
+use spica_protocol::{ChangeKind, Event, Job, JobClaim, JobState, Object, ObjectKey, ObjectKind};
 
 use crate::error::ExecutionError;
 use crate::request::Request;
@@ -13,9 +11,9 @@ use crate::runtime::{Enqueuer, ReconcileCtx, Reply, Task};
 
 /// Answers the requests that run and settle Jobs, and queues the work that keeps their lease current.
 ///
-/// A Job is its own writer: `StopObject` and `DeleteObject` asked by the step that owns it are intents that
-/// this dispatcher turns into a look at the Job's key, and only that look writes the row. That is what keeps
-/// a stop, a claim and a settlement serialized by one key.
+/// Claims and settlements arrive by key, and the step that owns a Job writes its stop directly; first-
+/// committer-wins serializes those writes with claims and settlements on the Job key. `DeleteObject` is still
+/// an intent this dispatcher turns into a look at that key.
 pub struct JobTaskDispatcher;
 
 impl TaskDispatcher for JobTaskDispatcher {
@@ -31,8 +29,8 @@ impl TaskDispatcher for JobTaskDispatcher {
                     action: JobAction::Converge,
                 }));
             }
-            // A terminal job recorded its outcome; only a request can move it now. A removed one cannot be
-            // read at all.
+            // A terminal job recorded its outcome; only a delete request can remove it now. A removed one
+            // cannot be read at all.
             Object::Job(_) => {}
             // Jobs are the leaves of the object tree: nothing below them raises their work.
             Object::Flow(_)
@@ -102,15 +100,6 @@ impl TaskDispatcher for JobTaskDispatcher {
                 }));
                 true
             }
-            // The owning step never writes the Job's row: it asks for the change by key, and the look at that
-            // key is what makes the write. A target of another kind is not this dispatcher's to answer.
-            Request::StopObject { key, cause } if key.kind == ObjectKind::Job => {
-                queue.enqueue(Box::new(JobReconciler {
-                    key: key.clone(),
-                    action: JobAction::Stop(cause.clone()),
-                }));
-                true
-            }
             Request::DeleteObject { key } if key.kind == ObjectKind::Job => {
                 queue.enqueue(Box::new(JobReconciler {
                     key: key.clone(),
@@ -125,7 +114,6 @@ impl TaskDispatcher for JobTaskDispatcher {
             | Request::DeleteExecution { .. }
             | Request::CancelExecution { .. }
             | Request::WakeActivity { .. }
-            | Request::StopObject { .. }
             | Request::DeleteObject { .. } => false,
         }
     }
@@ -142,8 +130,6 @@ enum JobAction {
     // TODO：这个 Converge 看起来有点奇怪
     /// Re-read the row: release a lease that ran out, or re-arm the wake that will.
     Converge,
-    /// End the job before any worker settles it.
-    Stop(StopCause),
     /// Remove the job: it has no children, so the request and its effect are one entry.
     Delete,
     Claim {
@@ -179,7 +165,6 @@ impl Task for JobReconciler {
         };
         match &self.action {
             JobAction::Converge => Self::converge(ctx, job).await,
-            JobAction::Stop(cause) => Self::stop(ctx, job, cause.clone()).await,
             JobAction::Delete => Self::delete(ctx, job).await,
             JobAction::Claim {
                 worker,
@@ -311,27 +296,6 @@ impl JobReconciler {
         Ok(())
     }
 
-    /// End a job before a worker settles it. A job that already recorded an outcome keeps it: the stop has
-    /// nothing left to end.
-    async fn stop(
-        ctx: &mut ReconcileCtx<'_>,
-        mut job: Job,
-        cause: StopCause,
-    ) -> Result<(), ExecutionError> {
-        if job.status.state.is_terminal() {
-            debug!(job = %job.meta.key(), "a settled job keeps its outcome");
-            return Ok(());
-        }
-        info!(job = %job.meta.key(), ?cause, "a job was stopped");
-        let now = ctx.now();
-        match cause {
-            StopCause::Cancel => job.enter_cancelled(now),
-            StopCause::Terminate(termination) => job.enter_terminated(termination, now),
-        }
-        ctx.txn().update_job(job).await;
-        Ok(())
-    }
-
     /// A Job owns nothing, so its removal is one entry: there is no child to wait for.
     async fn delete(ctx: &mut ReconcileCtx<'_>, job: Job) -> Result<(), ExecutionError> {
         info!(job = %job.meta.key(), "a job was removed");
@@ -349,7 +313,7 @@ impl JobReconciler {
                 let reply = reply.clone();
                 ctx.append_side_effect(move || reply.reject(error));
             }
-            JobAction::Converge | JobAction::Stop(_) | JobAction::Delete => {}
+            JobAction::Converge | JobAction::Delete => {}
         }
     }
 }
@@ -414,7 +378,6 @@ mod tests {
     use crate::testing::{FixedClock, TestSeams, handed_out, queue, stage, stage_with_effects};
     use spica_protocol::{
         ActivityKind, Batch, JobSpec, JobStatus, ObjectMeta, ObjectName, ObjectRef, ObjectUid,
-        Termination,
     };
 
     fn job_row(state: JobState) -> Job {
@@ -712,57 +675,6 @@ mod tests {
         );
     }
 
-    /// A stop ends an open job as cancelled, and leaves a settled one exactly as it recorded it.
-    #[tokio::test]
-    async fn stop_cancels_an_open_job_and_keeps_a_settled_one() {
-        let job = job_row(running("workers-a", 130));
-        let (deps, _clock) = seeded(job.clone(), 100).await;
-        let batch = stage(&reconciler(&job, JobAction::Stop(StopCause::Cancel)), &deps).await;
-        let (_, cancelled) = written(&batch);
-        assert_eq!(cancelled.status.state, JobState::Cancelled);
-
-        let settled = job_row(JobState::Completed {
-            output: json!({"total": 3}),
-        });
-        let (deps, _clock) = seeded(settled.clone(), 100).await;
-        let (batch, side_effects) = stage_with_effects(
-            &reconciler(&settled, JobAction::Stop(StopCause::Cancel)),
-            &deps,
-        )
-        .await;
-        side_effects.flush();
-        assert!(
-            batch.events().is_empty(),
-            "a settled job keeps the outcome it already wrote"
-        );
-    }
-
-    /// Ending a run terminates its jobs with the cause the run settled on, which the owning step reads.
-    #[tokio::test]
-    async fn a_terminated_job_carries_the_termination() {
-        let job = job_row(JobState::Pending);
-        let (deps, _clock) = seeded(job.clone(), 100).await;
-
-        let batch = stage(
-            &reconciler(
-                &job,
-                JobAction::Stop(StopCause::Terminate(Termination::inconsistent(
-                    "the definition is not runnable",
-                ))),
-            ),
-            &deps,
-        )
-        .await;
-
-        let (_, terminated) = written(&batch);
-        assert_eq!(
-            terminated.status.state,
-            JobState::Terminated {
-                termination: Termination::inconsistent("the definition is not runnable")
-            }
-        );
-    }
-
     /// A job owns nothing, so its removal is one entry: no mark, no waiting for children.
     #[tokio::test]
     async fn delete_removes_the_row_in_one_entry() {
@@ -841,12 +753,11 @@ mod tests {
         assert_eq!(handed_out(&runnable_tasks), Some(key.clone()));
 
         assert!(!dispatcher.requested(
-            &Request::StopObject {
+            &Request::DeleteObject {
                 key: ObjectKey::new(
                     ObjectKind::Activity,
                     ObjectName::new("run-1").expect("a fixture name"),
                 ),
-                cause: StopCause::Cancel,
             },
             &queue,
         ));

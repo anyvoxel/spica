@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use spica_protocol::{Execution, Flow, FlowVersion, Job, ObjectKey, ObjectName, StopCause};
+use spica_protocol::{Execution, Flow, FlowVersion, Job, ObjectKey, ObjectName};
 
 use crate::error::ExecutionError;
 use crate::runtime::Reply;
@@ -101,14 +101,8 @@ pub enum Request {
     WakeJob { job: ObjectKey },
 
     // TODO：删除这个 Request
-    /// A frame or step asks for the object at `key` to stop. The intent is not durable by itself: the object's
-    /// own reconciler records the stop, so a crash before it does is replayed by the parent looking again and
-    /// asking again.
-    StopObject { key: ObjectKey, cause: StopCause },
-
-    // TODO：删除这个 Request
-    /// A parent asks for the object at `key` to be deleted. Like [`StopObject`](Request::StopObject), the
-    /// mark is written by the object's own reconciler, from an intent the parent re-derives on every look.
+    /// A parent asks for the object at `key` to be deleted. The mark is written by the object's own
+    /// reconciler, from an intent the parent re-derives on every look.
     DeleteObject { key: ObjectKey },
 }
 
@@ -125,10 +119,7 @@ impl Request {
             Self::ClaimJob { reply, .. } => reply.reject(error),
             Self::CompleteJob { reply, .. } => reply.reject(error),
             Self::FailJob { reply, .. } => reply.reject(error),
-            Self::WakeActivity { .. }
-            | Self::WakeJob { .. }
-            | Self::StopObject { .. }
-            | Self::DeleteObject { .. } => {}
+            Self::WakeActivity { .. } | Self::WakeJob { .. } | Self::DeleteObject { .. } => {}
         }
     }
 }
