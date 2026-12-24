@@ -49,7 +49,7 @@ impl TaskDispatcher for ActivityTaskDispatcher {
 
     fn requested(&self, request: &Request, queue: &Enqueuer) -> bool {
         match request {
-            Request::WakeActivity { activity } => {
+            Request::InternalWakeActivity { activity } => {
                 queue.enqueue(Box::new(ActivityReconciler {
                     key: activity.clone(),
                 }));
@@ -63,7 +63,7 @@ impl TaskDispatcher for ActivityTaskDispatcher {
             | Request::ClaimJob { .. }
             | Request::CompleteJob { .. }
             | Request::FailJob { .. }
-            | Request::WakeJob { .. } => false,
+            | Request::InternalWakeJob { .. } => false,
         }
     }
 }
@@ -850,7 +850,7 @@ mod tests {
             .expect("the timer wakes in time")
             .expect("the request channel stays open");
         assert!(
-            matches!(request, Request::WakeActivity { activity } if activity == key),
+            matches!(request, Request::InternalWakeActivity { activity } if activity == key),
             "the due wake names the waiting activity"
         );
 
@@ -2314,7 +2314,7 @@ mod tests {
             .expect("the timer wakes in time")
             .expect("the request channel stays open");
         assert!(
-            matches!(request, Request::WakeActivity { activity } if activity == key),
+            matches!(request, Request::InternalWakeActivity { activity } if activity == key),
             "the due wake names the waiting step"
         );
 

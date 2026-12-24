@@ -77,11 +77,11 @@ impl TaskDispatcher for ExecutionTaskDispatcher {
             // Another kind's request is not this dispatcher's to answer.
             Request::CreateFlow { .. }
             | Request::PublishFlowVersion { .. }
-            | Request::WakeActivity { .. }
+            | Request::InternalWakeActivity { .. }
             | Request::ClaimJob { .. }
             | Request::CompleteJob { .. }
             | Request::FailJob { .. }
-            | Request::WakeJob { .. } => false,
+            | Request::InternalWakeJob { .. } => false,
         }
     }
 }

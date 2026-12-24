@@ -49,11 +49,11 @@ impl TaskDispatcher for FlowTaskDispatcher {
             Request::CreateExecution { .. }
             | Request::DeleteExecution { .. }
             | Request::CancelExecution { .. }
-            | Request::WakeActivity { .. }
+            | Request::InternalWakeActivity { .. }
             | Request::ClaimJob { .. }
             | Request::CompleteJob { .. }
             | Request::FailJob { .. }
-            | Request::WakeJob { .. } => false,
+            | Request::InternalWakeJob { .. } => false,
         }
     }
 }
