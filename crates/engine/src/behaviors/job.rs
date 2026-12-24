@@ -24,7 +24,6 @@ impl TaskDispatcher for JobTaskDispatcher {
                 // reconciler's to read from the row, so the dispatch does not repeat its state checks.
                 queue.enqueue(Box::new(JobReconciler {
                     key: job.meta.key(),
-                    action: JobAction::Converge,
                 }));
             }
             // A removed job cannot be read.
@@ -46,13 +45,11 @@ impl TaskDispatcher for JobTaskDispatcher {
                 lease_seconds,
                 reply,
             } => {
-                queue.enqueue(Box::new(JobReconciler {
+                queue.enqueue(Box::new(ClaimJob {
                     key: job.clone(),
-                    action: JobAction::Claim {
-                        worker: worker.clone(),
-                        lease_seconds: *lease_seconds,
-                        reply: reply.clone(),
-                    },
+                    worker: worker.clone(),
+                    lease_seconds: *lease_seconds,
+                    reply: reply.clone(),
                 }));
                 true
             }
@@ -62,13 +59,11 @@ impl TaskDispatcher for JobTaskDispatcher {
                 output,
                 reply,
             } => {
-                queue.enqueue(Box::new(JobReconciler {
+                queue.enqueue(Box::new(CompleteJob {
                     key: job.clone(),
-                    action: JobAction::Complete {
-                        worker: worker.clone(),
-                        output: output.clone(),
-                        reply: reply.clone(),
-                    },
+                    worker: worker.clone(),
+                    output: output.clone(),
+                    reply: reply.clone(),
                 }));
                 true
             }
@@ -79,22 +74,17 @@ impl TaskDispatcher for JobTaskDispatcher {
                 cause,
                 reply,
             } => {
-                queue.enqueue(Box::new(JobReconciler {
+                queue.enqueue(Box::new(FailJob {
                     key: job.clone(),
-                    action: JobAction::Fail {
-                        worker: worker.clone(),
-                        error: error.clone(),
-                        cause: cause.clone(),
-                        reply: reply.clone(),
-                    },
+                    worker: worker.clone(),
+                    error: error.clone(),
+                    cause: cause.clone(),
+                    reply: reply.clone(),
                 }));
                 true
             }
-            Request::WakeJob { job } => {
-                queue.enqueue(Box::new(JobReconciler {
-                    key: job.clone(),
-                    action: JobAction::Converge,
-                }));
+            Request::InternalWakeJob { job } => {
+                queue.enqueue(Box::new(JobReconciler { key: job.clone() }));
                 true
             }
             // Another kind's request is not this dispatcher's to answer.
@@ -103,38 +93,17 @@ impl TaskDispatcher for JobTaskDispatcher {
             | Request::CreateExecution { .. }
             | Request::DeleteExecution { .. }
             | Request::CancelExecution { .. }
-            | Request::WakeActivity { .. } => false,
+            | Request::InternalWakeActivity { .. } => false,
         }
     }
 }
 
-/// One look at a Job, carrying whatever the arrival asked for. Converge is the look a change or a due lease
-/// raises; the rest are the intents that reach the Job's only writer through its key.
+/// One look at a Job: arm the wake for a claimed lease, release one that ran out, or remove a marked job.
+///
+/// Registering on every look re-arms the in-memory timer after a restart, since the claimed row is the
+/// durable record of when the release is due.
 struct JobReconciler {
     key: ObjectKey,
-    action: JobAction,
-}
-
-enum JobAction {
-    // TODO：这个 Converge 看起来有点奇怪
-    /// Re-read the row: release a lease that ran out, or re-arm the wake that will.
-    Converge,
-    Claim {
-        worker: String,
-        lease_seconds: i64,
-        reply: Reply<Job>,
-    },
-    Complete {
-        worker: String,
-        output: Value,
-        reply: Reply<Job>,
-    },
-    Fail {
-        worker: String,
-        error: String,
-        cause: Option<String>,
-        reply: Reply<Job>,
-    },
 }
 
 #[async_trait]
@@ -144,56 +113,16 @@ impl Task for JobReconciler {
     }
 
     async fn reconcile(&self, ctx: &mut ReconcileCtx<'_>) -> Result<(), ExecutionError> {
-        let Some(job) = ctx.txn().get_job(&self.key).await? else {
-            // An intent aimed at a job that is gone cannot be settled on a row that no longer exists: the
-            // caller — a worker, or a step whose job is already removed — hears that it is absent.
-            self.refuse(ctx, ExecutionError::NotFound(self.key.to_string()));
+        let Some(mut job) = ctx.txn().get_job(&self.key).await? else {
             return Ok(());
         };
         if job.meta.deletion_timestamp.is_some() {
-            if matches!(
-                &self.action,
-                JobAction::Claim { .. } | JobAction::Complete { .. } | JobAction::Fail { .. }
-            ) {
-                self.refuse(
-                    ctx,
-                    ExecutionError::InvalidRequest(format!(
-                        "the job {} is being deleted",
-                        self.key
-                    )),
-                );
-                return Ok(());
-            }
-            return Self::reconcile_deletion(ctx, job).await;
+            // A marked job owns nothing, so removing itself is the whole step; the `Deleted` event wakes
+            // the owning step to look again.
+            info!(job = %job.meta.key(), "a job was removed");
+            ctx.txn().delete_job(job).await;
+            return Ok(());
         }
-        match &self.action {
-            JobAction::Converge => Self::converge(ctx, job).await,
-            JobAction::Claim {
-                worker,
-                lease_seconds,
-                reply,
-            } => Self::claim(ctx, job, worker, *lease_seconds, reply).await,
-            JobAction::Complete {
-                worker,
-                output,
-                reply,
-            } => Self::complete(ctx, job, worker, output.clone(), reply).await,
-            JobAction::Fail {
-                worker,
-                error,
-                cause,
-                reply,
-            } => Self::fail(ctx, job, worker, error.clone(), cause.clone(), reply).await,
-        }
-    }
-}
-
-impl JobReconciler {
-    /// A claimed job whose lease is still running hands its deadline to the timer, so the release happens
-    /// even if no worker ever reports back; one whose lease ran out becomes claimable again. Registering on
-    /// every look re-arms the in-memory timer after a restart, since the claimed row is the durable record of
-    /// when the release is due.
-    async fn converge(ctx: &mut ReconcileCtx<'_>, mut job: Job) -> Result<(), ExecutionError> {
         let JobState::Running { claim } = &job.status.state else {
             // A pending job waits for a worker to claim it; a terminal one recorded its outcome.
             return Ok(());
@@ -209,16 +138,40 @@ impl JobReconciler {
         ctx.txn().update_job(job).await;
         Ok(())
     }
+}
 
-    /// Accept the claim, or name why it cannot be: a live lease belongs to another worker, and a settled job
-    /// has no work left to take.
-    async fn claim(
-        ctx: &mut ReconcileCtx<'_>,
-        mut job: Job,
-        worker: &str,
-        lease_seconds: i64,
-        reply: &Reply<Job>,
-    ) -> Result<(), ExecutionError> {
+/// A worker's intent to take a Job, settled through the Job's key so claims and settlements serialize.
+struct ClaimJob {
+    key: ObjectKey,
+    worker: String,
+    lease_seconds: i64,
+    reply: Reply<Job>,
+}
+
+#[async_trait]
+impl Task for ClaimJob {
+    fn key(&self) -> &ObjectKey {
+        &self.key
+    }
+
+    /// Accept the claim, or name why it cannot be: a live lease belongs to another worker, and a settled
+    /// job has no work left to take.
+    async fn reconcile(&self, ctx: &mut ReconcileCtx<'_>) -> Result<(), ExecutionError> {
+        // An intent aimed at a job that is gone cannot be settled on a row that no longer exists: the
+        // caller — a worker, or a step whose job is already removed — hears that it is absent.
+        let Some(mut job) = ctx.txn().get_job(&self.key).await? else {
+            let error = ExecutionError::NotFound(self.key.to_string());
+            let reply = self.reply.clone();
+            ctx.append_side_effect(move || reply.reject(error));
+            return Ok(());
+        };
+        if job.meta.deletion_timestamp.is_some() {
+            let error =
+                ExecutionError::InvalidRequest(format!("the job {} is being deleted", self.key));
+            let reply = self.reply.clone();
+            ctx.append_side_effect(move || reply.reject(error));
+            return Ok(());
+        }
         let now = ctx.now();
         let claimable = match &job.status.state {
             JobState::Pending => true,
@@ -228,118 +181,128 @@ impl JobReconciler {
             _ => false,
         };
         if !claimable {
-            return refuse(
-                ctx,
-                reply,
-                ExecutionError::InvalidRequest(format!(
-                    "the job {} cannot be claimed in state {:?}",
-                    job.meta.key(),
-                    job.status.state
-                )),
-            );
+            let error = ExecutionError::InvalidRequest(format!(
+                "the job {} cannot be claimed in state {:?}",
+                job.meta.key(),
+                job.status.state
+            ));
+            let reply = self.reply.clone();
+            ctx.append_side_effect(move || reply.reject(error));
+            return Ok(());
         }
-        let Some(lease_until) = positive_deadline(now, lease_seconds) else {
-            return refuse(
-                ctx,
-                reply,
-                ExecutionError::InvalidRequest(format!(
-                    "the lease of {lease_seconds} seconds is not a positive duration the clock can hold"
-                )),
-            );
+        let Some(lease_until) = positive_deadline(now, self.lease_seconds) else {
+            let error = ExecutionError::InvalidRequest(format!(
+                "the lease of {} seconds is not a positive duration the clock can hold",
+                self.lease_seconds
+            ));
+            let reply = self.reply.clone();
+            ctx.append_side_effect(move || reply.reject(error));
+            return Ok(());
         };
-        info!(job = %job.meta.key(), worker = %worker, lease_until, "a job was claimed");
+        info!(job = %job.meta.key(), worker = %self.worker, lease_until, "a job was claimed");
         job.enter_running(
             JobClaim {
-                worker: worker.to_string(),
+                worker: self.worker.clone(),
                 lease_until,
             },
             now,
         );
         ctx.txn().update_job(job.clone()).await;
-        let reply = reply.clone();
+        let reply = self.reply.clone();
         ctx.append_side_effect(move || reply.accept(job));
         Ok(())
-    }
-
-    async fn complete(
-        ctx: &mut ReconcileCtx<'_>,
-        mut job: Job,
-        worker: &str,
-        output: Value,
-        reply: &Reply<Job>,
-    ) -> Result<(), ExecutionError> {
-        if let Err(error) = settlement_refusal(&job, worker, ctx.now()) {
-            return refuse(ctx, reply, error);
-        }
-        info!(job = %job.meta.key(), worker = %worker, "a job completed");
-        job.enter_completed(output, ctx.now());
-        ctx.txn().update_job(job.clone()).await;
-        let reply = reply.clone();
-        ctx.append_side_effect(move || reply.accept(job));
-        Ok(())
-    }
-
-    async fn fail(
-        ctx: &mut ReconcileCtx<'_>,
-        mut job: Job,
-        worker: &str,
-        error: String,
-        cause: Option<String>,
-        reply: &Reply<Job>,
-    ) -> Result<(), ExecutionError> {
-        if let Err(error) = settlement_refusal(&job, worker, ctx.now()) {
-            return refuse(ctx, reply, error);
-        }
-        info!(job = %job.meta.key(), worker = %worker, %error, "a job failed");
-        job.enter_failed(error, cause, ctx.now());
-        ctx.txn().update_job(job.clone()).await;
-        let reply = reply.clone();
-        ctx.append_side_effect(move || reply.accept(job));
-        Ok(())
-    }
-
-    /// A marked Job finishes its own cleanup and then removes itself; it owns nothing yet, so the removal
-    /// is the whole step. The `Deleted` event is what wakes the owning step to look again.
-    async fn reconcile_deletion(
-        ctx: &mut ReconcileCtx<'_>,
-        job: Job,
-    ) -> Result<(), ExecutionError> {
-        info!(job = %job.meta.key(), "a job was removed");
-        ctx.txn().delete_job(job).await;
-        Ok(())
-    }
-
-    /// Tell the caller the intent was refused. An internal intent has no caller: nothing was written, and
-    /// the parent keeps re-deriving it until the job is there or the parent is gone.
-    fn refuse(&self, ctx: &mut ReconcileCtx<'_>, error: ExecutionError) {
-        match &self.action {
-            JobAction::Claim { reply, .. }
-            | JobAction::Complete { reply, .. }
-            | JobAction::Fail { reply, .. } => {
-                let reply = reply.clone();
-                ctx.append_side_effect(move || reply.reject(error));
-            }
-            JobAction::Converge => {}
-        }
     }
 }
 
-/// Settle a request on its own answer: the refusal is a side effect, so it is delivered the moment the job is
-/// known to have written nothing.
-fn refuse(
-    ctx: &mut ReconcileCtx<'_>,
-    reply: &Reply<Job>,
-    error: ExecutionError,
-) -> Result<(), ExecutionError> {
-    let reply = reply.clone();
-    ctx.append_side_effect(move || reply.reject(error));
-    Ok(())
+/// A claiming worker's intent to settle a Job as completed.
+struct CompleteJob {
+    key: ObjectKey,
+    worker: String,
+    output: Value,
+    reply: Reply<Job>,
+}
+
+#[async_trait]
+impl Task for CompleteJob {
+    fn key(&self) -> &ObjectKey {
+        &self.key
+    }
+
+    async fn reconcile(&self, ctx: &mut ReconcileCtx<'_>) -> Result<(), ExecutionError> {
+        let Some(mut job) = ctx.txn().get_job(&self.key).await? else {
+            let error = ExecutionError::NotFound(self.key.to_string());
+            let reply = self.reply.clone();
+            ctx.append_side_effect(move || reply.reject(error));
+            return Ok(());
+        };
+        if job.meta.deletion_timestamp.is_some() {
+            let error =
+                ExecutionError::InvalidRequest(format!("the job {} is being deleted", self.key));
+            let reply = self.reply.clone();
+            ctx.append_side_effect(move || reply.reject(error));
+            return Ok(());
+        }
+        if let Err(error) = check_job_claimed_by_worker(&job, &self.worker, ctx.now()) {
+            let reply = self.reply.clone();
+            ctx.append_side_effect(move || reply.reject(error));
+            return Ok(());
+        }
+        info!(job = %job.meta.key(), worker = %self.worker, "a job completed");
+        job.enter_completed(self.output.clone(), ctx.now());
+        ctx.txn().update_job(job.clone()).await;
+        let reply = self.reply.clone();
+        ctx.append_side_effect(move || reply.accept(job));
+        Ok(())
+    }
+}
+
+/// A claiming worker's intent to settle a Job as failed.
+struct FailJob {
+    key: ObjectKey,
+    worker: String,
+    error: String,
+    cause: Option<String>,
+    reply: Reply<Job>,
+}
+
+#[async_trait]
+impl Task for FailJob {
+    fn key(&self) -> &ObjectKey {
+        &self.key
+    }
+
+    async fn reconcile(&self, ctx: &mut ReconcileCtx<'_>) -> Result<(), ExecutionError> {
+        let Some(mut job) = ctx.txn().get_job(&self.key).await? else {
+            let error = ExecutionError::NotFound(self.key.to_string());
+            let reply = self.reply.clone();
+            ctx.append_side_effect(move || reply.reject(error));
+            return Ok(());
+        };
+        if job.meta.deletion_timestamp.is_some() {
+            let error =
+                ExecutionError::InvalidRequest(format!("the job {} is being deleted", self.key));
+            let reply = self.reply.clone();
+            ctx.append_side_effect(move || reply.reject(error));
+            return Ok(());
+        }
+        if let Err(error) = check_job_claimed_by_worker(&job, &self.worker, ctx.now()) {
+            let reply = self.reply.clone();
+            ctx.append_side_effect(move || reply.reject(error));
+            return Ok(());
+        }
+        info!(job = %job.meta.key(), worker = %self.worker, error = %self.error, "a job failed");
+        job.enter_failed(self.error.clone(), self.cause.clone(), ctx.now());
+        ctx.txn().update_job(job.clone()).await;
+        let reply = self.reply.clone();
+        ctx.append_side_effect(move || reply.accept(job));
+        Ok(())
+    }
 }
 
 /// Whether `worker` may settle `job` now. A settlement is fenced by the claim: the same worker, and reported
 /// before the lease ends. A worker whose lease ran out cannot overwrite the outcome of the one that took the
 /// work over.
-fn settlement_refusal(job: &Job, worker: &str, now: i64) -> Result<(), ExecutionError> {
+fn check_job_claimed_by_worker(job: &Job, worker: &str, now: i64) -> Result<(), ExecutionError> {
     match &job.status.state {
         JobState::Running { claim } if claim.worker != worker => {
             Err(ExecutionError::InvalidRequest(format!(
@@ -417,10 +380,9 @@ mod tests {
         }
     }
 
-    fn reconciler(job: &Job, action: JobAction) -> JobReconciler {
+    fn reconciler(job: &Job) -> JobReconciler {
         JobReconciler {
             key: job.meta.key(),
-            action,
         }
     }
 
@@ -453,14 +415,12 @@ mod tests {
         let (reply, answer) = Reply::channel();
 
         let (batch, side_effects) = stage_with_effects(
-            &reconciler(
-                &job,
-                JobAction::Claim {
-                    worker: "workers-a".to_string(),
-                    lease_seconds: 30,
-                    reply,
-                },
-            ),
+            &ClaimJob {
+                key: job.meta.key(),
+                worker: "workers-a".to_string(),
+                lease_seconds: 30,
+                reply,
+            },
             &deps,
         )
         .await;
@@ -487,14 +447,12 @@ mod tests {
         let (reply, answer) = Reply::channel();
 
         let (batch, side_effects) = stage_with_effects(
-            &reconciler(
-                &job,
-                JobAction::Claim {
-                    worker: "workers-b".to_string(),
-                    lease_seconds: 30,
-                    reply,
-                },
-            ),
+            &ClaimJob {
+                key: job.meta.key(),
+                worker: "workers-b".to_string(),
+                lease_seconds: 30,
+                reply,
+            },
             &deps,
         )
         .await;
@@ -519,14 +477,12 @@ mod tests {
         let (reply, answer) = Reply::channel();
 
         let (batch, side_effects) = stage_with_effects(
-            &reconciler(
-                &job,
-                JobAction::Claim {
-                    worker: "workers-b".to_string(),
-                    lease_seconds: 30,
-                    reply,
-                },
-            ),
+            &ClaimJob {
+                key: job.meta.key(),
+                worker: "workers-b".to_string(),
+                lease_seconds: 30,
+                reply,
+            },
             &deps,
         )
         .await;
@@ -543,7 +499,7 @@ mod tests {
         let job = job_row(running("workers-a", 100));
         let (deps, _clock) = seeded(job.clone(), 100).await;
 
-        let batch = stage(&reconciler(&job, JobAction::Converge), &deps).await;
+        let batch = stage(&reconciler(&job), &deps).await;
 
         let (_, released) = written(&batch);
         assert_eq!(released.status.state, JobState::Pending);
@@ -561,8 +517,7 @@ mod tests {
         let timer = Arc::clone(&deps.timer);
         let running = tokio::spawn(timer.run(stopping));
 
-        let (batch, side_effects) =
-            stage_with_effects(&reconciler(&job, JobAction::Converge), &deps).await;
+        let (batch, side_effects) = stage_with_effects(&reconciler(&job), &deps).await;
         assert!(
             batch.events().is_empty(),
             "a claimed job writes nothing on a look"
@@ -576,7 +531,7 @@ mod tests {
             .expect("the timer wakes in time")
             .expect("the request channel stays open");
         assert!(
-            matches!(request, Request::WakeJob { job } if job == key),
+            matches!(request, Request::InternalWakeJob { job } if job == key),
             "the due wake names the claimed job"
         );
 
@@ -592,14 +547,12 @@ mod tests {
         let (reply, answer) = Reply::channel();
 
         let (batch, side_effects) = stage_with_effects(
-            &reconciler(
-                &job,
-                JobAction::Complete {
-                    worker: "workers-a".to_string(),
-                    output: json!({"total": 3}),
-                    reply,
-                },
-            ),
+            &CompleteJob {
+                key: job.meta.key(),
+                worker: "workers-a".to_string(),
+                output: json!({"total": 3}),
+                reply,
+            },
             &deps,
         )
         .await;
@@ -624,15 +577,13 @@ mod tests {
         let (reply, answer) = Reply::channel();
 
         let (batch, side_effects) = stage_with_effects(
-            &reconciler(
-                &job,
-                JobAction::Fail {
-                    worker: "workers-a".to_string(),
-                    error: "States.TaskFailed".to_string(),
-                    cause: None,
-                    reply,
-                },
-            ),
+            &FailJob {
+                key: job.meta.key(),
+                worker: "workers-a".to_string(),
+                error: "States.TaskFailed".to_string(),
+                cause: None,
+                reply,
+            },
             &deps,
         )
         .await;
@@ -657,14 +608,12 @@ mod tests {
         let (reply, answer) = Reply::channel();
 
         let (batch, side_effects) = stage_with_effects(
-            &reconciler(
-                &job,
-                JobAction::Complete {
-                    worker: "workers-b".to_string(),
-                    output: json!(null),
-                    reply,
-                },
-            ),
+            &CompleteJob {
+                key: job.meta.key(),
+                worker: "workers-b".to_string(),
+                output: json!(null),
+                reply,
+            },
             &deps,
         )
         .await;
@@ -695,7 +644,7 @@ mod tests {
             job.meta.deletion_timestamp = Some(100);
             let (deps, _clock) = seeded(job.clone(), 100).await;
 
-            let batch = stage(&reconciler(&job, JobAction::Converge), &deps).await;
+            let batch = stage(&reconciler(&job), &deps).await;
 
             let (kind, removed) = written(&batch);
             assert_eq!(*kind, ChangeKind::Deleted);
@@ -712,14 +661,12 @@ mod tests {
         let (reply, answer) = Reply::channel();
 
         let (batch, side_effects) = stage_with_effects(
-            &reconciler(
-                &job,
-                JobAction::Claim {
-                    worker: "workers-a".to_string(),
-                    lease_seconds: 30,
-                    reply,
-                },
-            ),
+            &ClaimJob {
+                key: job.meta.key(),
+                worker: "workers-a".to_string(),
+                lease_seconds: 30,
+                reply,
+            },
             &deps,
         )
         .await;
@@ -797,7 +744,7 @@ mod tests {
         assert_eq!(handed_out(&runnable_tasks), Some(key.clone()));
 
         assert!(!dispatcher.requested(
-            &Request::WakeActivity {
+            &Request::InternalWakeActivity {
                 activity: ObjectKey::new(
                     ObjectKind::Activity,
                     ObjectName::new("run-1").expect("a fixture name"),

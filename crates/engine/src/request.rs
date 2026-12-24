@@ -61,10 +61,9 @@ pub enum Request {
         reply: Reply<Execution>,
     },
 
-    // TODO：内部 Request，应该重新命名
-    /// A waiting Activity's deadline has passed; the timer asks for it to be reconciled again. The timer is
-    /// the only sender, so there is no caller to answer.
-    WakeActivity { activity: ObjectKey },
+    /// An internal wake-up: a waiting Activity's deadline has passed, so the timer asks for it to be
+    /// reconciled again. The timer is the only sender, so there is no caller to answer.
+    InternalWakeActivity { activity: ObjectKey },
 
     /// Ask for the Job at `job` to be claimed by `worker` for `lease_seconds`. The answer is the row carrying
     /// the claim: a claim only names a holder and a deadline, and settling the job afterwards is what says it
@@ -95,10 +94,10 @@ pub enum Request {
         reply: Reply<Job>,
     },
 
-    // TODO：内部 Reqeust，应该重新命名
-    /// A claimed Job's lease has run out; the timer asks for it to be reconciled again so the job can be
-    /// released back to `Pending`. The timer is the only sender, so there is no caller to answer.
-    WakeJob { job: ObjectKey },
+    /// An internal wake-up: a claimed Job's lease has run out, so the timer asks for it to be reconciled
+    /// again and the job can be released back to `Pending`. The timer is the only sender, so there is no
+    /// caller to answer.
+    InternalWakeJob { job: ObjectKey },
 }
 
 impl Request {
@@ -114,7 +113,7 @@ impl Request {
             Self::ClaimJob { reply, .. } => reply.reject(error),
             Self::CompleteJob { reply, .. } => reply.reject(error),
             Self::FailJob { reply, .. } => reply.reject(error),
-            Self::WakeActivity { .. } | Self::WakeJob { .. } => {}
+            Self::InternalWakeActivity { .. } | Self::InternalWakeJob { .. } => {}
         }
     }
 }

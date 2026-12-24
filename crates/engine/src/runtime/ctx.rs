@@ -83,7 +83,7 @@ impl<'a> ReconcileCtx<'a> {
         };
         self.append_side_effect(move || {
             timer.schedule_at(until, move || {
-                let _ = request_sender.send(Request::WakeActivity { activity });
+                let _ = request_sender.send(Request::InternalWakeActivity { activity });
             });
         });
     }
@@ -97,7 +97,7 @@ impl<'a> ReconcileCtx<'a> {
         };
         self.append_side_effect(move || {
             timer.schedule_at(until, move || {
-                let _ = request_sender.send(Request::WakeJob { job });
+                let _ = request_sender.send(Request::InternalWakeJob { job });
             });
         });
     }
