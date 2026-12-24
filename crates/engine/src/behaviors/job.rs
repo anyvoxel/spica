@@ -19,20 +19,15 @@ pub struct JobTaskDispatcher;
 impl TaskDispatcher for JobTaskDispatcher {
     fn changed(&self, event: &Event, queue: &Enqueuer) {
         match &event.object {
-            Object::Job(job)
-                if event.kind != ChangeKind::Deleted
-                    && (!job.status.state.is_terminal()
-                        || job.meta.deletion_timestamp.is_some()) =>
-            {
-                // A pending job has a worker to find; a claimed one has a lease that can run out; a marked
-                // one — settled or not — has to remove itself.
+            Object::Job(job) if event.kind != ChangeKind::Deleted => {
+                // Whether the job still has work — a lease to arm, a deletion to carry out — is the
+                // reconciler's to read from the row, so the dispatch does not repeat its state checks.
                 queue.enqueue(Box::new(JobReconciler {
                     key: job.meta.key(),
                     action: JobAction::Converge,
                 }));
             }
-            // A terminal job recorded its outcome; it has no work left unless marked for deletion. A
-            // removed one cannot be read at all.
+            // A removed job cannot be read.
             Object::Job(_) => {}
             // Jobs are the leaves of the object tree: nothing below them raises their work.
             Object::Flow(_)
@@ -741,45 +736,30 @@ mod tests {
         );
     }
 
-    /// The dispatcher raises the Job's own work only while it has some: a pending or claimed job is looked
-    /// at, a settled unmarked or removed one is not.
+    /// The dispatcher raises the Job's reconciler on any change to a job that was not removed; whether the
+    /// job still has work — a worker to find, a lease to arm, itself to remove — is the reconciler's to
+    /// read from the row.
     #[tokio::test]
-    async fn a_change_raises_work_only_for_a_job_that_still_has_some() {
+    async fn a_change_raises_the_job_that_changed_unless_it_was_removed() {
         let dispatcher = JobTaskDispatcher;
+        let mut marked = job_row(JobState::Completed {
+            output: json!(null),
+        });
+        marked.meta.deletion_timestamp = Some(100);
         // Each case gets its own queue: a key never runs two tasks at once, so a second look would queue
         // behind the first instead of arriving.
         for job in [
             job_row(JobState::Pending),
             job_row(running("workers-a", 130)),
+            job_row(JobState::Completed {
+                output: json!(null),
+            }),
+            marked,
         ] {
             let (enqueuer, runnable_tasks, _seams) = queue();
             dispatcher.changed(&Event::modified(job.clone()), &enqueuer);
             assert_eq!(handed_out(&runnable_tasks), Some(job.meta.key()));
         }
-
-        let settled = job_row(JobState::Completed {
-            output: json!(null),
-        });
-        let (enqueuer, runnable_tasks, _seams) = queue();
-        dispatcher.changed(&Event::modified(settled), &enqueuer);
-        assert_eq!(
-            handed_out(&runnable_tasks),
-            None,
-            "a settled job has no work left"
-        );
-
-        let mut marked = job_row(JobState::Completed {
-            output: json!(null),
-        });
-        marked.meta.deletion_timestamp = Some(100);
-        let key = marked.meta.key();
-        let (enqueuer, runnable_tasks, _seams) = queue();
-        dispatcher.changed(&Event::modified(marked), &enqueuer);
-        assert_eq!(
-            handed_out(&runnable_tasks),
-            Some(key),
-            "a marked job has to remove itself"
-        );
 
         let (enqueuer, runnable_tasks, _seams) = queue();
         dispatcher.changed(

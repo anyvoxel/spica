@@ -19,19 +19,14 @@ pub struct ExecutionTaskDispatcher;
 impl TaskDispatcher for ExecutionTaskDispatcher {
     fn changed(&self, event: &Event, queue: &Enqueuer) {
         match &event.object {
-            Object::Execution(execution)
-                if event.kind != ChangeKind::Deleted
-                    && (!execution.status.state.is_terminal()
-                        || execution.meta.deletion_timestamp.is_some()) =>
-            {
-                // A run that was marked for deletion still has work: removing what it owns, and then
-                // itself. Its terminal status no longer means there is nothing left to do. A stopping run
-                // likewise still has children to finish.
+            Object::Execution(execution) if event.kind != ChangeKind::Deleted => {
+                // Whether the run still has work — a stop to settle, a deletion in flight — is the
+                // reconciler's to read from the row, so the dispatch does not repeat its state checks.
                 queue.enqueue(Box::new(ExecutionReconciler {
                     key: execution.meta.key(),
                 }));
             }
-            // A terminal run has nothing left to advance, and a removed one cannot be read.
+            // A removed run cannot be read.
             Object::Execution(_) => {}
             // The run is told what its frame reached, so a frame's change — and its removal, the last thing
             // a deletion waits for — is what the run reads.
@@ -295,8 +290,13 @@ impl Task for ExecutionReconciler {
         if execution.meta.deletion_timestamp.is_some() {
             return self.reconcile_deletion(ctx, execution, fiber).await;
         }
+        // A stop decided for the run is carried out before its frame's outcome is followed: the callers
+        // have already been told the run is stopping, and that is what its state has to show.
+        if let Some(cause) = execution.spec.stop.clone() {
+            return self.reconcile_stop(ctx, execution, fiber, cause).await;
+        }
         let Some(fiber) = fiber else {
-            return self.open_root(ctx, execution).await;
+            return self.create_root_fiber(ctx, execution).await;
         };
         if fiber.meta.deletion_timestamp.is_some() {
             // The frame is on its way out, so copying its state would record an outcome the deletion is
@@ -304,44 +304,61 @@ impl Task for ExecutionReconciler {
             debug!(execution = %self.key, fiber = %fiber_key, "the occupying fiber is being deleted");
             return Ok(());
         }
-        let stop = execution.spec.stop.clone();
         if fiber.status.state.is_terminal() {
-            return self.converge(ctx, execution, fiber.status.state).await;
+            return self.update_state(ctx, execution, fiber.status.state).await;
         }
-        match stop {
-            Some(cause) => self.ask_fiber_to_stop(ctx, execution, fiber, cause).await,
-            None => Ok(()),
-        }
+        Ok(())
     }
 }
 
 impl ExecutionReconciler {
-    // TODO：open_root 这个名称太奇怪了
-    /// Open the frame a running run has not got yet, or, when the run was already asked to stop, record the
-    /// end that stop implies: there is no frame to hand it to, so the run is the whole subtree.
+    /// Carry out a stop on the run: hand the cause to the frame that is still running, or record the end
+    /// the cause implies once there is nothing left to stop — the frame already ended, or was never opened.
+    async fn reconcile_stop(
+        &self,
+        ctx: &mut ReconcileCtx<'_>,
+        execution: Execution,
+        fiber: Option<Fiber>,
+        cause: StopCause,
+    ) -> Result<(), ExecutionError> {
+        if let Some(fiber) = fiber {
+            if fiber.meta.deletion_timestamp.is_some() {
+                // The frame is on its way out, so handing it a stop would write an outcome the deletion is
+                // about to take away.
+                debug!(
+                    execution = %self.key,
+                    fiber = %fiber.meta.key(),
+                    "the occupying fiber is being deleted"
+                );
+                return Ok(());
+            }
+            if !fiber.status.state.is_terminal() {
+                return self.start_to_stop_fiber(ctx, execution, fiber, cause).await;
+            }
+        } else if execution.status.state.is_terminal() {
+            return Ok(());
+        }
+        // The cause decides the end, not the fiber's state: the stop was accepted while the run was still
+        // running, so even a fiber that finished before the stop landed leaves the run cancelled — a caller
+        // told the stop was accepted reads it as stopped.
+        let state = match &cause {
+            StopCause::Cancel => ExecutionState::Cancelled,
+            StopCause::Terminate(termination) => ExecutionState::Terminated {
+                termination: termination.clone(),
+            },
+        };
+        self.update_state(ctx, execution, state).await
+    }
+
+    /// Create the frame a running run has not got yet.
     ///
     /// The request only wrote the run, so the frame is created by the run's own first look — and from then on
     /// every step of the definition is that frame's business.
-    async fn open_root(
+    async fn create_root_fiber(
         &self,
         ctx: &mut ReconcileCtx<'_>,
         execution: Execution,
     ) -> Result<(), ExecutionError> {
-        if let Some(cause) = execution.spec.stop.clone() {
-            if execution.status.state.is_terminal() {
-                return Ok(());
-            }
-            return match cause {
-                StopCause::Cancel => {
-                    self.converge(ctx, execution, ExecutionState::Cancelled)
-                        .await
-                }
-                StopCause::Terminate(termination) => {
-                    self.converge(ctx, execution, ExecutionState::Terminated { termination })
-                        .await
-                }
-            };
-        }
         if !matches!(execution.status.state, ExecutionState::Running) {
             // A finished run with no frame has no work left to open one for.
             return Ok(());
@@ -371,7 +388,7 @@ impl ExecutionReconciler {
     /// on the run that a stop is under way. The frame's write comes first: a crash between the two replays
     /// the second half — the run is still `Running` with `spec.stop` set, and the next look writes the cause
     /// again (the frame's own cause makes that a no-op) and enters the stopping state.
-    async fn ask_fiber_to_stop(
+    async fn start_to_stop_fiber(
         &self,
         ctx: &mut ReconcileCtx<'_>,
         mut execution: Execution,
@@ -381,7 +398,7 @@ impl ExecutionReconciler {
         if fiber.spec.stop.as_ref() != Some(&cause) {
             fiber.spec.stop = Some(cause.clone());
             fiber.meta.updated_at = ctx.now();
-            info!(execution = %self.key, ?cause, "asked the root fiber to stop");
+            info!(execution = %self.key, ?cause, "started stopping the root fiber");
             ctx.txn().update_fiber(fiber).await;
         }
         let stopping = match cause {
@@ -400,7 +417,7 @@ impl ExecutionReconciler {
     /// Record the state the frame reached — or, when there is no frame, the state the stop itself implies —
     /// on the run. A run already in that state writes nothing, which is what keeps a repeated look — an
     /// apply, a restart — from appending a second completion.
-    async fn converge(
+    async fn update_state(
         &self,
         ctx: &mut ReconcileCtx<'_>,
         mut execution: Execution,
@@ -943,7 +960,7 @@ mod tests {
     /// The caller's stop reaches the frame first, and the run records that the stop is under way — the frame
     /// is the one that asks the running step to stop. The caller's cause wins over one the frame chose.
     #[tokio::test]
-    async fn cancelling_asks_the_fiber_to_stop_and_enters_cancelling() {
+    async fn cancelling_starts_stopping_the_fiber_and_enters_cancelling() {
         let version = version("orders", 1, 100);
         let mut run = execution("run-1", &version, json!({}), 100);
         run.spec.stop = Some(StopCause::Cancel);
@@ -1050,7 +1067,7 @@ mod tests {
     /// A stop the engine decided reaches the frame with its cause and moves the run into `Terminating`, not
     /// `Cancelling`: the state tells a caller which decision is being carried out.
     #[tokio::test]
-    async fn a_termination_asks_the_fiber_to_stop_and_enters_terminating() {
+    async fn a_termination_starts_stopping_the_fiber_and_enters_terminating() {
         let version = version("orders", 1, 100);
         let mut run = execution("run-1", &version, json!({}), 100);
         let termination = Termination::inconsistent("the state is a Task");
