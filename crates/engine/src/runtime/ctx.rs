@@ -1,9 +1,12 @@
 use std::sync::Arc;
 
-use spica_protocol::{Batch, ExecutionError, ObjectKey, ObjectUid};
+use serde_json::Value;
+use spica_protocol::{Activity, Batch, Continuation, Ending, ExecutionError, ObjectKey, ObjectUid};
 use spica_timer::Timer;
 use tokio::sync::mpsc;
+use tracing::info;
 
+use crate::evaluator::Evaluator;
 use crate::request::Request;
 use crate::runtime::SideEffects;
 use crate::runtime::committer::ActiveTransaction;
@@ -23,6 +26,7 @@ use crate::runtime::txn::Txn;
 /// written by folding the entry back out of the log, never by the code that decided the change.
 pub struct ReconcileCtx<'a> {
     txn: Txn<'a>,
+    evaluator: Evaluator,
     clock: Arc<dyn Clock>,
     uids: Arc<dyn UidGenerator>,
     sequences: Arc<dyn NameSequenceGenerator>,
@@ -35,6 +39,7 @@ impl<'a> ReconcileCtx<'a> {
     pub(crate) fn new(deps: &'a Deps) -> Result<Self, ExecutionError> {
         Ok(Self {
             txn: Txn::new_tracked(deps.storage.as_ref(), Arc::clone(&deps.committer))?,
+            evaluator: Evaluator,
             clock: Arc::clone(&deps.clock),
             uids: Arc::clone(&deps.uids),
             sequences: Arc::clone(&deps.sequences),
@@ -48,6 +53,11 @@ impl<'a> ReconcileCtx<'a> {
     /// reconcile's own writes applied, so a step can be decided and built on in one pass.
     pub fn txn(&mut self) -> &mut Txn<'a> {
         &mut self.txn
+    }
+
+    /// Evaluate the data fields of the step being reconciled.
+    pub(crate) fn evaluator(&self) -> &Evaluator {
+        &self.evaluator
     }
 
     /// Unix seconds at the moment the reconcile reads it: what a task stamps a change with.
@@ -105,6 +115,27 @@ impl<'a> ReconcileCtx<'a> {
     /// The actions waiting on this reconcile, for the job to settle along with the batch.
     pub(crate) fn take_side_effects(&mut self) -> SideEffects {
         std::mem::take(&mut self.side_effects)
+    }
+
+    /// Record that the step ended as a failure: a `Fail` state, or an expression the step could not evaluate.
+    ///
+    /// The step itself completed — it ran and produced an ending — so what settles the run is the ending, not
+    /// the step's state.
+    pub(crate) async fn complete_activity_as_failure(
+        &mut self,
+        mut activity: Activity,
+        error: Option<String>,
+        cause: Option<String>,
+    ) -> Result<(), ExecutionError> {
+        info!(activity = %activity.meta.key(), "an activity ended as a failure");
+        activity.enter_completed(
+            Value::Null,
+            Continuation::End(Ending::Fail { error, cause }),
+            None,
+            self.now(),
+        );
+        self.txn().update_activity(activity).await;
+        Ok(())
     }
 
     #[cfg(test)]

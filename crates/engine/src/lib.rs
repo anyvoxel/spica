@@ -31,6 +31,7 @@
 mod behaviors;
 mod engine;
 mod error;
+mod evaluator;
 mod request;
 mod runtime;
 #[cfg(test)]
