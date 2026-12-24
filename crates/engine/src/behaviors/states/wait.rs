@@ -1,33 +1,38 @@
+use async_trait::async_trait;
 use serde_json::Value;
 use spica_asl::{
     CompiledWaitDelay, CompiledWaitSeconds, CompiledWaitState, CompiledWaitTimestamp,
     MAX_WAIT_SECONDS,
 };
-use spica_protocol::{Activity, ActivityState, Continuation};
+use spica_protocol::{Activity, ActivityState, Continuation, Fiber, Termination};
 use tracing::debug;
 
+use crate::behaviors::activity::terminate_activity;
 use crate::error::ExecutionError;
+use crate::evaluator::{Evaluator, QUERY_EVALUATION_ERROR};
 use crate::runtime::ReconcileCtx;
 
-use super::{
-    evaluate_assign, evaluate_field, evaluate_output, fail_query_evaluation,
-    terminate_inconsistent, to_continuation,
-};
+use super::{StateReconciler, to_continuation};
 
 /// Runs a Wait state: records the instant its step can continue, and completes it once the clock reaches it.
-pub(crate) struct WaitStateReconciler;
+pub(crate) struct WaitStateReconciler<'a> {
+    pub(super) state: &'a CompiledWaitState,
+}
 
 enum DeadlineError {
     Inconsistent(String),
     Evaluation(String),
 }
 
-impl WaitStateReconciler {
-    pub(crate) async fn reconcile(
+#[async_trait]
+impl StateReconciler for WaitStateReconciler<'_> {
+    async fn reconcile(
+        &self,
         ctx: &mut ReconcileCtx<'_>,
         mut activity: Activity,
-        wait: &CompiledWaitState,
+        _fiber: &Fiber,
     ) -> Result<(), ExecutionError> {
+        let wait = self.state;
         let continuation = to_continuation(&wait.transition);
         if activity.status.state != ActivityState::Running {
             return Ok(());
@@ -44,13 +49,19 @@ impl WaitStateReconciler {
             return Self::complete(ctx, activity, wait, continuation).await;
         }
         let now = ctx.now();
-        let until = match Self::deadline(&activity, wait, now) {
+        let until = match Self::deadline(ctx.evaluator(), &activity, wait, now) {
             Ok(until) => until,
             Err(DeadlineError::Inconsistent(reason)) => {
-                return terminate_inconsistent(ctx, activity, reason).await;
+                return terminate_activity(ctx, activity, Termination::inconsistent(reason)).await;
             }
             Err(DeadlineError::Evaluation(cause)) => {
-                return fail_query_evaluation(ctx, activity, cause).await;
+                return ctx
+                    .complete_activity_as_failure(
+                        activity,
+                        Some(QUERY_EVALUATION_ERROR.to_string()),
+                        Some(cause),
+                    )
+                    .await;
             }
         };
         if until <= now {
@@ -61,28 +72,46 @@ impl WaitStateReconciler {
         ctx.txn().update_activity(activity).await;
         Ok(())
     }
+}
 
+impl WaitStateReconciler<'_> {
     async fn complete(
         ctx: &mut ReconcileCtx<'_>,
         mut activity: Activity,
         wait: &CompiledWaitState,
         continuation: Continuation,
     ) -> Result<(), ExecutionError> {
-        let output = match evaluate_output(
+        let output = match ctx.evaluator().evaluate_output(
             &activity,
             &wait.output,
             format!("the Output of {:?}", activity.spec.state.state_name()),
         ) {
             Ok(output) => output,
-            Err(cause) => return fail_query_evaluation(ctx, activity, cause).await,
+            Err(cause) => {
+                return ctx
+                    .complete_activity_as_failure(
+                        activity,
+                        Some(QUERY_EVALUATION_ERROR.to_string()),
+                        Some(cause),
+                    )
+                    .await;
+            }
         };
-        let assigned = match evaluate_assign(
+        let assigned = match ctx.evaluator().evaluate_assign(
             &activity,
             &wait.assign,
             format!("the Assign of {:?}", activity.spec.state.state_name()),
         ) {
             Ok(assigned) => assigned,
-            Err(cause) => return fail_query_evaluation(ctx, activity, cause).await,
+            Err(cause) => {
+                return ctx
+                    .complete_activity_as_failure(
+                        activity,
+                        Some(QUERY_EVALUATION_ERROR.to_string()),
+                        Some(cause),
+                    )
+                    .await;
+            }
         };
         debug!(activity = %activity.meta.key(), "a wait state completed");
         activity.enter_completed(output, continuation, assigned, ctx.now());
@@ -91,6 +120,7 @@ impl WaitStateReconciler {
     }
 
     fn deadline(
+        evaluator: &Evaluator,
         activity: &Activity,
         wait: &CompiledWaitState,
         now: i64,
@@ -106,12 +136,13 @@ impl WaitStateReconciler {
             }
             CompiledWaitDelay::Seconds(CompiledWaitSeconds::Expr(expression)) => {
                 let description = format!("the Seconds of {state:?}");
-                let value = evaluate_field(
-                    activity,
-                    &description,
-                    &Value::String(expression.as_str().to_string()),
-                )
-                .map_err(DeadlineError::Evaluation)?;
+                let value = evaluator
+                    .evaluate_field(
+                        activity,
+                        &description,
+                        &Value::String(expression.as_str().to_string()),
+                    )
+                    .map_err(DeadlineError::Evaluation)?;
                 let seconds = Self::evaluated_seconds(&value).ok_or_else(|| {
                     DeadlineError::Evaluation(format!(
                         "{description} evaluated to {value}, which is not an integer from 0 to {MAX_WAIT_SECONDS}"
@@ -126,12 +157,13 @@ impl WaitStateReconciler {
             CompiledWaitDelay::Timestamp(CompiledWaitTimestamp::Literal(instant)) => Ok(*instant),
             CompiledWaitDelay::Timestamp(CompiledWaitTimestamp::Expr(expression)) => {
                 let description = format!("the Timestamp of {state:?}");
-                let value = evaluate_field(
-                    activity,
-                    &description,
-                    &Value::String(expression.as_str().to_string()),
-                )
-                .map_err(DeadlineError::Evaluation)?;
+                let value = evaluator
+                    .evaluate_field(
+                        activity,
+                        &description,
+                        &Value::String(expression.as_str().to_string()),
+                    )
+                    .map_err(DeadlineError::Evaluation)?;
                 let Value::String(text) = value else {
                     return Err(DeadlineError::Evaluation(format!(
                         "{description} evaluated to {value}, which is not an RFC3339 timestamp string"

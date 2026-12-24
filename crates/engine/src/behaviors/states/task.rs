@@ -1,39 +1,42 @@
-use serde_json::{Map, Value};
+use async_trait::async_trait;
+use serde_json::Value;
 use spica_asl::{CompiledTaskState, CompiledTaskTimeoutSeconds, MAX_TASK_SECONDS};
-use spica_jsonata::EvaluationContext;
 use spica_protocol::{
-    Activity, ActivityState, Continuation, Job, JobKind, JobSpec, JobState, JobStatus, ObjectMeta,
-    ObjectName, Termination, TerminationCode,
+    Activity, ActivityState, Continuation, Fiber, Job, JobKind, JobSpec, JobState, JobStatus,
+    ObjectMeta, ObjectName, StopCause, Termination, TerminationCode,
 };
 use tracing::{debug, info};
 
-use crate::behaviors::activity::{owned_jobs, terminate_activity};
+use crate::behaviors::activity::terminate_activity;
 use crate::error::ExecutionError;
+use crate::evaluator::{Evaluator, QUERY_EVALUATION_ERROR};
 use crate::runtime::ReconcileCtx;
 
-use super::{
-    complete_failed_step, evaluate_field, fail_query_evaluation, terminate_inconsistent,
-    to_continuation,
-};
+use super::{StateReconciler, owned_jobs, settle_stop, to_continuation};
 
 /// The error ASL reports when a task runs past its `TimeoutSeconds`.
 const TIMEOUT_ERROR: &str = "States.Timeout";
 
 /// Runs a Task state: creates the Job a worker claims, waits for its outcome, and records the step's end.
-pub(crate) struct TaskStateReconciler;
+pub(crate) struct TaskStateReconciler<'a> {
+    pub(super) state: &'a CompiledTaskState,
+}
 
 enum DeadlineError {
     Inconsistent(String),
     Evaluation(String),
 }
 
-impl TaskStateReconciler {
-    pub(crate) async fn reconcile(
+#[async_trait]
+impl StateReconciler for TaskStateReconciler<'_> {
+    async fn reconcile(
+        &self,
         ctx: &mut ReconcileCtx<'_>,
         activity: Activity,
-        task: &CompiledTaskState,
-        execution: &ObjectName,
+        fiber: &Fiber,
     ) -> Result<(), ExecutionError> {
+        let task = self.state;
+        let execution = fiber.spec.execution.name();
         let continuation = to_continuation(&task.transition);
         // A step under a stop settled before reaching here, and running the state would overwrite that.
         if activity.status.state != ActivityState::Running {
@@ -49,11 +52,67 @@ impl TaskStateReconciler {
                 activity.spec.state.state_name(),
                 jobs.len() + 1
             );
-            return terminate_inconsistent(ctx, activity, reason).await;
+            return terminate_activity(ctx, activity, Termination::inconsistent(reason)).await;
         }
         Self::advance(ctx, activity, task, job, continuation).await
     }
 
+    /// A marked Task marks the job it created and stays until the job has removed itself.
+    async fn reconcile_deletion(
+        &self,
+        ctx: &mut ReconcileCtx<'_>,
+        activity: Activity,
+    ) -> Result<(), ExecutionError> {
+        let jobs = owned_jobs(ctx, &activity).await?;
+        if jobs.is_empty() {
+            info!(activity = %activity.meta.key(), "an activity was removed");
+            ctx.txn().delete_activity(activity).await;
+            return Ok(());
+        }
+        let now = ctx.now();
+        for mut job in jobs {
+            if job.meta.deletion_timestamp.is_some() {
+                debug!(activity = %activity.meta.key(), job = %job.meta.key(), "waiting for a marked job to be removed");
+                continue;
+            }
+            job.meta.deletion_timestamp = Some(now);
+            job.meta.updated_at = now;
+            info!(activity = %activity.meta.key(), job = %job.meta.key(), "marked an owned job for deletion");
+            ctx.txn().update_job(job).await;
+        }
+        Ok(())
+    }
+
+    /// A stop on a Task ends the job it handed work to in the same batch and holds the step in its stopping
+    /// state until the job settles.
+    async fn reconcile_stop(
+        &self,
+        ctx: &mut ReconcileCtx<'_>,
+        activity: Activity,
+        cause: StopCause,
+    ) -> Result<(), ExecutionError> {
+        if activity.status.state.is_terminal() {
+            return Ok(());
+        }
+        let now = ctx.now();
+        let mut moving = false;
+        for mut job in owned_jobs(ctx, &activity).await? {
+            if job.status.state.is_terminal() {
+                continue;
+            }
+            moving = true;
+            info!(activity = %activity.meta.key(), job = %job.meta.key(), ?cause, "a job was stopped");
+            match &cause {
+                StopCause::Cancel => job.enter_cancelled(now),
+                StopCause::Terminate(termination) => job.enter_terminated(termination.clone(), now),
+            }
+            ctx.txn().update_job(job).await;
+        }
+        settle_stop(ctx, activity, cause, moving).await
+    }
+}
+
+impl TaskStateReconciler<'_> {
     /// Freeze the state's request into a Job and let a worker find it. The step records its timeout beside
     /// the job, so a job a worker never claims still ends the step.
     async fn create(
@@ -63,24 +122,38 @@ impl TaskStateReconciler {
         execution: &ObjectName,
     ) -> Result<(), ExecutionError> {
         let arguments = match &task.arguments {
-            Some(arguments) => match evaluate_field(
+            Some(arguments) => match ctx.evaluator().evaluate_field(
                 &activity,
                 format!("the Arguments of {:?}", activity.spec.state.state_name()),
                 arguments,
             ) {
                 Ok(arguments) => arguments,
-                Err(cause) => return fail_query_evaluation(ctx, activity, cause).await,
+                Err(cause) => {
+                    return ctx
+                        .complete_activity_as_failure(
+                            activity,
+                            Some(QUERY_EVALUATION_ERROR.to_string()),
+                            Some(cause),
+                        )
+                        .await;
+                }
             },
             // ASL hands the effective input to the task when the state gives no Arguments.
             None => activity.spec.input.clone(),
         };
-        let deadline = match Self::deadline(&activity, task, ctx.now()) {
+        let deadline = match Self::deadline(ctx.evaluator(), &activity, task, ctx.now()) {
             Ok(deadline) => deadline,
             Err(DeadlineError::Inconsistent(reason)) => {
-                return terminate_inconsistent(ctx, activity, reason).await;
+                return terminate_activity(ctx, activity, Termination::inconsistent(reason)).await;
             }
             Err(DeadlineError::Evaluation(cause)) => {
-                return fail_query_evaluation(ctx, activity, cause).await;
+                return ctx
+                    .complete_activity_as_failure(
+                        activity,
+                        Some(QUERY_EVALUATION_ERROR.to_string()),
+                        Some(cause),
+                    )
+                    .await;
             }
         };
         let now = ctx.now();
@@ -149,19 +222,20 @@ impl TaskStateReconciler {
             }
             JobState::Failed { error, cause } => {
                 // TODO: Retry and Catch are not implemented; a failed job ends its step as a failure.
-                complete_failed_step(ctx, activity, Some(error.clone()), cause.clone()).await
+                ctx.complete_activity_as_failure(activity, Some(error.clone()), cause.clone())
+                    .await
             }
             JobState::Terminated { termination } => {
                 terminate_activity(ctx, activity, termination.clone()).await
             }
             JobState::Cancelled => {
-                terminate_inconsistent(
+                terminate_activity(
                     ctx,
                     activity,
-                    format!(
+                    Termination::inconsistent(format!(
                         "the job {} was cancelled without a stop of its step",
                         job.meta.key()
-                    ),
+                    )),
                 )
                 .await
             }
@@ -190,7 +264,8 @@ impl TaskStateReconciler {
             ),
         };
         let reason = termination.reason.clone();
-        complete_failed_step(ctx, activity, Some(TIMEOUT_ERROR.to_string()), Some(reason)).await?;
+        ctx.complete_activity_as_failure(activity, Some(TIMEOUT_ERROR.to_string()), Some(reason))
+            .await?;
         job.enter_terminated(termination, ctx.now());
         ctx.txn().update_job(job).await;
         Ok(())
@@ -205,44 +280,41 @@ impl TaskStateReconciler {
         result: &Value,
         continuation: Continuation,
     ) -> Result<(), ExecutionError> {
-        let context = EvaluationContext {
-            input: &activity.spec.input,
-            variables: &activity.spec.variables,
-            result: Some(result),
-        };
-        let output = match &task.output {
-            Some(output) => match spica_jsonata::evaluate_value(output, context) {
-                Ok(output) => output,
-                Err(error) => {
-                    let cause = format!(
-                        "the Output of {:?} could not be evaluated: {error}",
-                        activity.spec.state.state_name()
-                    );
-                    return fail_query_evaluation(ctx, activity, cause).await;
-                }
-            },
-            None => result.clone(),
-        };
-        let assigned = match &task.assign {
-            Some(assign) => {
-                let mut assigned = Map::with_capacity(assign.0.len());
-                for (name, value) in &assign.0 {
-                    match spica_jsonata::evaluate_value(value, context) {
-                        Ok(value) => {
-                            assigned.insert(name.clone(), value);
-                        }
-                        Err(error) => {
-                            let cause = format!(
-                                "the Assign of {:?} for the variable {name:?} could not be evaluated: {error}",
-                                activity.spec.state.state_name()
-                            );
-                            return fail_query_evaluation(ctx, activity, cause).await;
-                        }
-                    }
-                }
-                Some(assigned)
+        let description = format!("the Output of {:?}", activity.spec.state.state_name());
+        let output = match ctx.evaluator().evaluate_output_with_result(
+            &activity,
+            result,
+            &task.output,
+            description,
+        ) {
+            Ok(output) => output,
+            Err(cause) => {
+                return ctx
+                    .complete_activity_as_failure(
+                        activity,
+                        Some(QUERY_EVALUATION_ERROR.to_string()),
+                        Some(cause),
+                    )
+                    .await;
             }
-            None => None,
+        };
+        let owner = format!("the Assign of {:?}", activity.spec.state.state_name());
+        let assigned = match ctx.evaluator().evaluate_assign_with_result(
+            &activity,
+            result,
+            &task.assign,
+            owner,
+        ) {
+            Ok(assigned) => assigned,
+            Err(cause) => {
+                return ctx
+                    .complete_activity_as_failure(
+                        activity,
+                        Some(QUERY_EVALUATION_ERROR.to_string()),
+                        Some(cause),
+                    )
+                    .await;
+            }
         };
         info!(activity = %activity.meta.key(), "a task completed");
         activity.enter_completed(output, continuation, assigned, ctx.now());
@@ -253,6 +325,7 @@ impl TaskStateReconciler {
     /// The instant the job must settle by, evaluated when the job is created so every look reads the same
     /// deadline.
     fn deadline(
+        evaluator: &Evaluator,
         activity: &Activity,
         task: &CompiledTaskState,
         now: i64,
@@ -267,12 +340,13 @@ impl TaskStateReconciler {
         let seconds = match timeout {
             CompiledTaskTimeoutSeconds::Literal(seconds) => *seconds,
             CompiledTaskTimeoutSeconds::Expr(expression) => {
-                let value = evaluate_field(
-                    activity,
-                    &description,
-                    &Value::String(expression.as_str().to_string()),
-                )
-                .map_err(DeadlineError::Evaluation)?;
+                let value = evaluator
+                    .evaluate_field(
+                        activity,
+                        &description,
+                        &Value::String(expression.as_str().to_string()),
+                    )
+                    .map_err(DeadlineError::Evaluation)?;
                 evaluated_seconds(&value).ok_or_else(|| {
                     DeadlineError::Evaluation(format!(
                         "{description} evaluated to {value}, which is not a positive integer no greater than {MAX_TASK_SECONDS}"

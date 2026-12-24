@@ -1,9 +1,9 @@
 use async_trait::async_trait;
-use tracing::{debug, info};
+use tracing::{error, info};
 
 use spica_protocol::{
-    Activity, ActivityState, ChangeKind, Event, Fiber, FiberOwner, Job, Object, ObjectKey,
-    StopCause, Termination,
+    Activity, ActivityState, ChangeKind, Event, FiberOwner, Object, ObjectKey, StopCause,
+    Termination,
 };
 
 use super::states;
@@ -68,12 +68,11 @@ impl TaskDispatcher for ActivityTaskDispatcher {
     }
 }
 
-/// Reconciles an Activity: it checks the fiber it belongs to is still active, then hands the compiled state
-/// the Activity carries to the reconciler for its type.
+/// Reconciles an Activity: hands the compiled state the Activity carries to the reconciler for its type.
 ///
-/// The ownership failures — a missing owner or a recreated one — belong here because no state can run
-/// without a frame to record its outcome on. What a state means, its transitions and data, belongs to
-/// the state's own reconciler, so nothing outside it has to know a state's type.
+/// The owning fiber tells this step when to stop or leave through the Activity's own row; a running step
+/// only follows what that row records. What a state means, its transitions and data, belongs to the state's
+/// own reconciler, so nothing outside it has to know a state's type.
 struct ActivityReconciler {
     key: ObjectKey,
 }
@@ -91,174 +90,41 @@ impl Task for ActivityReconciler {
         // A marked Activity's job is to leave: it does not need its owner to still be readable, and a
         // terminal one is removed just the same.
         if activity.meta.deletion_timestamp.is_some() {
-            return self.reconcile_deletion(ctx, activity).await;
+            return states::StateMachine::for_activity(&activity)
+                .reconcile_deletion(ctx, activity)
+                .await;
         }
         // A stop recorded on the step — by its frame or by a look of the step itself — ends its work and
         // settles on the outcome that stop implies.
         if let Some(cause) = activity.spec.stop.clone() {
-            return reconcile_stop(ctx, activity, cause).await;
+            return states::StateMachine::for_activity(&activity)
+                .reconcile_stop(ctx, activity, cause)
+                .await;
         }
         if activity.status.state != ActivityState::Running {
             return Ok(());
         }
-        let owner = activity.meta.owner.clone();
-        let fiber_key = ObjectKey::from(&owner);
+        // The frame supplies the execution context child frames and jobs are named under. Its stop and
+        // deletion reach this step as writes to this row, so they are not read from the frame here.
+        let fiber_key = ObjectKey::from(&activity.meta.owner);
         let Some(fiber) = ctx.txn().get_fiber(&fiber_key).await? else {
-            return states::terminate_inconsistent(
-                ctx,
-                activity,
-                format!("the fiber {fiber_key} no longer exists"),
-            )
-            .await;
-        };
-        if fiber.meta.uid != owner.uid() {
-            return states::terminate_inconsistent(
-                ctx,
-                activity,
-                format!("the fiber {fiber_key} was recreated after this activity was activated"),
-            )
-            .await;
-        }
-        if fiber.meta.deletion_timestamp.is_some() || fiber.spec.stop.is_some() {
-            // Running the step would write an outcome for a frame that is stopping or on its way out — and
-            // the frame's stop or mark is about to reach this Activity as well.
-            debug!(
+            error!(
                 activity = %self.key,
                 fiber = %fiber_key,
-                "the occupying fiber is stopping or being deleted"
+                "the fiber owning an activity no longer exists"
             );
             return Ok(());
-        }
-        let state = activity.spec.definition.as_ref().clone();
-        states::reconcile_state(ctx, activity, &state, &fiber).await
+        };
+        states::StateMachine::for_activity(&activity)
+            .reconcile(ctx, activity, &fiber)
+            .await
     }
 }
 
-impl ActivityReconciler {
-    // TODO：这里混合了太多东西，应该是每个不同的 State 的 Activity 的实现不同
-    /// Converge a marked step towards deletion: mark every frame and job it owns, then remove the step
-    /// itself once none are left. A child's own reconcile removes it, and its removal wakes this step to look
-    /// again.
-    async fn reconcile_deletion(
-        &self,
-        ctx: &mut ReconcileCtx<'_>,
-        activity: Activity,
-    ) -> Result<(), ExecutionError> {
-        let children = owned_fibers(ctx, &activity).await?;
-        let jobs = owned_jobs(ctx, &activity).await?;
-        if children.is_empty() && jobs.is_empty() {
-            info!(activity = %self.key, "an activity was removed");
-            ctx.txn().delete_activity(activity).await;
-            return Ok(());
-        }
-        let now = ctx.now();
-        for mut child in children {
-            if child.meta.deletion_timestamp.is_some() {
-                debug!(activity = %self.key, fiber = %child.meta.key(), "waiting for a marked frame to be removed");
-                continue;
-            }
-            child.meta.deletion_timestamp = Some(now);
-            child.meta.updated_at = now;
-            info!(activity = %self.key, fiber = %child.meta.key(), "marked an owned frame for deletion");
-            ctx.txn().update_fiber(child).await;
-        }
-        for mut job in jobs {
-            if job.meta.deletion_timestamp.is_some() {
-                debug!(activity = %self.key, job = %job.meta.key(), "waiting for a marked job to be removed");
-                continue;
-            }
-            job.meta.deletion_timestamp = Some(now);
-            job.meta.updated_at = now;
-            info!(activity = %self.key, job = %job.meta.key(), "marked an owned job for deletion");
-            ctx.txn().update_job(job).await;
-        }
-        Ok(())
-    }
-}
-
-// TODO：这里混合了太多东西，应该是每个不同的 State 的 Activity 的实现不同
-/// Carry out a stop on a step: end whatever work it has in flight, then record the end it settled on.
-///
-/// The first look accepts the cause and moves the step to `Cancelling` or `Terminating`; the next one
-/// settles it. The two are separate entries so a crash between them replays the half that is missing, and
-/// so a step with work of its own has somewhere to wait for that work to stop.
-///
-/// The work a step has in flight is the frames it opened, one per Map item, and the Job a Task state handed
-/// to a worker. It records the cause on a frame's `spec`, and writes an owned job's row directly in the same
-/// transaction; first-committer-wins serializes that write with claims and settlements on the job's key.
-/// The child's reconcile settles it, and the child's change wakes this task.
-async fn reconcile_stop(
-    ctx: &mut ReconcileCtx<'_>,
-    mut activity: Activity,
-    cause: StopCause,
-) -> Result<(), ExecutionError> {
-    // A terminal step keeps the outcome it recorded: a stop arriving afterwards has nothing left to end.
-    if activity.status.state.is_terminal() {
-        return Ok(());
-    }
-    let now = ctx.now();
-    let mut moving = false;
-    for mut child in owned_fibers(ctx, &activity).await? {
-        if child.status.state.is_terminal() {
-            continue;
-        }
-        moving = true;
-        if child.spec.stop.as_ref() == Some(&cause) {
-            debug!(activity = %activity.meta.key(), fiber = %child.meta.key(), "waiting for a stopped frame to settle");
-            continue;
-        }
-        child.spec.stop = Some(cause.clone());
-        child.meta.updated_at = now;
-        info!(activity = %activity.meta.key(), fiber = %child.meta.key(), "asked an item frame to stop");
-        ctx.txn().update_fiber(child).await;
-    }
-    for mut job in owned_jobs(ctx, &activity).await? {
-        if job.status.state.is_terminal() {
-            continue;
-        }
-        moving = true;
-        info!(activity = %activity.meta.key(), job = %job.meta.key(), ?cause, "a job was stopped");
-        match &cause {
-            StopCause::Cancel => job.enter_cancelled(now),
-            StopCause::Terminate(termination) => job.enter_terminated(termination.clone(), now),
-        }
-        ctx.txn().update_job(job).await;
-    }
-    // A child that settled under the cause is the event that wakes this task, so the step keeps its
-    // stopping state until none is left.
-    match (&cause, &activity.status.state) {
-        (StopCause::Cancel, ActivityState::Cancelling) => {
-            if moving {
-                return Ok(());
-            }
-            info!(activity = %activity.meta.key(), "an activity was cancelled");
-            activity.enter_cancelled(now);
-        }
-        (StopCause::Cancel, _) => {
-            info!(activity = %activity.meta.key(), "an activity is cancelling");
-            activity.enter_cancelling(now);
-        }
-        (StopCause::Terminate(termination), ActivityState::Terminating { .. }) => {
-            if moving {
-                return Ok(());
-            }
-            info!(activity = %activity.meta.key(), reason = %termination.reason, "an activity was terminated");
-            activity.enter_terminated(termination.clone(), now);
-        }
-        (StopCause::Terminate(termination), _) => {
-            info!(activity = %activity.meta.key(), "an activity is terminating");
-            activity.enter_terminating(termination.clone(), now);
-        }
-    }
-    ctx.txn().update_activity(activity).await;
-    Ok(())
-}
-
-// TODO：这里混合了太多东西，应该是每个不同的 State 的 Activity 的实现不同
 /// Decide the step cannot go on and record the termination on its spec.
 ///
-/// The next look carries the stop out through [`reconcile_stop`], stopping whatever work the step still
-/// has in flight and settling on the outcome the termination implies.
+/// The next look carries the stop out through the reconciler for the step's state, stopping whatever work
+/// the step still has in flight and settling on the outcome the termination implies.
 pub(super) async fn terminate_activity(
     ctx: &mut ReconcileCtx<'_>,
     mut activity: Activity,
@@ -272,41 +138,6 @@ pub(super) async fn terminate_activity(
     activity.meta.updated_at = ctx.now();
     ctx.txn().update_activity(activity).await;
     Ok(())
-}
-
-// TODO：这个函数的名称有点奇怪
-/// Every frame this step opened for its items, addressed by the step's own reference so a recreated step's
-/// children are not taken for this one's.
-pub(super) async fn owned_fibers(
-    ctx: &mut ReconcileCtx<'_>,
-    activity: &Activity,
-) -> Result<Vec<Fiber>, ExecutionError> {
-    let owner = activity.meta.reference();
-    Ok(ctx
-        .txn()
-        .list_fibers()
-        .await?
-        .into_iter()
-        .filter(
-            |fiber| matches!(&fiber.meta.owner, FiberOwner::Activity(parent) if parent == &owner),
-        )
-        .collect())
-}
-
-/// Every Job this step created, addressed by the step's own reference so a recreated step's jobs are not
-/// taken for this one's.
-pub(super) async fn owned_jobs(
-    ctx: &mut ReconcileCtx<'_>,
-    activity: &Activity,
-) -> Result<Vec<Job>, ExecutionError> {
-    let owner = activity.meta.reference();
-    Ok(ctx
-        .txn()
-        .list_jobs()
-        .await?
-        .into_iter()
-        .filter(|job| job.meta.owner == owner)
-        .collect())
 }
 
 #[cfg(test)]
@@ -1342,112 +1173,29 @@ mod tests {
         assert_eq!(removed.meta.deletion_timestamp, Some(200));
     }
 
-    /// A frame being deleted stops its step: running it would only write an outcome nobody will read, and
-    /// the frame's mark is about to reach this Activity anyway.
+    /// A marked Choice removes itself without checking for children: it never opens item or branch frames,
+    /// so whatever rows name it as owner do not hold it back.
     #[tokio::test]
-    async fn an_activity_whose_fiber_is_being_deleted_stages_nothing() {
-        let version = version("orders", PASS_OUTPUT);
-        let (run, mut frame, activity) = started(&version, json!({}), "Init");
-        frame.meta.deletion_timestamp = Some(200);
-        let deps = seeded(&version, &run, &frame, &activity).await;
-
-        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
-
-        assert!(
-            batch.events().is_empty(),
-            "a step of a deleted frame must not append an entry"
-        );
-    }
-
-    /// A frame being stopped stops its step: running it would only write an outcome the frame is already
-    /// ending, and the stop is about to reach this Activity anyway.
-    #[tokio::test]
-    async fn an_activity_whose_fiber_is_stopping_stages_nothing() {
-        let version = version("orders", PASS_OUTPUT);
-        let (run, mut frame, activity) = started(&version, json!({}), "Init");
-        frame.spec.stop = Some(StopCause::Cancel);
-        let deps = seeded(&version, &run, &frame, &activity).await;
-
-        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
-
-        assert!(
-            batch.events().is_empty(),
-            "a step of a stopping frame must not append an entry"
-        );
-    }
-
-    /// A step whose frame is gone cannot record an outcome anywhere, so it terminates itself instead of
-    /// running the state.
-    #[tokio::test]
-    async fn an_activity_whose_fiber_is_gone_terminates_itself() {
-        let version = version("orders", PASS_OUTPUT);
-        let (run, _frame, activity) = started(&version, json!({}), "Init");
-        let deps = TestSeams::open();
-        let storage = deps.storage();
-        let mut txn = crate::testing::txn(&storage);
-        txn.create_flow_version(version.clone());
-        txn.create_execution(run.clone());
-        txn.create_activity(activity.clone());
-        let batch = txn.into_batch();
-        crate::testing::apply_events(&deps.storage(), batch.events()).await;
+    async fn a_marked_choice_removes_itself_without_reading_children() {
+        let definition = r#"{"StartAt":"Choose","States":{
+            "Choose":{"Type":"Choice","Choices":[{"Condition":true,"Next":"Done"}]},
+            "Done":{"Type":"Pass","End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, mut activity) = started(&version, json!({}), "Choose");
+        activity.meta.deletion_timestamp = Some(150);
+        let stray = item(&run, &activity, 0, ExecutionState::Running);
+        let deps = seeded_with_fibers(&version, &run, &frame, &activity, vec![stray]).await;
 
         let batch = stage(&reconcile(activity.meta.key()), &deps).await;
 
         let events = batch.events();
-        assert_eq!(events.len(), 1, "deciding to terminate is one entry");
-        let Object::Activity(accepted) = &events[0].object else {
+        assert_eq!(events.len(), 1, "removing itself is one entry");
+        assert_eq!(events[0].kind, ChangeKind::Deleted);
+        let Object::Activity(removed) = &events[0].object else {
             panic!("the entry carries the Activity");
         };
-        assert!(
-            matches!(accepted.spec.stop, Some(StopCause::Terminate(_))),
-            "the step records the verdict on its spec"
-        );
-        assert_eq!(accepted.status.state, ActivityState::Running);
-        crate::testing::apply_events(&deps.storage(), events).await;
-
-        let updated = reconcile_activity_until_terminal(accepted, &deps).await;
-        let ActivityState::Terminated { termination } = &updated.status.state else {
-            panic!("the step was terminated: {:?}", updated.status.state);
-        };
-        assert!(
-            termination.reason.contains("no longer exists"),
-            "the reason names the missing frame: {}",
-            termination.reason
-        );
-    }
-
-    /// A step whose frame was recreated is not the step that frame activated: the uid mismatch terminates
-    /// the step instead of running under the replacement.
-    #[tokio::test]
-    async fn an_activity_whose_fiber_was_recreated_terminates_itself() {
-        let version = version("orders", PASS_OUTPUT);
-        let (run, mut frame, activity) = started(&version, json!({}), "Init");
-        frame.meta.uid = ObjectUid::from(999u128);
-        let deps = seeded(&version, &run, &frame, &activity).await;
-
-        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
-
-        let events = batch.events();
-        assert_eq!(events.len(), 1, "deciding to terminate is one entry");
-        let Object::Activity(accepted) = &events[0].object else {
-            panic!("the entry carries the Activity");
-        };
-        assert!(
-            matches!(accepted.spec.stop, Some(StopCause::Terminate(_))),
-            "the step records the verdict on its spec"
-        );
-        assert_eq!(accepted.status.state, ActivityState::Running);
-        crate::testing::apply_events(&deps.storage(), events).await;
-
-        let updated = reconcile_activity_until_terminal(accepted, &deps).await;
-        let ActivityState::Terminated { termination } = &updated.status.state else {
-            panic!("the step was terminated: {:?}", updated.status.state);
-        };
-        assert!(
-            termination.reason.contains("recreated"),
-            "the reason names the recreated frame: {}",
-            termination.reason
-        );
+        assert_eq!(removed.meta.key(), activity.meta.key());
     }
 
     /// A marked Activity raises its reconciler even after it finished: it still has itself to remove.
