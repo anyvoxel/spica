@@ -18,19 +18,14 @@ pub struct ActivityTaskDispatcher;
 impl TaskDispatcher for ActivityTaskDispatcher {
     fn changed(&self, event: &Event, queue: &Enqueuer) {
         match &event.object {
-            Object::Activity(activity)
-                if event.kind != ChangeKind::Deleted
-                    && (!activity.status.state.is_terminal()
-                        || activity.meta.deletion_timestamp.is_some()) =>
-            {
-                // A marked Activity still has work even when it is terminal: removing itself. An Activity
-                // that is stopping has its end still to record.
+            Object::Activity(activity) if event.kind != ChangeKind::Deleted => {
+                // Whether the step still has work — a stop to settle, a deletion in flight — is the
+                // reconciler's to read from the row, so the dispatch does not repeat its state checks.
                 queue.enqueue(Box::new(ActivityReconciler {
                     key: activity.meta.key(),
                 }));
             }
-            // A terminal Activity has nothing left to run: its outcome is the run's to read. A removed one
-            // cannot be read at all.
+            // A removed step cannot be read.
             Object::Activity(_) => {}
             // A step owns no frame's progress, but the frames it opened — one per Map item — are what it
             // aggregates, and their removal is what tells a marked step its last child is gone.
