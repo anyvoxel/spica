@@ -94,40 +94,39 @@ impl JobState {
 
 impl Job {
     /// A worker took the job until `lease_until`.
-    pub fn enter_running(&mut self, claim: JobClaim, now: i64) {
-        self.enter(JobState::Running { claim }, now);
+    pub fn enter_running(&mut self, claim: JobClaim) {
+        self.enter(JobState::Running { claim });
     }
 
     /// The job is claimable again: its lease ran out unsettled, or — once retry exists — a failed
     /// attempt is re-armed on the same row.
-    pub fn enter_pending(&mut self, now: i64) {
-        self.enter(JobState::Pending, now);
+    pub fn enter_pending(&mut self) {
+        self.enter(JobState::Pending);
     }
 
     /// The worker handed `output` back.
-    pub fn enter_completed(&mut self, output: Value, now: i64) {
-        self.enter(JobState::Completed { output }, now);
+    pub fn enter_completed(&mut self, output: Value) {
+        self.enter(JobState::Completed { output });
     }
 
     /// The worker reported the job as failed.
-    pub fn enter_failed(&mut self, error: String, cause: Option<String>, now: i64) {
-        self.enter(JobState::Failed { error, cause }, now);
+    pub fn enter_failed(&mut self, error: String, cause: Option<String>) {
+        self.enter(JobState::Failed { error, cause });
     }
 
     /// The owning Activity's stop reached the job before it was settled.
-    pub fn enter_cancelled(&mut self, now: i64) {
-        self.enter(JobState::Cancelled, now);
+    pub fn enter_cancelled(&mut self) {
+        self.enter(JobState::Cancelled);
     }
 
     /// The engine stopped the job and the termination is its outcome.
-    pub fn enter_terminated(&mut self, termination: Termination, now: i64) {
-        self.enter(JobState::Terminated { termination }, now);
+    pub fn enter_terminated(&mut self, termination: Termination) {
+        self.enter(JobState::Terminated { termination });
     }
 
-    /// The one place a job moves, so a caller cannot change the state without moving updated_at with it.
-    fn enter(&mut self, state: JobState, now: i64) {
+    /// The one place a job moves, so no caller changes its state by accident.
+    fn enter(&mut self, state: JobState) {
         self.status.state = state;
-        self.meta.updated_at = now;
     }
 }
 
@@ -252,9 +251,9 @@ mod tests {
         );
     }
 
-    /// A job's address starts with its run's name, and a moving status records when it moved.
+    /// A job's address starts with its run's name, and a transition moves no address.
     #[test]
-    fn transitions_move_updated_at_and_keep_the_address() {
+    fn transitions_keep_the_address() {
         let mut job = pending_job();
         let key = job.meta.key();
         assert_eq!(
@@ -263,18 +262,13 @@ mod tests {
             "the name is the run's name plus the generated-name sequence"
         );
 
-        job.enter_running(
-            JobClaim {
-                worker: "workers-a".to_string(),
-                lease_until: 120,
-            },
-            101,
-        );
-        assert_eq!(job.meta.updated_at, 101);
+        job.enter_running(JobClaim {
+            worker: "workers-a".to_string(),
+            lease_until: 120,
+        });
         assert_eq!(job.meta.key(), key, "a transition moves no address");
 
-        job.enter_pending(102);
-        assert_eq!(job.meta.updated_at, 102);
+        job.enter_pending();
         assert_eq!(job.status.state, JobState::Pending);
     }
 }

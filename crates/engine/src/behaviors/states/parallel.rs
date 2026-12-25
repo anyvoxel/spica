@@ -130,7 +130,7 @@ impl StateReconciler for ParallelStateReconciler<'_> {
             }
         };
         debug!(activity = %activity.meta.key(), branches = children.len(), "a parallel state completed");
-        activity.enter_completed(output, continuation, assigned, ctx.now());
+        activity.enter_completed(output, continuation, assigned);
         ctx.txn().update_activity(activity).await;
         Ok(())
     }
@@ -154,7 +154,6 @@ impl StateReconciler for ParallelStateReconciler<'_> {
                 continue;
             }
             child.meta.deletion_timestamp = Some(now);
-            child.meta.updated_at = now;
             info!(activity = %activity.meta.key(), fiber = %child.meta.key(), "marked an owned frame for deletion");
             ctx.txn().update_fiber(child).await;
         }
@@ -172,7 +171,6 @@ impl StateReconciler for ParallelStateReconciler<'_> {
         if activity.status.state.is_terminal() {
             return Ok(());
         }
-        let now = ctx.now();
         let mut moving = false;
         for mut child in child_fibers(ctx, &activity).await? {
             if child.status.state.is_terminal() {
@@ -184,7 +182,6 @@ impl StateReconciler for ParallelStateReconciler<'_> {
                 continue;
             }
             child.spec.stop = Some(cause.clone());
-            child.meta.updated_at = now;
             info!(activity = %activity.meta.key(), fiber = %child.meta.key(), "asked an item frame to stop");
             ctx.txn().update_fiber(child).await;
         }
@@ -201,7 +198,6 @@ impl ParallelStateReconciler<'_> {
         error: Option<String>,
         cause: Option<String>,
     ) -> Result<(), ExecutionError> {
-        let now = ctx.now();
         for child in children {
             if child.status.state.is_terminal()
                 || child.spec.stop.as_ref() == Some(&StopCause::Cancel)
@@ -210,7 +206,6 @@ impl ParallelStateReconciler<'_> {
             }
             let mut child = child.clone();
             child.spec.stop = Some(StopCause::Cancel);
-            child.meta.updated_at = now;
             debug!(activity = %activity.meta.key(), fiber = %child.meta.key(), "cancelling a branch frame of a failed parallel");
             ctx.txn().update_fiber(child).await;
         }

@@ -796,9 +796,8 @@ async fn a_wait_state_suspends_until_its_deadline_then_continues() {
         .status
         .wait_until
         .expect("the wait recorded when it can continue");
-    assert_eq!(
-        until,
-        waiting.meta.updated_at + 1,
+    assert!(
+        (waiting.meta.updated_at..=waiting.meta.updated_at + 1).contains(&until),
         "the deadline is one second after the wait began"
     );
 
@@ -959,7 +958,10 @@ async fn a_restart_rearms_a_waiting_activity_from_its_deadline() {
         .status
         .wait_until
         .expect("the wait recorded when it can continue");
-    assert_eq!(until, waiting.meta.updated_at + 2);
+    assert!(
+        (waiting.meta.updated_at..=waiting.meta.updated_at + 2).contains(&until),
+        "the deadline is two seconds after the wait began"
+    );
     drop(engine);
     tokio::time::sleep(Duration::from_millis(50)).await;
 

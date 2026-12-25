@@ -59,7 +59,7 @@ impl BatchHeader {
     }
 }
 
-pub fn encode_batch(batch: &Batch, created_at: i64) -> Result<Vec<Record>, LogRecordError> {
+pub fn encode_batch(batch: &Batch) -> Result<Vec<Record>, LogRecordError> {
     let id = Ulid::new().to_bytes();
     let count = u32::try_from(batch.events().len())
         .map_err(|_| LogRecordError::InvalidHeader(BATCH_COUNT_HEADER))?;
@@ -77,7 +77,7 @@ pub fn encode_batch(batch: &Batch, created_at: i64) -> Result<Vec<Record>, LogRe
                 .map_err(LogRecordError::PayloadEncode)?
                 .into();
             Ok(Record {
-                created_at,
+                created_at: event.timestamp,
                 headers: vec![
                     header_entry(BATCH_ID_HEADER, id.to_vec()),
                     header_entry(BATCH_INDEX_HEADER, index.to_be_bytes().to_vec()),
@@ -125,8 +125,7 @@ mod tests {
     use super::*;
 
     use crate::flow::{Flow, FlowKind, FlowSpec, FlowStatus};
-    use crate::object::{NoOwner, Object, ObjectMeta, ObjectName, ObjectUid};
-    use crate::types::ChangeKind;
+    use crate::object::{NoOwner, ObjectMeta, ObjectName, ObjectUid};
 
     fn batch() -> Batch {
         let flow = Flow {
@@ -140,21 +139,19 @@ mod tests {
             status: FlowStatus { latest_version: 1 },
         };
         Batch::new(vec![
-            Event::created(flow.clone()),
-            Event {
-                kind: ChangeKind::Modified,
-                object: Object::Flow(flow),
-            },
+            Event::created(flow.clone(), 42),
+            Event::modified(flow, 43),
         ])
     }
 
     #[test]
-    fn a_batch_round_trips_through_records_with_one_timestamp() {
+    fn a_batch_round_trips_through_records_with_each_event_timestamp() {
         let original = batch();
-        let records = encode_batch(&original, 42).expect("the batch encodes");
+        let records = encode_batch(&original).expect("the batch encodes");
 
         assert_eq!(records.len(), original.events().len());
-        assert!(records.iter().all(|record| record.created_at == 42));
+        assert_eq!(records[0].created_at, 42);
+        assert_eq!(records[1].created_at, 43);
         for (index, record) in records.iter().enumerate() {
             let header = BatchHeader::decode(record).expect("the header decodes");
             assert_eq!(header.id(), BatchHeader::decode(&records[0]).unwrap().id());
@@ -169,7 +166,7 @@ mod tests {
 
     #[test]
     fn missing_or_invalid_batch_headers_are_rejected() {
-        let mut records = encode_batch(&batch(), 42).expect("the batch encodes");
+        let mut records = encode_batch(&batch()).expect("the batch encodes");
         records[0]
             .headers
             .retain(|header| header.key != BATCH_COUNT_HEADER);
@@ -178,7 +175,7 @@ mod tests {
             Err(LogRecordError::MissingHeader(BATCH_COUNT_HEADER))
         ));
 
-        let mut records = encode_batch(&batch(), 42).expect("the batch encodes");
+        let mut records = encode_batch(&batch()).expect("the batch encodes");
         records[0]
             .headers
             .iter_mut()

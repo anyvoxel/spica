@@ -135,7 +135,6 @@ pub(super) async fn terminate_activity(
     }
     info!(activity = %activity.meta.key(), code = ?termination.code, reason = %termination.reason, "an activity terminated itself");
     activity.spec.stop = Some(StopCause::Terminate(termination));
-    activity.meta.updated_at = ctx.now();
     ctx.txn().update_activity(activity).await;
     Ok(())
 }
@@ -1211,7 +1210,7 @@ mod tests {
         };
         activity.meta.deletion_timestamp = Some(200);
 
-        ActivityTaskDispatcher.changed(&Event::modified(activity.clone()), &queue);
+        ActivityTaskDispatcher.changed(&Event::modified(activity.clone(), 100), &queue);
 
         assert_eq!(handed_out(&runnable_tasks), Some(activity.meta.key()));
     }
@@ -1225,7 +1224,7 @@ mod tests {
         activity.spec.stop = Some(StopCause::Cancel);
         activity.status.state = ActivityState::Cancelling;
 
-        ActivityTaskDispatcher.changed(&Event::modified(activity.clone()), &queue);
+        ActivityTaskDispatcher.changed(&Event::modified(activity.clone(), 100), &queue);
 
         assert_eq!(handed_out(&runnable_tasks), Some(activity.meta.key()));
     }
@@ -1237,7 +1236,7 @@ mod tests {
         let version = version("orders", PASS_THROUGH);
         let (_run, _frame, activity) = started(&version, json!({}), "Init");
 
-        ActivityTaskDispatcher.changed(&Event::deleted(activity), &queue);
+        ActivityTaskDispatcher.changed(&Event::deleted(activity, 100), &queue);
 
         assert!(handed_out(&runnable_tasks).is_none());
     }
@@ -1722,11 +1721,11 @@ mod tests {
         let (run, _frame, activity) = started(&version, json!({}), "Each");
         let child = item(&run, &activity, 0, ExecutionState::Running);
 
-        ActivityTaskDispatcher.changed(&Event::modified(child.clone()), &enqueuer);
+        ActivityTaskDispatcher.changed(&Event::modified(child.clone(), 100), &enqueuer);
         assert_eq!(handed_out(&runnable_tasks), Some(activity.meta.key()));
 
         let (second, second_jobs, _seams) = queue();
-        ActivityTaskDispatcher.changed(&Event::deleted(child), &second);
+        ActivityTaskDispatcher.changed(&Event::deleted(child, 100), &second);
         assert_eq!(handed_out(&second_jobs), Some(activity.meta.key()));
     }
 

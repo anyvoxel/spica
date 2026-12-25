@@ -81,7 +81,7 @@ mod tests {
     fn a_broadcast_change_reaches_the_queue() {
         let (informer, runnable_tasks, _seams) = informer(vec![Arc::new(RaisesTasks)]);
 
-        informer.broadcast(&Batch::new(vec![Event::modified(flow("c", 1))]));
+        informer.broadcast(&Batch::new(vec![Event::modified(flow("c", 1), 1)]));
 
         assert_eq!(
             handed_out(&runnable_tasks),

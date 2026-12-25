@@ -14,31 +14,36 @@ pub enum ChangeKind {
 
 /// One durable state change. It carries the **full post-change value** of its object, so folding a
 /// batch never has to reconstruct a field from an earlier event; a delete carries the row it removed.
+///
+/// The timestamp is when this change happened, and the object's `updated_at` is stamped from it so the
+/// snapshot and the event always agree.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {
     pub kind: ChangeKind,
     pub object: Object,
+    pub timestamp: i64,
 }
 
 impl Event {
-    pub fn created(object: impl Into<Object>) -> Self {
-        Self {
-            kind: ChangeKind::Created,
-            object: object.into(),
-        }
+    pub fn created(object: impl Into<Object>, timestamp: i64) -> Self {
+        Self::new(ChangeKind::Created, object, timestamp)
     }
 
-    pub fn modified(object: impl Into<Object>) -> Self {
-        Self {
-            kind: ChangeKind::Modified,
-            object: object.into(),
-        }
+    pub fn modified(object: impl Into<Object>, timestamp: i64) -> Self {
+        Self::new(ChangeKind::Modified, object, timestamp)
     }
 
-    pub fn deleted(object: impl Into<Object>) -> Self {
+    pub fn deleted(object: impl Into<Object>, timestamp: i64) -> Self {
+        Self::new(ChangeKind::Deleted, object, timestamp)
+    }
+
+    fn new(kind: ChangeKind, object: impl Into<Object>, timestamp: i64) -> Self {
+        let mut object = object.into();
+        object.set_updated_at(timestamp);
         Self {
-            kind: ChangeKind::Deleted,
-            object: object.into(),
+            kind,
+            object,
+            timestamp,
         }
     }
 }

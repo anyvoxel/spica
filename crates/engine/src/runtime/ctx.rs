@@ -38,7 +38,11 @@ pub struct ReconcileCtx<'a> {
 impl<'a> ReconcileCtx<'a> {
     pub(crate) fn new(deps: &'a Deps) -> Result<Self, ExecutionError> {
         Ok(Self {
-            txn: Txn::new_tracked(deps.storage.as_ref(), Arc::clone(&deps.committer))?,
+            txn: Txn::new_tracked(
+                deps.storage.as_ref(),
+                Arc::clone(&deps.committer),
+                Arc::clone(&deps.clock),
+            )?,
             evaluator: Evaluator,
             clock: Arc::clone(&deps.clock),
             uids: Arc::clone(&deps.uids),
@@ -132,7 +136,6 @@ impl<'a> ReconcileCtx<'a> {
             Value::Null,
             Continuation::End(Ending::Fail { error, cause }),
             None,
-            self.now(),
         );
         self.txn().update_activity(activity).await;
         Ok(())

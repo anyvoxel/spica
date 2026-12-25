@@ -3,235 +3,364 @@ use spica_protocol::{
     Activity, Batch, ChangeKind, Event, Execution, ExecutionError, Fiber, Flow, FlowVersion, Job,
     Object, ObjectKey,
 };
-use spica_storage::{ActivityFilter, Mutation, ReadSet, Session, Storage, WriteSet};
+use spica_storage::{ActivityFilter, Storage, Transaction};
 use std::sync::Arc;
 
-use crate::runtime::committer::{ActiveTransaction, Committer};
+use crate::runtime::committer::{ActiveTransaction, Committer, ReadSet, WriteSet};
+use crate::runtime::deps::Clock;
 
-/// One reconcile's writes, staged in a snapshot session and read back through it.
+/// Apply one event to a transaction as a blind put or delete: the single fold both the applier and a
+/// reconcile use, so what a reconcile reads back is what replay will project.
+pub(crate) fn apply_event<T: Transaction + ?Sized>(
+    transaction: &mut T,
+    event: &Event,
+) -> Result<(), ExecutionError> {
+    match (&event.object, event.kind) {
+        (Object::Flow(flow), ChangeKind::Deleted) => transaction.delete_flow(&flow.meta.key()),
+        (Object::Flow(flow), _) => transaction.put_flow(flow.clone()),
+        (Object::FlowVersion(version), ChangeKind::Deleted) => {
+            transaction.delete_flow_version(&version.meta.key())
+        }
+        (Object::FlowVersion(version), _) => transaction.put_flow_version(version.clone()),
+        (Object::Execution(execution), ChangeKind::Deleted) => {
+            transaction.delete_execution(&execution.meta.key())
+        }
+        (Object::Execution(execution), _) => transaction.put_execution(execution.clone()),
+        (Object::Fiber(fiber), ChangeKind::Deleted) => transaction.delete_fiber(&fiber.meta.key()),
+        (Object::Fiber(fiber), _) => transaction.put_fiber(fiber.clone()),
+        (Object::Activity(activity), ChangeKind::Deleted) => {
+            transaction.delete_activity(&activity.meta.key())
+        }
+        (Object::Activity(activity), _) => transaction.put_activity(activity.clone()),
+        (Object::Job(job), ChangeKind::Deleted) => transaction.delete_job(&job.meta.key()),
+        (Object::Job(job), _) => transaction.put_job(job.clone()),
+    }
+}
+
+/// One reconcile's writes, staged in a snapshot transaction and read back through it.
 ///
 /// Writes are blind puts and deletes under their keys; whether they may commit against the snapshot they
 /// were computed from is decided by the committer when the batch is reserved.
 pub struct Txn<'a> {
-    session: Box<dyn Session + 'a>,
+    transaction: Box<dyn Transaction + 'a>,
+    reads: ReadSet,
+    writes: WriteSet,
     events: Vec<Event>,
     /// The first staged write that failed: a batch missing a write it was asked for must not land silently,
     /// so the fault fails the whole batch.
     fault: Option<String>,
     active: Option<ActiveTransaction>,
+    /// The clock a reconcile's events take their timestamp from; folding decoded events needs none.
+    clock: Option<Arc<dyn Clock>>,
 }
 
 impl<'a> Txn<'a> {
+    #[cfg(test)]
     pub(crate) fn new(storage: &'a dyn Storage) -> Result<Self, ExecutionError> {
         Ok(Self {
-            session: storage.begin()?,
+            transaction: storage.begin_write()?,
+            reads: ReadSet::default(),
+            writes: WriteSet::default(),
             events: Vec::new(),
             fault: None,
             active: None,
+            clock: None,
         })
     }
 
     pub(crate) fn new_tracked(
         storage: &'a dyn Storage,
         committer: Arc<Committer>,
+        clock: Arc<dyn Clock>,
     ) -> Result<Self, ExecutionError> {
-        let session = storage.begin()?;
-        let active = committer.track(Lsn::new(session.snapshot()));
+        let transaction = storage.begin_write()?;
+        let active = committer.track(Lsn::new(transaction.snapshot()));
         Ok(Self {
-            session,
+            transaction,
+            reads: ReadSet::default(),
+            writes: WriteSet::default(),
             events: Vec::new(),
             fault: None,
             active: Some(active),
+            clock: Some(clock),
         })
     }
 
-    fn stage_mutation(&mut self, mutation: Mutation) -> bool {
-        match self.session.stage(mutation) {
-            Ok(()) => true,
-            Err(error) => {
-                self.fault.get_or_insert_with(|| error.to_string());
-                false
-            }
-        }
+    /// The timestamp of the next event: the current time for a reconcile's writes, or the object's own
+    /// last time when folding a decoded event back into the projection.
+    fn event_timestamp(&self, fallback: i64) -> i64 {
+        self.clock.as_ref().map_or(fallback, |clock| clock.now())
     }
 
-    pub fn create_flow(&mut self, flow: Flow) {
-        if self.stage_mutation(Mutation::PutFlow(flow.clone())) {
-            self.events.push(Event::created(flow));
+    pub fn create_flow(&mut self, mut flow: Flow) -> Flow {
+        let timestamp = self.event_timestamp(flow.meta.updated_at);
+        if self.clock.is_some() {
+            flow.meta.created_at = timestamp;
         }
+        flow.meta.updated_at = timestamp;
+        let event = Event::created(flow.clone(), timestamp);
+        if self.stage_event(&event) {
+            self.events.push(event);
+        }
+        flow
     }
 
-    pub async fn update_flow(&mut self, flow: Flow) {
-        if self.stage_mutation(Mutation::PutFlow(flow.clone())) {
-            self.events.push(Event::modified(flow));
+    pub async fn update_flow(&mut self, mut flow: Flow) -> Flow {
+        let timestamp = self.event_timestamp(flow.meta.updated_at);
+        flow.meta.updated_at = timestamp;
+        let event = Event::modified(flow.clone(), timestamp);
+        if self.stage_event(&event) {
+            self.events.push(event);
         }
+        flow
     }
 
-    pub async fn delete_flow(&mut self, flow: Flow) {
-        if self.stage_mutation(Mutation::DeleteFlow(flow.meta.key())) {
-            self.events.push(Event::deleted(flow));
+    pub async fn delete_flow(&mut self, mut flow: Flow) -> Flow {
+        let timestamp = self.event_timestamp(flow.meta.updated_at);
+        flow.meta.updated_at = timestamp;
+        let event = Event::deleted(flow.clone(), timestamp);
+        if self.stage_event(&event) {
+            self.events.push(event);
         }
+        flow
     }
 
-    pub fn create_flow_version(&mut self, version: FlowVersion) {
-        if self.stage_mutation(Mutation::PutFlowVersion(version.clone())) {
-            self.events.push(Event::created(version));
+    pub fn create_flow_version(&mut self, mut version: FlowVersion) -> FlowVersion {
+        let timestamp = self.event_timestamp(version.meta.updated_at);
+        if self.clock.is_some() {
+            version.meta.created_at = timestamp;
         }
+        version.meta.updated_at = timestamp;
+        let event = Event::created(version.clone(), timestamp);
+        if self.stage_event(&event) {
+            self.events.push(event);
+        }
+        version
     }
 
-    pub async fn update_flow_version(&mut self, version: FlowVersion) {
-        if self.stage_mutation(Mutation::PutFlowVersion(version.clone())) {
-            self.events.push(Event::modified(version));
+    pub async fn update_flow_version(&mut self, mut version: FlowVersion) -> FlowVersion {
+        let timestamp = self.event_timestamp(version.meta.updated_at);
+        version.meta.updated_at = timestamp;
+        let event = Event::modified(version.clone(), timestamp);
+        if self.stage_event(&event) {
+            self.events.push(event);
         }
+        version
     }
 
-    pub async fn delete_flow_version(&mut self, version: FlowVersion) {
-        if self.stage_mutation(Mutation::DeleteFlowVersion(version.meta.key())) {
-            self.events.push(Event::deleted(version));
+    pub async fn delete_flow_version(&mut self, mut version: FlowVersion) -> FlowVersion {
+        let timestamp = self.event_timestamp(version.meta.updated_at);
+        version.meta.updated_at = timestamp;
+        let event = Event::deleted(version.clone(), timestamp);
+        if self.stage_event(&event) {
+            self.events.push(event);
         }
+        version
     }
 
-    pub fn create_execution(&mut self, execution: Execution) {
-        if self.stage_mutation(Mutation::PutExecution(execution.clone())) {
-            self.events.push(Event::created(execution));
+    pub fn create_execution(&mut self, mut execution: Execution) -> Execution {
+        let timestamp = self.event_timestamp(execution.meta.updated_at);
+        if self.clock.is_some() {
+            execution.meta.created_at = timestamp;
         }
+        execution.meta.updated_at = timestamp;
+        let event = Event::created(execution.clone(), timestamp);
+        if self.stage_event(&event) {
+            self.events.push(event);
+        }
+        execution
     }
 
-    pub async fn update_execution(&mut self, execution: Execution) {
-        if self.stage_mutation(Mutation::PutExecution(execution.clone())) {
-            self.events.push(Event::modified(execution));
+    pub async fn update_execution(&mut self, mut execution: Execution) -> Execution {
+        let timestamp = self.event_timestamp(execution.meta.updated_at);
+        execution.meta.updated_at = timestamp;
+        let event = Event::modified(execution.clone(), timestamp);
+        if self.stage_event(&event) {
+            self.events.push(event);
         }
+        execution
     }
 
-    pub async fn delete_execution(&mut self, execution: Execution) {
-        if self.stage_mutation(Mutation::DeleteExecution(execution.meta.key())) {
-            self.events.push(Event::deleted(execution));
+    pub async fn delete_execution(&mut self, mut execution: Execution) -> Execution {
+        let timestamp = self.event_timestamp(execution.meta.updated_at);
+        execution.meta.updated_at = timestamp;
+        let event = Event::deleted(execution.clone(), timestamp);
+        if self.stage_event(&event) {
+            self.events.push(event);
         }
+        execution
     }
 
-    pub fn create_fiber(&mut self, fiber: Fiber) {
-        if self.stage_mutation(Mutation::PutFiber(fiber.clone())) {
-            self.events.push(Event::created(fiber));
+    pub fn create_fiber(&mut self, mut fiber: Fiber) -> Fiber {
+        let timestamp = self.event_timestamp(fiber.meta.updated_at);
+        if self.clock.is_some() {
+            fiber.meta.created_at = timestamp;
         }
+        fiber.meta.updated_at = timestamp;
+        let event = Event::created(fiber.clone(), timestamp);
+        if self.stage_event(&event) {
+            self.events.push(event);
+        }
+        fiber
     }
 
-    pub async fn update_fiber(&mut self, fiber: Fiber) {
-        if self.stage_mutation(Mutation::PutFiber(fiber.clone())) {
-            self.events.push(Event::modified(fiber));
+    pub async fn update_fiber(&mut self, mut fiber: Fiber) -> Fiber {
+        let timestamp = self.event_timestamp(fiber.meta.updated_at);
+        fiber.meta.updated_at = timestamp;
+        let event = Event::modified(fiber.clone(), timestamp);
+        if self.stage_event(&event) {
+            self.events.push(event);
         }
+        fiber
     }
 
-    pub async fn delete_fiber(&mut self, fiber: Fiber) {
-        if self.stage_mutation(Mutation::DeleteFiber(fiber.meta.key())) {
-            self.events.push(Event::deleted(fiber));
+    pub async fn delete_fiber(&mut self, mut fiber: Fiber) -> Fiber {
+        let timestamp = self.event_timestamp(fiber.meta.updated_at);
+        fiber.meta.updated_at = timestamp;
+        let event = Event::deleted(fiber.clone(), timestamp);
+        if self.stage_event(&event) {
+            self.events.push(event);
         }
+        fiber
     }
 
-    pub fn create_activity(&mut self, activity: Activity) {
-        if self.stage_mutation(Mutation::PutActivity(activity.clone())) {
-            self.events.push(Event::created(activity));
+    pub fn create_activity(&mut self, mut activity: Activity) -> Activity {
+        let timestamp = self.event_timestamp(activity.meta.updated_at);
+        if self.clock.is_some() {
+            activity.meta.created_at = timestamp;
         }
+        activity.meta.updated_at = timestamp;
+        let event = Event::created(activity.clone(), timestamp);
+        if self.stage_event(&event) {
+            self.events.push(event);
+        }
+        activity
     }
 
-    pub async fn update_activity(&mut self, activity: Activity) {
-        if self.stage_mutation(Mutation::PutActivity(activity.clone())) {
-            self.events.push(Event::modified(activity));
+    pub async fn update_activity(&mut self, mut activity: Activity) -> Activity {
+        let timestamp = self.event_timestamp(activity.meta.updated_at);
+        activity.meta.updated_at = timestamp;
+        let event = Event::modified(activity.clone(), timestamp);
+        if self.stage_event(&event) {
+            self.events.push(event);
         }
+        activity
     }
 
-    pub async fn delete_activity(&mut self, activity: Activity) {
-        if self.stage_mutation(Mutation::DeleteActivity(activity.meta.key())) {
-            self.events.push(Event::deleted(activity));
+    pub async fn delete_activity(&mut self, mut activity: Activity) -> Activity {
+        let timestamp = self.event_timestamp(activity.meta.updated_at);
+        activity.meta.updated_at = timestamp;
+        let event = Event::deleted(activity.clone(), timestamp);
+        if self.stage_event(&event) {
+            self.events.push(event);
         }
+        activity
     }
 
-    pub fn create_job(&mut self, job: Job) {
-        if self.stage_mutation(Mutation::PutJob(job.clone())) {
-            self.events.push(Event::created(job));
+    pub fn create_job(&mut self, mut job: Job) -> Job {
+        let timestamp = self.event_timestamp(job.meta.updated_at);
+        if self.clock.is_some() {
+            job.meta.created_at = timestamp;
         }
+        job.meta.updated_at = timestamp;
+        let event = Event::created(job.clone(), timestamp);
+        if self.stage_event(&event) {
+            self.events.push(event);
+        }
+        job
     }
 
-    pub async fn update_job(&mut self, job: Job) {
-        if self.stage_mutation(Mutation::PutJob(job.clone())) {
-            self.events.push(Event::modified(job));
+    pub async fn update_job(&mut self, mut job: Job) -> Job {
+        let timestamp = self.event_timestamp(job.meta.updated_at);
+        job.meta.updated_at = timestamp;
+        let event = Event::modified(job.clone(), timestamp);
+        if self.stage_event(&event) {
+            self.events.push(event);
         }
+        job
     }
 
-    pub async fn delete_job(&mut self, job: Job) {
-        if self.stage_mutation(Mutation::DeleteJob(job.meta.key())) {
-            self.events.push(Event::deleted(job));
+    pub async fn delete_job(&mut self, mut job: Job) -> Job {
+        let timestamp = self.event_timestamp(job.meta.updated_at);
+        job.meta.updated_at = timestamp;
+        let event = Event::deleted(job.clone(), timestamp);
+        if self.stage_event(&event) {
+            self.events.push(event);
         }
+        job
     }
 
     pub async fn get_flow(&mut self, key: &ObjectKey) -> Result<Option<Flow>, ExecutionError> {
-        self.session.get_flow(key).await
+        self.reads.record_key(key.clone());
+        self.transaction.get_flow(key).await
     }
 
     pub async fn get_flow_version(
         &mut self,
         key: &ObjectKey,
     ) -> Result<Option<FlowVersion>, ExecutionError> {
-        self.session.get_flow_version(key).await
+        self.reads.record_key(key.clone());
+        self.transaction.get_flow_version(key).await
     }
 
     pub async fn get_execution(
         &mut self,
         key: &ObjectKey,
     ) -> Result<Option<Execution>, ExecutionError> {
-        self.session.get_execution(key).await
+        self.reads.record_key(key.clone());
+        self.transaction.get_execution(key).await
     }
 
     pub async fn get_fiber(&mut self, key: &ObjectKey) -> Result<Option<Fiber>, ExecutionError> {
-        self.session.get_fiber(key).await
+        self.reads.record_key(key.clone());
+        self.transaction.get_fiber(key).await
     }
 
     pub async fn get_activity(
         &mut self,
         key: &ObjectKey,
     ) -> Result<Option<Activity>, ExecutionError> {
-        self.session.get_activity(key).await
+        self.reads.record_key(key.clone());
+        self.transaction.get_activity(key).await
     }
 
     pub async fn get_job(&mut self, key: &ObjectKey) -> Result<Option<Job>, ExecutionError> {
-        self.session.get_job(key).await
+        self.reads.record_key(key.clone());
+        self.transaction.get_job(key).await
     }
 
     pub async fn list_jobs(&mut self) -> Result<Vec<Job>, ExecutionError> {
-        self.session.list_jobs().await
+        self.reads.record_kind(spica_protocol::ObjectKind::Job);
+        self.transaction.list_jobs().await
     }
 
     pub async fn list_activities(
         &mut self,
         filter: ActivityFilter,
     ) -> Result<Vec<Activity>, ExecutionError> {
-        self.session.list_activities(filter).await
+        self.reads.record_kind(spica_protocol::ObjectKind::Activity);
+        self.transaction.list_activities(filter).await
     }
 
     pub async fn list_fibers(&mut self) -> Result<Vec<Fiber>, ExecutionError> {
-        self.session.list_fibers().await
+        self.reads.record_kind(spica_protocol::ObjectKind::Fiber);
+        self.transaction.list_fibers().await
     }
 
-    pub fn snapshot(&self) -> Lsn {
-        Lsn::new(self.session.snapshot())
-    }
-
-    pub fn read_set(&self) -> &ReadSet {
-        self.session.read_set()
-    }
-
-    pub fn write_set(&self) -> &WriteSet {
-        self.session.write_set()
-    }
-
-    pub(crate) fn finish(mut self) -> (Batch, Option<ActiveTransaction>) {
-        if let Some(active) = &mut self.active {
-            active.set_sets(
-                self.session.read_set().clone(),
-                self.session.write_set().clone(),
-            );
+    pub(crate) fn finish(self) -> (Batch, Option<ActiveTransaction>) {
+        let Self {
+            transaction,
+            reads,
+            writes,
+            events,
+            mut active,
+            ..
+        } = self;
+        if let Some(active) = &mut active {
+            active.set_sets(reads, writes);
         }
-        let active = self.active.take();
-        (Batch::new(self.events), active)
+        transaction.cancel();
+        (Batch::new(events), active)
     }
 
     #[cfg(test)]
@@ -241,58 +370,17 @@ impl<'a> Txn<'a> {
         batch
     }
 
-    /// Stage one event the applier is folding into the projection as a blind put or delete.
-    pub(crate) async fn stage_event(&mut self, event: &Event) {
-        match (&event.object, event.kind) {
-            (Object::Flow(flow), ChangeKind::Created) => self.create_flow(flow.clone()),
-            (Object::Flow(flow), ChangeKind::Modified) => self.update_flow(flow.clone()).await,
-            (Object::Flow(flow), ChangeKind::Deleted) => self.delete_flow(flow.clone()).await,
-            (Object::FlowVersion(version), ChangeKind::Created) => {
-                self.create_flow_version(version.clone())
+    pub(crate) fn stage_event(&mut self, event: &Event) -> bool {
+        match apply_event(self.transaction.as_mut(), event) {
+            Ok(()) => {
+                self.writes.record(event.object.key());
+                true
             }
-            (Object::FlowVersion(version), ChangeKind::Modified) => {
-                self.update_flow_version(version.clone()).await
+            Err(error) => {
+                self.fault.get_or_insert_with(|| error.to_string());
+                false
             }
-            (Object::FlowVersion(version), ChangeKind::Deleted) => {
-                self.delete_flow_version(version.clone()).await
-            }
-            (Object::Execution(execution), ChangeKind::Created) => {
-                self.create_execution(execution.clone())
-            }
-            (Object::Execution(execution), ChangeKind::Modified) => {
-                self.update_execution(execution.clone()).await
-            }
-            (Object::Execution(execution), ChangeKind::Deleted) => {
-                self.delete_execution(execution.clone()).await
-            }
-            (Object::Fiber(fiber), ChangeKind::Created) => self.create_fiber(fiber.clone()),
-            (Object::Fiber(fiber), ChangeKind::Modified) => self.update_fiber(fiber.clone()).await,
-            (Object::Fiber(fiber), ChangeKind::Deleted) => self.delete_fiber(fiber.clone()).await,
-            (Object::Activity(activity), ChangeKind::Created) => {
-                self.create_activity(activity.clone())
-            }
-            (Object::Activity(activity), ChangeKind::Modified) => {
-                self.update_activity(activity.clone()).await
-            }
-            (Object::Activity(activity), ChangeKind::Deleted) => {
-                self.delete_activity(activity.clone()).await
-            }
-            (Object::Job(job), ChangeKind::Created) => self.create_job(job.clone()),
-            (Object::Job(job), ChangeKind::Modified) => self.update_job(job.clone()).await,
-            (Object::Job(job), ChangeKind::Deleted) => self.delete_job(job.clone()).await,
         }
-    }
-
-    pub(crate) fn take_fault(&mut self) -> Option<String> {
-        self.fault.take()
-    }
-
-    pub(crate) fn into_writes(self) -> Vec<Mutation> {
-        let Self {
-            session, active, ..
-        } = self;
-        drop(active);
-        session.into_mutations()
     }
 }
 
@@ -311,7 +399,7 @@ mod tests {
         let seams = TestSeams::open();
         let storage = seams.storage();
         let job = generated_job(7);
-        apply_events(&storage, &[Event::created(job.clone())]).await;
+        apply_events(&storage, &[Event::created(job.clone(), 100)]).await;
 
         let mut session = txn(&storage);
         let mut created = generated_job(8);
@@ -344,6 +432,79 @@ mod tests {
                 .expect("the read succeeds")
                 .contains(&job),
             "a staged removal hides the committed row"
+        );
+    }
+
+    /// Every staged event takes the time it was staged, so one reconcile's writes carry the moment each
+    /// change happened rather than one shared stamp.
+    #[tokio::test]
+    async fn events_in_one_batch_take_the_time_each_was_staged() {
+        let mut seams = TestSeams::open();
+        let clock = seams.use_fixed_clock(100);
+        let deps = seams.deps();
+        let mut ctx = crate::runtime::ReconcileCtx::new(&deps).expect("the session opens");
+
+        let created = ctx.txn().create_job(generated_job(7));
+        assert_eq!(created.meta.created_at, 100);
+        assert_eq!(created.meta.updated_at, 100);
+
+        clock.set(101);
+        let updated = ctx.txn().update_job(created).await;
+        assert_eq!(updated.meta.updated_at, 101);
+
+        let batch = ctx.into_batch();
+        let events = batch.events();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].timestamp, 100);
+        assert_eq!(events[0].object.updated_at(), 100);
+        assert_eq!(events[1].timestamp, 101);
+        assert_eq!(events[1].object.updated_at(), 101);
+    }
+
+    /// A reconcile reads back what its events fold into the session, and the applier folding the same
+    /// events reaches the same row.
+    #[tokio::test]
+    async fn a_staged_event_is_visible_locally_and_replays_to_the_same_row() {
+        let mut seams = TestSeams::open();
+        let clock = seams.use_fixed_clock(100);
+        let deps = seams.deps();
+        let storage = seams.storage();
+        let mut ctx = crate::runtime::ReconcileCtx::new(&deps).expect("the session opens");
+
+        let mut job = generated_job(7);
+        job.spec.resource = "first".to_string();
+        let created = ctx.txn().create_job(job);
+        assert_eq!(
+            ctx.txn()
+                .get_job(&created.meta.key())
+                .await
+                .expect("the read succeeds"),
+            Some(created.clone()),
+            "the reconcile reads back what it staged"
+        );
+
+        clock.set(101);
+        let mut updated = created;
+        updated.spec.resource = "second".to_string();
+        let updated = ctx.txn().update_job(updated).await;
+        assert_eq!(
+            ctx.txn()
+                .get_job(&updated.meta.key())
+                .await
+                .expect("the read succeeds"),
+            Some(updated.clone()),
+            "the reconcile reads its own update"
+        );
+
+        let batch = ctx.into_batch();
+        apply_events(&storage, batch.events()).await;
+        assert_eq!(
+            storage
+                .get_job(&updated.meta.key())
+                .await
+                .expect("the read succeeds"),
+            Some(updated),
+            "the applier folds the same events to the same row"
         );
     }
 }

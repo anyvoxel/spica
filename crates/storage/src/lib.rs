@@ -2,59 +2,14 @@
 //! high-water, and atomic commits of rows with those two counters.
 //!
 //! It is an API crate so a backend can be replaced without the engine learning its type. It knows rows and
-//! atomic writes; what a change means to the log, and which mutations a batch produces, is the engine's job.
-
-use std::collections::BTreeSet;
+//! atomic writes; what a change means to the log, and which writes a batch produces, is the engine's job.
 
 use async_trait::async_trait;
 
 use spica_protocol::{
     Activity, Execution, ExecutionError, Fiber, FiberKind, Flow, FlowVersion, Job, ObjectKey,
-    ObjectKind, ObjectRef,
+    ObjectRef,
 };
-
-/// One object-row mutation committed through [`Storage::commit`].
-#[derive(Debug)]
-pub enum Mutation {
-    PutFlow(Flow),
-    DeleteFlow(ObjectKey),
-    PutFlowVersion(FlowVersion),
-    DeleteFlowVersion(ObjectKey),
-    PutExecution(Execution),
-    DeleteExecution(ObjectKey),
-    PutFiber(Fiber),
-    DeleteFiber(ObjectKey),
-    PutActivity(Activity),
-    DeleteActivity(ObjectKey),
-    PutJob(Job),
-    DeleteJob(ObjectKey),
-}
-
-/// What a session read from the projection: point reads name keys, list reads name a kind-level
-/// predicate, and both are kept so a later commit can be checked against what the session observed.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ReadSet {
-    keys: BTreeSet<ObjectKey>,
-    kinds: BTreeSet<ObjectKind>,
-}
-
-impl ReadSet {
-    pub fn record_key(&mut self, key: ObjectKey) {
-        self.keys.insert(key);
-    }
-
-    pub fn record_kind(&mut self, kind: ObjectKind) {
-        self.kinds.insert(kind);
-    }
-
-    pub fn keys(&self) -> &BTreeSet<ObjectKey> {
-        &self.keys
-    }
-
-    pub fn kinds(&self) -> &BTreeSet<ObjectKind> {
-        &self.kinds
-    }
-}
 
 /// What an Activity listing keeps. Every criterion that is set must match; no criteria means every row.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -81,27 +36,10 @@ impl ActivityFilter {
     }
 }
 
-/// The keys a session staged a write for, last write per key winning.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct WriteSet {
-    keys: BTreeSet<ObjectKey>,
-}
-
-impl WriteSet {
-    pub fn record(&mut self, key: ObjectKey) {
-        self.keys.insert(key);
-    }
-
-    pub fn keys(&self) -> &BTreeSet<ObjectKey> {
-        &self.keys
-    }
-}
-
-/// One reconcile's view of the projection: reads all come from the snapshot taken when it opened, writes
-/// are staged inside the session and read back through it, and nothing is durable until the applier commits
-/// the batch folded from the log.
+/// One transaction's view of the projection: reads come from the snapshot taken when it opened, writes are
+/// staged inside the transaction and read back through it, and nothing is durable until it commits.
 #[async_trait]
-pub trait Session: Send {
+pub trait Transaction: Send {
     async fn get_flow(&mut self, key: &ObjectKey) -> Result<Option<Flow>, ExecutionError>;
 
     async fn list_flows(&mut self) -> Result<Vec<Flow>, ExecutionError>;
@@ -137,18 +75,43 @@ pub trait Session: Send {
 
     async fn last_generated_sequence(&mut self) -> Result<u64, ExecutionError>;
 
-    /// Stage one row mutation for this session's reads to see; it is never committed by the session.
-    fn stage(&mut self, mutation: Mutation) -> Result<(), ExecutionError>;
-
-    /// The projection cursor observed when the session opened: the log LSN its snapshot reflects.
+    /// The projection cursor observed when the transaction opened: the log LSN its snapshot reflects.
     fn snapshot(&self) -> u64;
 
-    fn read_set(&self) -> &ReadSet;
+    fn put_flow(&mut self, flow: Flow) -> Result<(), ExecutionError>;
 
-    fn write_set(&self) -> &WriteSet;
+    fn delete_flow(&mut self, key: &ObjectKey) -> Result<(), ExecutionError>;
 
-    /// The final staged mutations, one per key, in key order.
-    fn into_mutations(self: Box<Self>) -> Vec<Mutation>;
+    fn put_flow_version(&mut self, version: FlowVersion) -> Result<(), ExecutionError>;
+
+    fn delete_flow_version(&mut self, key: &ObjectKey) -> Result<(), ExecutionError>;
+
+    fn put_execution(&mut self, execution: Execution) -> Result<(), ExecutionError>;
+
+    fn delete_execution(&mut self, key: &ObjectKey) -> Result<(), ExecutionError>;
+
+    fn put_fiber(&mut self, fiber: Fiber) -> Result<(), ExecutionError>;
+
+    fn delete_fiber(&mut self, key: &ObjectKey) -> Result<(), ExecutionError>;
+
+    fn put_activity(&mut self, activity: Activity) -> Result<(), ExecutionError>;
+
+    fn delete_activity(&mut self, key: &ObjectKey) -> Result<(), ExecutionError>;
+
+    fn put_job(&mut self, job: Job) -> Result<(), ExecutionError>;
+
+    fn delete_job(&mut self, key: &ObjectKey) -> Result<(), ExecutionError>;
+
+    /// Commit every staged write together with the cursor and generated-name high-water in one atomic
+    /// write: either all of it lands or none of it does.
+    async fn commit(
+        self: Box<Self>,
+        cursor: u64,
+        last_generated_sequence: u64,
+    ) -> Result<(), ExecutionError>;
+
+    /// Discard every staged write; the transaction cannot be committed afterwards.
+    fn cancel(self: Box<Self>);
 }
 
 /// The projection: object rows folded from the log. It is a cache and never the authority (§5.1), so
@@ -197,16 +160,7 @@ pub trait Storage: Send + Sync {
     /// The highest generated-name sequence folded, or 0 when no generated name has been folded.
     async fn last_generated_sequence(&self) -> Result<u64, ExecutionError>;
 
-    /// Open a snapshot session over the projection. The session borrows this storage only for its
-    /// lifetime and rolls back on drop.
-    fn begin(&self) -> Result<Box<dyn Session + '_>, ExecutionError>;
-
-    /// Commit every row mutation together with the cursor and generated-name high-water in one atomic
-    /// write: either all of it lands or none of it does.
-    async fn commit(
-        &self,
-        mutations: Vec<Mutation>,
-        cursor: u64,
-        last_generated_sequence: u64,
-    ) -> Result<(), ExecutionError>;
+    /// Open a write transaction over the projection. The transaction borrows this storage only for its
+    /// lifetime; cancelling or dropping it rolls its writes back.
+    fn begin_write(&self) -> Result<Box<dyn Transaction + '_>, ExecutionError>;
 }

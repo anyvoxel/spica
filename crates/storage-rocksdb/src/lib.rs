@@ -1,22 +1,21 @@
 //! A durable [`Storage`] on RocksDB: one column family per kind, typed rows encoded as JSON, and the
 //! applier's cursor and generated-name high-water stored beside them.
 
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use rocksdb::{
     ColumnFamily, IteratorMode, OptimisticTransactionDB, Options, ReadOptions,
-    SnapshotWithThreadMode, Transaction, WriteBatchWithTransaction,
+    SnapshotWithThreadMode, Transaction as RocksTransaction,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use spica_protocol::{
-    Activity, Execution, ExecutionError, Fiber, Flow, FlowVersion, Job, ObjectKey, ObjectKind,
+    Activity, Execution, ExecutionError, Fiber, Flow, FlowVersion, Job, ObjectKey,
 };
-use spica_storage::{ActivityFilter, Mutation, ReadSet, Session, Storage, WriteSet};
+use spica_storage::{ActivityFilter, Storage, Transaction};
 
 const FLOWS: &str = "flows";
 const FLOW_VERSIONS: &str = "flow_versions";
@@ -137,42 +136,6 @@ fn decode_counter(bytes: &[u8], what: &str) -> Result<u64, ExecutionError> {
     Ok(u64::from_be_bytes(bytes))
 }
 
-fn batch_put_row<T: Serialize>(
-    batch: &mut WriteBatchWithTransaction<true>,
-    cf: &ColumnFamily,
-    row: &T,
-    key: &ObjectKey,
-) -> Result<(), ExecutionError> {
-    batch.put_cf(cf, encode(key)?, encode(row)?);
-    Ok(())
-}
-
-fn batch_delete_row(
-    batch: &mut WriteBatchWithTransaction<true>,
-    cf: &ColumnFamily,
-    key: &ObjectKey,
-) -> Result<(), ExecutionError> {
-    batch.delete_cf(cf, encode(key)?);
-    Ok(())
-}
-
-fn mutation_key(mutation: &Mutation) -> ObjectKey {
-    match mutation {
-        Mutation::PutFlow(row) => row.meta.key(),
-        Mutation::DeleteFlow(key)
-        | Mutation::DeleteFlowVersion(key)
-        | Mutation::DeleteExecution(key)
-        | Mutation::DeleteFiber(key)
-        | Mutation::DeleteActivity(key)
-        | Mutation::DeleteJob(key) => key.clone(),
-        Mutation::PutFlowVersion(row) => row.meta.key(),
-        Mutation::PutExecution(row) => row.meta.key(),
-        Mutation::PutFiber(row) => row.meta.key(),
-        Mutation::PutActivity(row) => row.meta.key(),
-        Mutation::PutJob(row) => row.meta.key(),
-    }
-}
-
 #[async_trait]
 impl Storage for RocksDbStorage {
     async fn get_flow(&self, key: &ObjectKey) -> Result<Option<Flow>, ExecutionError> {
@@ -253,7 +216,7 @@ impl Storage for RocksDbStorage {
         self.read_counter(LAST_GENERATED_SEQUENCE_KEY, "last generated sequence")
     }
 
-    fn begin(&self) -> Result<Box<dyn Session + '_>, ExecutionError> {
+    fn begin_write(&self) -> Result<Box<dyn Transaction + '_>, ExecutionError> {
         let db: &OptimisticTransactionDB = &self.db;
         let base = db.snapshot();
         let transaction = db.transaction();
@@ -264,83 +227,17 @@ impl Storage for RocksDbStorage {
             "cursor",
             &snapshot_read_options(&base),
         )?;
-        Ok(Box::new(RocksDbSession {
+        Ok(Box::new(RocksDbTransaction {
             db,
             transaction,
             base,
             snapshot,
-            reads: ReadSet::default(),
-            writes: WriteSet::default(),
-            staged: BTreeMap::new(),
         }))
-    }
-
-    async fn commit(
-        &self,
-        mutations: Vec<Mutation>,
-        cursor: u64,
-        last_generated_sequence: u64,
-    ) -> Result<(), ExecutionError> {
-        let mut batch = WriteBatchWithTransaction::<true>::default();
-        for mutation in mutations {
-            match mutation {
-                Mutation::PutFlow(flow) => {
-                    batch_put_row(&mut batch, self.cf(FLOWS), &flow, &flow.meta.key())?
-                }
-                Mutation::DeleteFlow(key) => batch_delete_row(&mut batch, self.cf(FLOWS), &key)?,
-                Mutation::PutFlowVersion(version) => batch_put_row(
-                    &mut batch,
-                    self.cf(FLOW_VERSIONS),
-                    &version,
-                    &version.meta.key(),
-                )?,
-                Mutation::DeleteFlowVersion(key) => {
-                    batch_delete_row(&mut batch, self.cf(FLOW_VERSIONS), &key)?
-                }
-                Mutation::PutExecution(execution) => batch_put_row(
-                    &mut batch,
-                    self.cf(EXECUTIONS),
-                    &execution,
-                    &execution.meta.key(),
-                )?,
-                Mutation::DeleteExecution(key) => {
-                    batch_delete_row(&mut batch, self.cf(EXECUTIONS), &key)?
-                }
-                Mutation::PutFiber(fiber) => {
-                    batch_put_row(&mut batch, self.cf(FIBERS), &fiber, &fiber.meta.key())?
-                }
-                Mutation::DeleteFiber(key) => batch_delete_row(&mut batch, self.cf(FIBERS), &key)?,
-                Mutation::PutActivity(activity) => batch_put_row(
-                    &mut batch,
-                    self.cf(ACTIVITIES),
-                    &activity,
-                    &activity.meta.key(),
-                )?,
-                Mutation::DeleteActivity(key) => {
-                    batch_delete_row(&mut batch, self.cf(ACTIVITIES), &key)?
-                }
-                Mutation::PutJob(job) => {
-                    batch_put_row(&mut batch, self.cf(JOBS), &job, &job.meta.key())?
-                }
-                Mutation::DeleteJob(key) => batch_delete_row(&mut batch, self.cf(JOBS), &key)?,
-            }
-        }
-        batch.put_cf(self.cf(META), CURSOR_KEY, cursor.to_be_bytes());
-        batch.put_cf(
-            self.cf(META),
-            LAST_GENERATED_SEQUENCE_KEY,
-            last_generated_sequence.to_be_bytes(),
-        );
-        // Deliberately not synced: the log is the truth and an entry that reached disk will be replayed, so a
-        // crash that loses this batch loses only the projection — and rows and counters land together.
-        self.db
-            .write(batch)
-            .map_err(|error| ExecutionError::Storage(format!("committing a batch: {error}")))
     }
 }
 
 fn read_counter_in(
-    transaction: &Transaction<'_, OptimisticTransactionDB>,
+    transaction: &RocksTransaction<'_, OptimisticTransactionDB>,
     db: &OptimisticTransactionDB,
     key: &[u8],
     what: &str,
@@ -363,19 +260,16 @@ fn snapshot_read_options(
     options
 }
 
-/// A session's view: every read comes from the transaction's snapshot, every staged write is visible to
-/// later reads through the same transaction, and dropping it rolls those writes back.
-struct RocksDbSession<'a> {
+/// A transaction over the projection: reads see the snapshot taken at open plus its own staged writes,
+/// and dropping or cancelling it discards those writes.
+struct RocksDbTransaction<'a> {
     db: &'a OptimisticTransactionDB,
-    transaction: Transaction<'a, OptimisticTransactionDB>,
+    transaction: RocksTransaction<'a, OptimisticTransactionDB>,
     base: SnapshotWithThreadMode<'a, OptimisticTransactionDB>,
     snapshot: u64,
-    reads: ReadSet,
-    writes: WriteSet,
-    staged: BTreeMap<ObjectKey, Mutation>,
 }
 
-impl RocksDbSession<'_> {
+impl RocksDbTransaction<'_> {
     fn cf(&self, name: &str) -> &ColumnFamily {
         column(self.db, name)
     }
@@ -389,7 +283,6 @@ impl RocksDbSession<'_> {
         kind: &str,
         key: &ObjectKey,
     ) -> Result<Option<T>, ExecutionError> {
-        self.reads.record_key(key.clone());
         let options = self.read_options();
         let bytes = self
             .transaction
@@ -398,12 +291,7 @@ impl RocksDbSession<'_> {
         decode_row(key, bytes)
     }
 
-    fn list_rows<T: DeserializeOwned>(
-        &mut self,
-        kind: &str,
-        of: ObjectKind,
-    ) -> Result<Vec<T>, ExecutionError> {
-        self.reads.record_kind(of);
+    fn list_rows<T: DeserializeOwned>(&mut self, kind: &str) -> Result<Vec<T>, ExecutionError> {
         self.transaction
             .iterator_cf_opt(self.cf(kind), self.read_options(), IteratorMode::Start)
             .map(|entry| {
@@ -416,7 +304,7 @@ impl RocksDbSession<'_> {
     }
 
     fn put_row<T: Serialize>(
-        &self,
+        &mut self,
         kind: &str,
         row: &T,
         key: &ObjectKey,
@@ -426,7 +314,7 @@ impl RocksDbSession<'_> {
             .map_err(|error| ExecutionError::Storage(format!("staging {key}: {error}")))
     }
 
-    fn delete_row(&self, kind: &str, key: &ObjectKey) -> Result<(), ExecutionError> {
+    fn delete_row(&mut self, kind: &str, key: &ObjectKey) -> Result<(), ExecutionError> {
         self.transaction
             .delete_cf(self.cf(kind), encode(key)?)
             .map_err(|error| {
@@ -436,13 +324,13 @@ impl RocksDbSession<'_> {
 }
 
 #[async_trait]
-impl Session for RocksDbSession<'_> {
+impl Transaction for RocksDbTransaction<'_> {
     async fn get_flow(&mut self, key: &ObjectKey) -> Result<Option<Flow>, ExecutionError> {
         self.read_row(FLOWS, key)
     }
 
     async fn list_flows(&mut self) -> Result<Vec<Flow>, ExecutionError> {
-        let mut flows: Vec<Flow> = self.list_rows(FLOWS, ObjectKind::Flow)?;
+        let mut flows: Vec<Flow> = self.list_rows(FLOWS)?;
         flows.sort_by_key(|flow| flow.meta.key());
         Ok(flows)
     }
@@ -455,8 +343,7 @@ impl Session for RocksDbSession<'_> {
     }
 
     async fn list_flow_versions(&mut self) -> Result<Vec<FlowVersion>, ExecutionError> {
-        let mut versions: Vec<FlowVersion> =
-            self.list_rows(FLOW_VERSIONS, ObjectKind::FlowVersion)?;
+        let mut versions: Vec<FlowVersion> = self.list_rows(FLOW_VERSIONS)?;
         versions.sort_by_key(|version| version.meta.key());
         Ok(versions)
     }
@@ -469,7 +356,7 @@ impl Session for RocksDbSession<'_> {
     }
 
     async fn list_executions(&mut self) -> Result<Vec<Execution>, ExecutionError> {
-        let mut executions: Vec<Execution> = self.list_rows(EXECUTIONS, ObjectKind::Execution)?;
+        let mut executions: Vec<Execution> = self.list_rows(EXECUTIONS)?;
         executions.sort_by_key(|execution| execution.meta.key());
         Ok(executions)
     }
@@ -479,7 +366,7 @@ impl Session for RocksDbSession<'_> {
     }
 
     async fn list_fibers(&mut self) -> Result<Vec<Fiber>, ExecutionError> {
-        let mut fibers: Vec<Fiber> = self.list_rows(FIBERS, ObjectKind::Fiber)?;
+        let mut fibers: Vec<Fiber> = self.list_rows(FIBERS)?;
         fibers.sort_by_key(|fiber| fiber.meta.key());
         Ok(fibers)
     }
@@ -493,7 +380,7 @@ impl Session for RocksDbSession<'_> {
         filter: ActivityFilter,
     ) -> Result<Vec<Activity>, ExecutionError> {
         let mut activities: Vec<Activity> = self
-            .list_rows::<Activity>(ACTIVITIES, ObjectKind::Activity)?
+            .list_rows::<Activity>(ACTIVITIES)?
             .into_iter()
             .filter(|activity| filter.matches(activity))
             .collect();
@@ -506,7 +393,7 @@ impl Session for RocksDbSession<'_> {
     }
 
     async fn list_jobs(&mut self) -> Result<Vec<Job>, ExecutionError> {
-        let mut jobs: Vec<Job> = self.list_rows(JOBS, ObjectKind::Job)?;
+        let mut jobs: Vec<Job> = self.list_rows(JOBS)?;
         jobs.sort_by_key(|job| job.meta.key());
         Ok(jobs)
     }
@@ -531,42 +418,97 @@ impl Session for RocksDbSession<'_> {
         )
     }
 
-    fn stage(&mut self, mutation: Mutation) -> Result<(), ExecutionError> {
-        let key = mutation_key(&mutation);
-        match &mutation {
-            Mutation::PutFlow(row) => self.put_row(FLOWS, row, &key)?,
-            Mutation::DeleteFlow(_) => self.delete_row(FLOWS, &key)?,
-            Mutation::PutFlowVersion(row) => self.put_row(FLOW_VERSIONS, row, &key)?,
-            Mutation::DeleteFlowVersion(_) => self.delete_row(FLOW_VERSIONS, &key)?,
-            Mutation::PutExecution(row) => self.put_row(EXECUTIONS, row, &key)?,
-            Mutation::DeleteExecution(_) => self.delete_row(EXECUTIONS, &key)?,
-            Mutation::PutFiber(row) => self.put_row(FIBERS, row, &key)?,
-            Mutation::DeleteFiber(_) => self.delete_row(FIBERS, &key)?,
-            Mutation::PutActivity(row) => self.put_row(ACTIVITIES, row, &key)?,
-            Mutation::DeleteActivity(_) => self.delete_row(ACTIVITIES, &key)?,
-            Mutation::PutJob(row) => self.put_row(JOBS, row, &key)?,
-            Mutation::DeleteJob(_) => self.delete_row(JOBS, &key)?,
-        }
-        self.writes.record(key.clone());
-        self.staged.insert(key, mutation);
-        Ok(())
-    }
-
     fn snapshot(&self) -> u64 {
         self.snapshot
     }
 
-    fn read_set(&self) -> &ReadSet {
-        &self.reads
+    fn put_flow(&mut self, flow: Flow) -> Result<(), ExecutionError> {
+        let key = flow.meta.key();
+        self.put_row(FLOWS, &flow, &key)
     }
 
-    fn write_set(&self) -> &WriteSet {
-        &self.writes
+    fn delete_flow(&mut self, key: &ObjectKey) -> Result<(), ExecutionError> {
+        self.delete_row(FLOWS, key)
     }
 
-    fn into_mutations(self: Box<Self>) -> Vec<Mutation> {
-        let this = *self;
-        this.staged.into_values().collect()
+    fn put_flow_version(&mut self, version: FlowVersion) -> Result<(), ExecutionError> {
+        let key = version.meta.key();
+        self.put_row(FLOW_VERSIONS, &version, &key)
+    }
+
+    fn delete_flow_version(&mut self, key: &ObjectKey) -> Result<(), ExecutionError> {
+        self.delete_row(FLOW_VERSIONS, key)
+    }
+
+    fn put_execution(&mut self, execution: Execution) -> Result<(), ExecutionError> {
+        let key = execution.meta.key();
+        self.put_row(EXECUTIONS, &execution, &key)
+    }
+
+    fn delete_execution(&mut self, key: &ObjectKey) -> Result<(), ExecutionError> {
+        self.delete_row(EXECUTIONS, key)
+    }
+
+    fn put_fiber(&mut self, fiber: Fiber) -> Result<(), ExecutionError> {
+        let key = fiber.meta.key();
+        self.put_row(FIBERS, &fiber, &key)
+    }
+
+    fn delete_fiber(&mut self, key: &ObjectKey) -> Result<(), ExecutionError> {
+        self.delete_row(FIBERS, key)
+    }
+
+    fn put_activity(&mut self, activity: Activity) -> Result<(), ExecutionError> {
+        let key = activity.meta.key();
+        self.put_row(ACTIVITIES, &activity, &key)
+    }
+
+    fn delete_activity(&mut self, key: &ObjectKey) -> Result<(), ExecutionError> {
+        self.delete_row(ACTIVITIES, key)
+    }
+
+    fn put_job(&mut self, job: Job) -> Result<(), ExecutionError> {
+        let key = job.meta.key();
+        self.put_row(JOBS, &job, &key)
+    }
+
+    fn delete_job(&mut self, key: &ObjectKey) -> Result<(), ExecutionError> {
+        self.delete_row(JOBS, key)
+    }
+
+    async fn commit(
+        self: Box<Self>,
+        cursor: u64,
+        last_generated_sequence: u64,
+    ) -> Result<(), ExecutionError> {
+        let Self {
+            db, transaction, ..
+        } = *self;
+        let meta = column(db, META);
+        transaction
+            .put_cf(meta, CURSOR_KEY, cursor.to_be_bytes())
+            .map_err(|error| ExecutionError::Storage(format!("staging the cursor: {error}")))?;
+        transaction
+            .put_cf(
+                meta,
+                LAST_GENERATED_SEQUENCE_KEY,
+                last_generated_sequence.to_be_bytes(),
+            )
+            .map_err(|error| {
+                ExecutionError::Storage(format!("staging the generated sequence: {error}"))
+            })?;
+        // Deliberately not synced: the log is the truth and an entry that reached disk will be replayed, so a
+        // crash that loses this batch loses only the projection — and rows and counters land together.
+        transaction
+            .commit()
+            .map_err(|error| ExecutionError::Storage(format!("committing a batch: {error}")))?;
+        Ok(())
+    }
+
+    fn cancel(self: Box<Self>) {
+        if let Err(error) = self.transaction.rollback() {
+            tracing::warn!(%error, "rolling back a projection transaction failed");
+        }
     }
 }
 
@@ -666,18 +608,17 @@ mod tests {
         let first = activity(&owner, "activity-1", 1);
         let foreign = activity(&recreated, "activity-2", 2);
         let second = activity(&owner, "activity-3", 3);
-        storage
-            .commit(
-                vec![
-                    Mutation::PutActivity(second.clone()),
-                    Mutation::PutActivity(foreign.clone()),
-                    Mutation::PutActivity(first.clone()),
-                ],
-                1,
-                0,
-            )
-            .await
-            .expect("the commit succeeds");
+        let mut transaction = storage.begin_write().expect("the transaction opens");
+        transaction
+            .put_activity(second.clone())
+            .expect("the stage succeeds");
+        transaction
+            .put_activity(foreign.clone())
+            .expect("the stage succeeds");
+        transaction
+            .put_activity(first.clone())
+            .expect("the stage succeeds");
+        transaction.commit(1, 0).await.expect("the commit succeeds");
 
         assert_eq!(
             storage
@@ -695,12 +636,12 @@ mod tests {
         );
 
         let staged = activity(&owner, "activity-4", 4);
-        let mut session = storage.begin().expect("the session opens");
-        session
-            .stage(Mutation::PutActivity(staged.clone()))
+        let mut transaction = storage.begin_write().expect("the transaction opens");
+        transaction
+            .put_activity(staged.clone())
             .expect("the stage succeeds");
         assert_eq!(
-            session
+            transaction
                 .list_activities(ActivityFilter::owned_by(owner))
                 .await
                 .expect("the read succeeds"),
@@ -731,16 +672,13 @@ mod tests {
             0
         );
         let row = execution("run-1", 1);
-
-        storage
-            .commit(
-                vec![
-                    Mutation::PutExecution(row.clone()),
-                    Mutation::PutJob(job(7)),
-                ],
-                7,
-                11,
-            )
+        let mut transaction = storage.begin_write().expect("the transaction opens");
+        transaction
+            .put_execution(row.clone())
+            .expect("the stage succeeds");
+        transaction.put_job(job(7)).expect("the stage succeeds");
+        transaction
+            .commit(7, 11)
             .await
             .expect("the commit succeeds");
 
@@ -759,8 +697,12 @@ mod tests {
             11
         );
 
-        storage
-            .commit(vec![Mutation::DeleteExecution(key("run-1"))], 8, 11)
+        let mut transaction = storage.begin_write().expect("the transaction opens");
+        transaction
+            .delete_execution(&key("run-1"))
+            .expect("the stage succeeds");
+        transaction
+            .commit(8, 11)
             .await
             .expect("the commit succeeds");
         assert_eq!(read(&storage, "run-1").await, None, "the row is gone");
@@ -772,8 +714,12 @@ mod tests {
     async fn rows_cursor_and_sequence_survive_a_reopen() {
         let dir = tempfile::tempdir().expect("a temporary directory is available");
         let storage = RocksDbStorage::open(dir.path()).expect("the projection opens");
-        storage
-            .commit(vec![Mutation::PutExecution(execution("run-1", 1))], 7, 11)
+        let mut transaction = storage.begin_write().expect("the transaction opens");
+        transaction
+            .put_execution(execution("run-1", 1))
+            .expect("the stage succeeds");
+        transaction
+            .commit(7, 11)
             .await
             .expect("the commit succeeds");
         drop(storage);
@@ -799,44 +745,55 @@ mod tests {
         );
     }
 
-    /// A session keeps reading the snapshot it opened on: commits that land afterwards are invisible to it,
-    /// and a fresh session opened after them sees the new state and cursor.
+    /// A transaction keeps reading the snapshot it opened on: commits that land afterwards are invisible to
+    /// it, and a fresh transaction opened after them sees the new state and cursor.
     #[tokio::test]
-    async fn a_session_keeps_its_snapshot_while_later_commits_land() {
+    async fn a_transaction_keeps_its_snapshot_while_later_commits_land() {
         let dir = tempfile::tempdir().expect("a temporary directory is available");
         let storage = RocksDbStorage::open(dir.path()).expect("the projection opens");
-        storage
-            .commit(vec![Mutation::PutExecution(execution("run-1", 1))], 5, 0)
+        let mut first_writer = storage.begin_write().expect("the transaction opens");
+        first_writer
+            .put_execution(execution("run-1", 1))
+            .expect("the stage succeeds");
+        first_writer
+            .commit(5, 0)
             .await
             .expect("the commit succeeds");
 
-        let mut session = storage.begin().expect("the session opens");
-        assert_eq!(session.snapshot(), 5);
-        storage
-            .commit(vec![Mutation::PutExecution(execution("run-2", 2))], 6, 0)
+        let mut transaction = storage.begin_write().expect("the transaction opens");
+        assert_eq!(transaction.snapshot(), 5);
+        let mut second_writer = storage.begin_write().expect("the transaction opens");
+        second_writer
+            .put_execution(execution("run-2", 2))
+            .expect("the stage succeeds");
+        second_writer
+            .commit(6, 0)
             .await
             .expect("the commit succeeds");
 
         assert_eq!(
-            session.cursor().await.expect("the read succeeds"),
+            transaction.cursor().await.expect("the read succeeds"),
             5,
-            "the session reads the cursor of its snapshot"
+            "the transaction reads the cursor of its snapshot"
         );
         assert_eq!(
-            session
+            transaction
                 .get_execution(&key("run-2"))
                 .await
                 .expect("the read succeeds"),
             None,
-            "a row committed after the session opened is invisible to it"
+            "a row committed after the transaction opened is invisible to it"
         );
         assert_eq!(
-            session.list_executions().await.expect("the read succeeds"),
+            transaction
+                .list_executions()
+                .await
+                .expect("the read succeeds"),
             vec![execution("run-1", 1)],
             "a list reads the same snapshot"
         );
 
-        let mut fresh = storage.begin().expect("the session opens");
+        let mut fresh = storage.begin_write().expect("the transaction opens");
         assert_eq!(fresh.snapshot(), 6);
         assert_eq!(
             fresh
@@ -844,101 +801,88 @@ mod tests {
                 .await
                 .expect("the read succeeds"),
             Some(execution("run-2", 2)),
-            "a session opened after the commit sees it"
+            "a transaction opened after the commit sees it"
         );
     }
 
-    /// A session sees its own staged puts and removes through point reads and lists; dropping it writes
-    /// nothing to the projection.
+    /// A transaction sees its own staged puts and removes through point reads and lists; cancelling it
+    /// writes nothing to the projection.
     #[tokio::test]
-    async fn a_session_reads_its_own_writes_and_leaves_them_uncommitted() {
+    async fn a_transaction_reads_its_own_writes_and_cancel_leaves_them_uncommitted() {
         let dir = tempfile::tempdir().expect("a temporary directory is available");
         let storage = RocksDbStorage::open(dir.path()).expect("the projection opens");
-        storage
-            .commit(vec![Mutation::PutExecution(execution("run-1", 1))], 1, 0)
-            .await
-            .expect("the commit succeeds");
+        let mut setup = storage.begin_write().expect("the transaction opens");
+        setup
+            .put_execution(execution("run-1", 1))
+            .expect("the stage succeeds");
+        setup.commit(1, 0).await.expect("the commit succeeds");
 
-        {
-            let mut session = storage.begin().expect("the session opens");
-            session
-                .stage(Mutation::PutExecution(execution("run-3", 3)))
-                .expect("the stage succeeds");
-            session
-                .stage(Mutation::DeleteExecution(key("run-1")))
-                .expect("the stage succeeds");
+        let mut transaction = storage.begin_write().expect("the transaction opens");
+        transaction
+            .put_execution(execution("run-3", 3))
+            .expect("the stage succeeds");
+        transaction
+            .delete_execution(&key("run-1"))
+            .expect("the stage succeeds");
 
-            assert_eq!(
-                session
-                    .get_execution(&key("run-3"))
-                    .await
-                    .expect("the read succeeds"),
-                Some(execution("run-3", 3)),
-                "a staged put is visible to its own session"
-            );
-            assert_eq!(
-                session
-                    .get_execution(&key("run-1"))
-                    .await
-                    .expect("the read succeeds"),
-                None,
-                "a staged delete hides the committed row"
-            );
-            assert_eq!(
-                session.list_executions().await.expect("the read succeeds"),
-                vec![execution("run-3", 3)],
-                "a list applies the staged writes on top of the snapshot"
-            );
-        }
+        assert_eq!(
+            transaction
+                .get_execution(&key("run-3"))
+                .await
+                .expect("the read succeeds"),
+            Some(execution("run-3", 3)),
+            "a staged put is visible to its own transaction"
+        );
+        assert_eq!(
+            transaction
+                .get_execution(&key("run-1"))
+                .await
+                .expect("the read succeeds"),
+            None,
+            "a staged delete hides the committed row"
+        );
+        assert_eq!(
+            transaction
+                .list_executions()
+                .await
+                .expect("the read succeeds"),
+            vec![execution("run-3", 3)],
+            "a list applies the staged writes on top of the snapshot"
+        );
+        transaction.cancel();
 
         assert_eq!(read(&storage, "run-1").await, Some(execution("run-1", 1)));
         assert_eq!(read(&storage, "run-3").await, None);
         assert_eq!(
             storage.cursor().await.expect("the read succeeds"),
             1,
-            "a dropped session commits nothing"
+            "a cancelled transaction commits nothing"
         );
     }
 
-    /// Reads are recorded in the read set (keys and kind predicates), staged writes in the write set, and
-    /// the final mutations keep only the last write per key.
+    /// Writing one key twice before committing leaves its last write as the row that lands.
     #[tokio::test]
-    async fn a_session_records_reads_writes_and_final_mutations() {
+    async fn a_transaction_keeps_only_the_last_write_per_key() {
         let dir = tempfile::tempdir().expect("a temporary directory is available");
         let storage = RocksDbStorage::open(dir.path()).expect("the projection opens");
-        storage
-            .commit(vec![Mutation::PutExecution(execution("run-1", 1))], 1, 0)
-            .await
-            .expect("the commit succeeds");
 
-        let mut session = storage.begin().expect("the session opens");
-        let _ = session
-            .get_execution(&key("run-1"))
-            .await
-            .expect("the read succeeds");
-        let _ = session.list_jobs().await.expect("the read succeeds");
-        session
-            .stage(Mutation::PutExecution(execution("run-2", 2)))
+        let mut transaction = storage.begin_write().expect("the transaction opens");
+        transaction
+            .put_execution(execution("run-2", 2))
             .expect("the stage succeeds");
-        session
-            .stage(Mutation::PutExecution(execution("run-2", 3)))
+        transaction
+            .put_execution(execution("run-2", 3))
             .expect("the stage succeeds");
-
-        assert!(session.read_set().keys().contains(&key("run-1")));
-        assert!(session.read_set().kinds().contains(&ObjectKind::Job));
         assert_eq!(
-            session.write_set().keys().len(),
-            1,
-            "two writes to one key record one write"
+            transaction
+                .get_execution(&key("run-2"))
+                .await
+                .expect("the read succeeds"),
+            Some(execution("run-2", 3)),
+            "a later staged write replaces an earlier one"
         );
-        assert!(session.write_set().keys().contains(&key("run-2")));
+        transaction.commit(1, 0).await.expect("the commit succeeds");
 
-        let mutations = session.into_mutations();
-        assert_eq!(mutations.len(), 1, "the last write per key wins");
-        assert!(matches!(
-            &mutations[0],
-            Mutation::PutExecution(row)
-                if row.meta.uid == ObjectUid::from(3u128) || row == &execution("run-2", 3)
-        ));
+        assert_eq!(read(&storage, "run-2").await, Some(execution("run-2", 3)));
     }
 }

@@ -68,7 +68,7 @@ impl StateReconciler for WaitStateReconciler<'_> {
             return Self::complete(ctx, activity, wait, continuation).await;
         }
         debug!(activity = %activity.meta.key(), until, "an activity entered waiting");
-        activity.enter_waiting(until, now);
+        activity.enter_waiting(until);
         ctx.txn().update_activity(activity).await;
         Ok(())
     }
@@ -114,7 +114,7 @@ impl WaitStateReconciler<'_> {
             }
         };
         debug!(activity = %activity.meta.key(), "a wait state completed");
-        activity.enter_completed(output, continuation, assigned, ctx.now());
+        activity.enter_completed(output, continuation, assigned);
         ctx.txn().update_activity(activity).await;
         Ok(())
     }
