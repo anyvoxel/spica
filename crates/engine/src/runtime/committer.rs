@@ -5,13 +5,28 @@ use tokio::sync::watch;
 use tracing::debug;
 
 use spica_logstream::Lsn;
-use spica_protocol::{ObjectKey, ObjectKind};
+use spica_protocol::{ObjectKey, ObjectKind, RawObjectRef};
 
-/// The rows and kind-wide scans one reconcile observed: a commit to any of them invalidates its result.
+/// The owner scope one owner-filtered listing observed, keyed by the listed kind and the owner's exact
+/// incarnation so a recreated owner does not collide with the objects it replaced.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct OwnerLock {
+    kind: ObjectKind,
+    owner: RawObjectRef,
+}
+
+impl OwnerLock {
+    pub(crate) fn new(kind: ObjectKind, owner: RawObjectRef) -> Self {
+        Self { kind, owner }
+    }
+}
+
+/// The rows, kinds, and owner scopes one reconcile observed: a commit to any of them invalidates its result.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ReadSet {
     keys: BTreeSet<ObjectKey>,
     kinds: BTreeSet<ObjectKind>,
+    owners: BTreeSet<OwnerLock>,
 }
 
 impl ReadSet {
@@ -23,6 +38,10 @@ impl ReadSet {
         self.kinds.insert(kind);
     }
 
+    pub(crate) fn record_owner(&mut self, owner: OwnerLock) {
+        self.owners.insert(owner);
+    }
+
     pub(crate) fn keys(&self) -> &BTreeSet<ObjectKey> {
         &self.keys
     }
@@ -30,12 +49,18 @@ impl ReadSet {
     pub(crate) fn kinds(&self) -> &BTreeSet<ObjectKind> {
         &self.kinds
     }
+
+    pub(crate) fn owners(&self) -> &BTreeSet<OwnerLock> {
+        &self.owners
+    }
 }
 
-/// The rows one reconcile wrote; matching a committed or pending write is a conflict.
+/// The rows one reconcile wrote; matching a committed or pending write is a conflict. Each owned row also
+/// carries its owner tag so an owner-scoped reader can recognize a write it never read by key.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct WriteSet {
     keys: BTreeSet<ObjectKey>,
+    owners: BTreeMap<OwnerLock, ObjectKey>,
 }
 
 impl WriteSet {
@@ -43,8 +68,16 @@ impl WriteSet {
         self.keys.insert(key);
     }
 
+    pub(crate) fn record_owner(&mut self, owner: OwnerLock, key: ObjectKey) {
+        self.owners.entry(owner).or_insert(key);
+    }
+
     pub(crate) fn keys(&self) -> &BTreeSet<ObjectKey> {
         &self.keys
+    }
+
+    pub(crate) fn owners(&self) -> &BTreeMap<OwnerLock, ObjectKey> {
+        &self.owners
     }
 }
 
@@ -113,7 +146,7 @@ struct TrackedTxn {
 struct State {
     next_id: u64,
     txns: BTreeMap<u64, TrackedTxn>,
-    history: BTreeMap<Lsn, BTreeSet<ObjectKey>>,
+    history: BTreeMap<Lsn, WriteSet>,
     applied_through: Lsn,
 }
 
@@ -144,11 +177,11 @@ impl State {
         writes: &WriteSet,
     ) -> Option<(ObjectKey, Lsn)> {
         let mut conflict = None;
-        for (&lsn, keys) in self.history.range((
+        for (&lsn, written) in self.history.range((
             std::ops::Bound::Excluded(snapshot),
             std::ops::Bound::Unbounded,
         )) {
-            for key in keys {
+            for key in written.keys() {
                 if writes.keys().contains(key)
                     || reads.keys().contains(key)
                     || reads.kinds().contains(&key.kind)
@@ -156,6 +189,9 @@ impl State {
                     conflict = Some((key.clone(), lsn));
                     break;
                 }
+            }
+            if conflict.is_none() {
+                conflict = owner_conflict(reads, written).map(|key| (key, lsn));
             }
         }
         conflict
@@ -315,19 +351,13 @@ impl Committer {
         ReserveOutcome::Ready(Reservation {
             committer: Arc::clone(self),
             id,
-            writes: writes.keys().clone(),
+            writes: writes.clone(),
             signal: Arc::clone(signal),
             armed: true,
         })
     }
 
-    fn finish_commit(
-        &self,
-        id: u64,
-        signal: &Arc<TxnSignal>,
-        writes: &BTreeSet<ObjectKey>,
-        lsn: Lsn,
-    ) {
+    fn finish_commit(&self, id: u64, signal: &Arc<TxnSignal>, writes: &WriteSet, lsn: Lsn) {
         let mut state = self.lock();
         if state.txns.remove(&id).is_none() {
             debug!(txn = id, %lsn, "a reservation was no longer tracked at commit");
@@ -338,7 +368,7 @@ impl Committer {
         state.history.insert(lsn, writes.clone());
         signal.committed(lsn);
         state.prune_history();
-        debug!(txn = id, %lsn, keys = writes.len(), "committed transaction history");
+        debug!(txn = id, %lsn, keys = writes.keys().len(), "committed transaction history");
     }
 
     fn abort_pending(&self, id: u64) {
@@ -376,6 +406,13 @@ impl Committer {
     }
 }
 
+fn owner_conflict(reads: &ReadSet, writes: &WriteSet) -> Option<ObjectKey> {
+    writes
+        .owners()
+        .iter()
+        .find_map(|(owner, key)| reads.owners().contains(owner).then(|| key.clone()))
+}
+
 fn active_conflict(entry: &TrackedTxn, reads: &ReadSet, writes: &WriteSet) -> Option<ObjectKey> {
     writes
         .keys()
@@ -390,6 +427,7 @@ fn active_conflict(entry: &TrackedTxn, reads: &ReadSet, writes: &WriteSet) -> Op
                 .find(|key| reads.keys().contains(*key) || reads.kinds().contains(&key.kind))
                 .cloned()
         })
+        .or_else(|| owner_conflict(reads, &entry.writes))
         .or_else(|| {
             if entry.phase != Phase::Pending {
                 return None;
@@ -401,6 +439,7 @@ fn active_conflict(entry: &TrackedTxn, reads: &ReadSet, writes: &WriteSet) -> Op
                     entry.reads.keys().contains(*key) || entry.reads.kinds().contains(&key.kind)
                 })
                 .cloned()
+                .or_else(|| owner_conflict(&entry.reads, writes))
         })
 }
 
@@ -435,7 +474,7 @@ impl Drop for ActiveTransaction {
 pub(crate) struct Reservation {
     committer: Arc<Committer>,
     id: u64,
-    writes: BTreeSet<ObjectKey>,
+    writes: WriteSet,
     signal: Arc<TxnSignal>,
     armed: bool,
 }
@@ -460,7 +499,7 @@ impl Drop for Reservation {
 mod tests {
     use std::time::Duration;
 
-    use spica_protocol::{ObjectKind, ObjectName};
+    use spica_protocol::{ObjectKind, ObjectName, ObjectUid};
 
     use super::*;
 
@@ -471,11 +510,26 @@ mod tests {
         )
     }
 
+    fn owner(kind: ObjectKind, name: &str, uid: u128) -> RawObjectRef {
+        RawObjectRef::new(
+            kind,
+            ObjectName::new(name).expect("a fixture owner name is a label"),
+            ObjectUid::from(uid),
+        )
+    }
+
     fn writes(keys: &[ObjectKey]) -> WriteSet {
         let mut set = WriteSet::default();
         for key in keys {
             set.record(key.clone());
         }
+        set
+    }
+
+    fn writes_owned(key: &ObjectKey, owner: OwnerLock) -> WriteSet {
+        let mut set = WriteSet::default();
+        set.record(key.clone());
+        set.record_owner(owner, key.clone());
         set
     }
 
@@ -491,6 +545,14 @@ mod tests {
         let mut set = ReadSet::default();
         for kind in kinds {
             set.record_kind(*kind);
+        }
+        set
+    }
+
+    fn reads_owners(owners: &[OwnerLock]) -> ReadSet {
+        let mut set = ReadSet::default();
+        for owner in owners {
+            set.record_owner(owner.clone());
         }
         set
     }
@@ -568,6 +630,152 @@ mod tests {
             .expect("a stale kind read conflicts");
         assert_eq!(conflict.key, job, "the latest conflicting commit wins");
         assert_eq!(conflict.retry_after, Lsn::new(4));
+    }
+
+    #[tokio::test]
+    async fn an_owner_scoped_read_conflicts_only_with_writes_under_that_owner() {
+        let committer = Arc::new(Committer::new());
+        let job_a = key(ObjectKind::Job, "run-1-1");
+        let job_b = key(ObjectKind::Job, "run-2-1");
+        let owner_a = OwnerLock::new(ObjectKind::Job, owner(ObjectKind::Activity, "act-a", 11));
+        let owner_b = OwnerLock::new(ObjectKind::Job, owner(ObjectKind::Activity, "act-b", 22));
+        commit(&committer, writes_owned(&job_b, owner_b), Lsn::new(3)).await;
+
+        let unrelated = track_with(
+            &committer,
+            Lsn::new(2),
+            reads_owners(std::slice::from_ref(&owner_a)),
+            writes(&[key(ObjectKind::Flow, "orders")]),
+        );
+        committer
+            .clone()
+            .reserve(unrelated)
+            .await
+            .expect("another owner's write does not conflict")
+            .commit(Lsn::new(4));
+
+        commit(
+            &committer,
+            writes_owned(&job_a, owner_a.clone()),
+            Lsn::new(5),
+        )
+        .await;
+        let stale = track_with(
+            &committer,
+            Lsn::new(4),
+            reads_owners(&[owner_a]),
+            writes(&[key(ObjectKind::Flow, "other")]),
+        );
+        let conflict = committer
+            .clone()
+            .reserve(stale)
+            .await
+            .err()
+            .expect("a write under the read owner conflicts");
+        assert_eq!(conflict.key, job_a);
+        assert_eq!(conflict.retry_after, Lsn::new(5));
+    }
+
+    #[tokio::test]
+    async fn a_pending_owner_reader_blocks_only_writes_under_that_owner() {
+        let committer = Arc::new(Committer::new());
+        let job_a = key(ObjectKind::Job, "run-1-1");
+        let job_b = key(ObjectKind::Job, "run-2-1");
+        let owner_a = OwnerLock::new(ObjectKind::Job, owner(ObjectKind::Activity, "act-a", 11));
+        let owner_b = OwnerLock::new(ObjectKind::Job, owner(ObjectKind::Activity, "act-b", 22));
+        let reader = track_with(
+            &committer,
+            Lsn::new(1),
+            reads_owners(std::slice::from_ref(&owner_a)),
+            writes(&[key(ObjectKind::Flow, "orders")]),
+        );
+        let reader = committer
+            .clone()
+            .reserve(reader)
+            .await
+            .expect("the owner reader reserves");
+
+        let elsewhere = track_with(
+            &committer,
+            Lsn::new(2),
+            ReadSet::default(),
+            writes_owned(&job_b, owner_b),
+        );
+        let elsewhere = committer
+            .clone()
+            .reserve(elsewhere)
+            .await
+            .expect("another owner's write reserves while the reader is pending");
+        drop(elsewhere);
+
+        let writer = track_with(
+            &committer,
+            Lsn::new(2),
+            ReadSet::default(),
+            writes_owned(&job_a, owner_a),
+        );
+        let waiting = tokio::spawn({
+            let committer = Arc::clone(&committer);
+            async move { committer.reserve(writer).await }
+        });
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !waiting.is_finished(),
+            "the same-owner writer waits for the pending reader"
+        );
+        reader.commit(Lsn::new(11));
+        match waiting.await.expect("the waiter finishes") {
+            Err(conflict) => {
+                assert_eq!(conflict.key, job_a);
+                assert_eq!(conflict.retry_after, Lsn::new(11));
+            }
+            Ok(_) => panic!("the same-owner writer must wait for the pending reader"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pending_owner_writer_blocks_a_later_owner_scoped_reader() {
+        let committer = Arc::new(Committer::new());
+        let job = key(ObjectKind::Job, "run-1-1");
+        let owner_lock = OwnerLock::new(ObjectKind::Job, owner(ObjectKind::Activity, "act-a", 11));
+        let writer = track_with(
+            &committer,
+            Lsn::new(1),
+            ReadSet::default(),
+            writes_owned(&job, owner_lock.clone()),
+        );
+        let writer = committer
+            .clone()
+            .reserve(writer)
+            .await
+            .expect("the owner writer reserves");
+        let reader = track_with(
+            &committer,
+            Lsn::new(2),
+            reads_owners(&[owner_lock]),
+            writes(&[key(ObjectKind::Flow, "orders")]),
+        );
+        let waiting = tokio::spawn({
+            let committer = Arc::clone(&committer);
+            async move { committer.reserve(reader).await }
+        });
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !waiting.is_finished(),
+            "the owner reader waits for the pending same-owner writer"
+        );
+        writer.commit(Lsn::new(11));
+        match waiting.await.expect("the waiter finishes") {
+            Err(conflict) => {
+                assert_eq!(conflict.key, job);
+                assert_eq!(conflict.retry_after, Lsn::new(11));
+            }
+            Ok(_) => panic!("the owner reader must wait for the pending writer"),
+        }
     }
 
     #[tokio::test]

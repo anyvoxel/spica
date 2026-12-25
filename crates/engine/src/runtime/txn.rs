@@ -1,12 +1,12 @@
 use spica_logstream::Lsn;
 use spica_protocol::{
-    Activity, Batch, ChangeKind, Event, Execution, ExecutionError, Fiber, Flow, FlowVersion, Job,
-    Object, ObjectKey,
+    Activity, Batch, ChangeKind, Event, Execution, ExecutionError, Fiber, FiberOwner, Flow,
+    FlowVersion, Job, Object, ObjectKey, ObjectKind, RawObjectRef,
 };
-use spica_storage::{ActivityFilter, Storage, Transaction};
+use spica_storage::{ActivityFilter, FiberFilter, JobFilter, Storage, Transaction};
 use std::sync::Arc;
 
-use crate::runtime::committer::{ActiveTransaction, Committer, ReadSet, WriteSet};
+use crate::runtime::committer::{ActiveTransaction, Committer, OwnerLock, ReadSet, WriteSet};
 use crate::runtime::deps::Clock;
 
 /// Apply one event to a transaction as a blind put or delete: the single fold both the applier and a
@@ -329,22 +329,28 @@ impl<'a> Txn<'a> {
         self.transaction.get_job(key).await
     }
 
-    pub async fn list_jobs(&mut self) -> Result<Vec<Job>, ExecutionError> {
-        self.reads.record_kind(spica_protocol::ObjectKind::Job);
-        self.transaction.list_jobs().await
+    pub async fn list_jobs(&mut self, filter: JobFilter) -> Result<Vec<Job>, ExecutionError> {
+        let owner = filter.owner().map(|owner| owner.clone().into_raw());
+        record_list_read(&mut self.reads, ObjectKind::Job, owner);
+        self.transaction.list_jobs(filter).await
     }
 
     pub async fn list_activities(
         &mut self,
         filter: ActivityFilter,
     ) -> Result<Vec<Activity>, ExecutionError> {
-        self.reads.record_kind(spica_protocol::ObjectKind::Activity);
+        let owner = filter.owner().map(|owner| owner.clone().into_raw());
+        record_list_read(&mut self.reads, ObjectKind::Activity, owner);
         self.transaction.list_activities(filter).await
     }
 
-    pub async fn list_fibers(&mut self) -> Result<Vec<Fiber>, ExecutionError> {
-        self.reads.record_kind(spica_protocol::ObjectKind::Fiber);
-        self.transaction.list_fibers().await
+    pub async fn list_fibers(&mut self, filter: FiberFilter) -> Result<Vec<Fiber>, ExecutionError> {
+        let owner = filter.owner().map(|owner| match owner {
+            FiberOwner::Execution(owner) => owner.clone().into_raw(),
+            FiberOwner::Activity(owner) => owner.clone().into_raw(),
+        });
+        record_list_read(&mut self.reads, ObjectKind::Fiber, owner);
+        self.transaction.list_fibers(filter).await
     }
 
     pub(crate) fn finish(self) -> (Batch, Option<ActiveTransaction>) {
@@ -373,7 +379,11 @@ impl<'a> Txn<'a> {
     pub(crate) fn stage_event(&mut self, event: &Event) -> bool {
         match apply_event(self.transaction.as_mut(), event) {
             Ok(()) => {
-                self.writes.record(event.object.key());
+                let key = event.object.key();
+                if let Some((owner, owner_key)) = owner_lock_of(&event.object) {
+                    self.writes.record_owner(owner, owner_key);
+                }
+                self.writes.record(key);
                 true
             }
             Err(error) => {
@@ -381,6 +391,35 @@ impl<'a> Txn<'a> {
                 false
             }
         }
+    }
+}
+
+fn record_list_read(reads: &mut ReadSet, kind: ObjectKind, owner: Option<RawObjectRef>) {
+    match owner {
+        Some(owner) => reads.record_owner(OwnerLock::new(kind, owner)),
+        None => reads.record_kind(kind),
+    }
+}
+
+fn owner_lock_of(object: &Object) -> Option<(OwnerLock, ObjectKey)> {
+    let key = object.key();
+    match object {
+        Object::Fiber(fiber) => {
+            let owner = match &fiber.meta.owner {
+                FiberOwner::Execution(owner) => owner.clone().into_raw(),
+                FiberOwner::Activity(owner) => owner.clone().into_raw(),
+            };
+            Some((OwnerLock::new(ObjectKind::Fiber, owner), key))
+        }
+        Object::Activity(activity) => Some((
+            OwnerLock::new(ObjectKind::Activity, activity.meta.owner.clone().into_raw()),
+            key,
+        )),
+        Object::Job(job) => Some((
+            OwnerLock::new(ObjectKind::Job, job.meta.owner.clone().into_raw()),
+            key,
+        )),
+        Object::Flow(_) | Object::FlowVersion(_) | Object::Execution(_) => None,
     }
 }
 
@@ -407,7 +446,7 @@ mod tests {
         session.create_job(created.clone());
         assert!(
             session
-                .list_jobs()
+                .list_jobs(JobFilter::all())
                 .await
                 .expect("the read succeeds")
                 .contains(&created),
@@ -427,12 +466,46 @@ mod tests {
         session.delete_job(job.clone()).await;
         assert!(
             !session
-                .list_jobs()
+                .list_jobs(JobFilter::all())
                 .await
                 .expect("the read succeeds")
                 .contains(&job),
             "a staged removal hides the committed row"
         );
+    }
+
+    /// An owner-filtered list reads only that owner's scope, while an unfiltered list still reads the whole
+    /// kind; every owned write carries the owner tag that scope matches.
+    #[tokio::test]
+    async fn an_owner_filtered_list_records_only_the_owner_scope_and_owned_writes_are_tagged() {
+        let seams = TestSeams::open();
+        let storage = seams.storage();
+        let mut session = txn(&storage);
+        let job = generated_job(7);
+        session.create_job(job.clone());
+
+        assert!(
+            session
+                .list_jobs(JobFilter::owned_by(job.meta.owner.clone()))
+                .await
+                .expect("the read succeeds")
+                .contains(&job)
+        );
+        assert!(session.reads.kinds().is_empty());
+        assert_eq!(session.reads.owners().len(), 1);
+        assert!(
+            session
+                .writes
+                .owners()
+                .values()
+                .any(|key| key == &job.meta.key())
+        );
+
+        session
+            .list_jobs(JobFilter::all())
+            .await
+            .expect("the read succeeds");
+        assert!(session.reads.kinds().contains(&ObjectKind::Job));
     }
 
     /// Every staged event takes the time it was staged, so one reconcile's writes carry the moment each

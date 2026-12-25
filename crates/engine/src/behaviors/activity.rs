@@ -453,6 +453,7 @@ mod tests {
             spec: JobSpec {
                 resource: "take-orders".to_string(),
                 arguments: json!({"order": "a"}),
+                stop: None,
             },
             status: JobStatus { state },
         }
@@ -2073,6 +2074,67 @@ mod tests {
         assert_eq!(activity.status.state, ActivityState::Running);
     }
 
+    /// A TimeoutSeconds expression that yields something other than a positive integer in range ends the
+    /// step as ASL's query evaluation error.
+    #[tokio::test]
+    async fn a_task_timeout_expression_that_is_not_a_positive_integer_fails_the_step() {
+        let definition = r#"{"StartAt":"Work","States":{"Work":{"Type":"Task",
+            "Resource":"take-orders",
+            "TimeoutSeconds":"{% $states.input.timeout %}",
+            "End":true}}}"#;
+        for timeout in [
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!("5"),
+            json!(100_000_000),
+        ] {
+            let version = version("orders", definition);
+            let (run, frame, activity) = started(&version, json!({"timeout": timeout}), "Work");
+            let (deps, _clock) = seeded_at(&version, &run, &frame, &activity, 100).await;
+
+            let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+            let Object::Activity(activity) = &batch.events()[0].object else {
+                panic!("the entry carries the Activity");
+            };
+            let (error, cause) = failing_end(activity);
+            assert_eq!(
+                error.as_deref(),
+                Some("States.QueryEvaluationError"),
+                "{timeout}"
+            );
+            let cause = cause.as_deref().expect("the failure explains itself");
+            assert!(
+                cause.contains("TimeoutSeconds"),
+                "the cause names the field: {cause}"
+            );
+        }
+    }
+
+    /// A TimeoutSeconds that lands beyond the clock's range ends the step as a runtime error.
+    #[tokio::test]
+    async fn a_task_timeout_beyond_the_clock_range_fails_the_step() {
+        let version = version("orders", TASK_TIMEOUT);
+        let (run, frame, activity) = started(&version, json!({}), "Work");
+        let (deps, _clock) = seeded_at(&version, &run, &frame, &activity, i64::MAX).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "the step fails without creating a job");
+        let Object::Activity(activity) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        let (error, cause) = failing_end(activity);
+        assert_eq!(error.as_deref(), Some("States.Runtime"));
+        let cause = cause.as_deref().expect("the failure explains itself");
+        assert!(
+            cause.contains("TimeoutSeconds") && cause.contains("beyond the supported range"),
+            "the cause names the field and the range: {cause}"
+        );
+    }
+
     /// A Task whose job is still with a worker writes nothing and hands its deadline to the timer.
     #[tokio::test]
     async fn a_task_waits_for_its_job() {
@@ -2133,6 +2195,35 @@ mod tests {
         assert_eq!(completed(activity).1, &Continuation::End(Ending::Succeed));
     }
 
+    /// A task owning more than one job waits rather than guessing or terminating.
+    #[tokio::test]
+    async fn a_task_owning_more_than_one_job_writes_nothing() {
+        let version = version("orders", TASK_END);
+        let (run, frame, activity) = started(&version, json!({}), "Work");
+        let older = job(
+            &activity,
+            5,
+            JobState::Completed {
+                output: json!({"total": 2}),
+            },
+        );
+        let newest = job(
+            &activity,
+            6,
+            JobState::Completed {
+                output: json!({"total": 3}),
+            },
+        );
+        let deps = seeded_with_jobs(&version, &run, &frame, &activity, vec![newest, older]).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        assert!(
+            batch.events().is_empty(),
+            "an ambiguous task neither advances nor terminates"
+        );
+    }
+
     /// A Task's `Output` and `Assign` read the job's result as `$states.result`.
     #[tokio::test]
     async fn task_output_and_assign_read_the_result() {
@@ -2187,8 +2278,8 @@ mod tests {
         assert_eq!(cause.as_deref(), Some("the order was rejected"));
     }
 
-    /// A task that ran past its deadline ends as `States.Timeout` and stops the job in the same batch: a
-    /// worker may still be running it.
+    /// A task that ran past its deadline ends as `States.Timeout` and asks the job to stop through its
+    /// spec in the same batch: a worker may still be running it.
     #[tokio::test]
     async fn a_task_that_ran_past_its_deadline_times_out() {
         let version = version("orders", TASK_TIMEOUT);
@@ -2204,7 +2295,7 @@ mod tests {
         assert_eq!(
             events.len(),
             2,
-            "the step's end and the job's stop, one batch"
+            "the step's end and the job's stop request, one batch"
         );
         let Object::Activity(activity) = &events[0].object else {
             panic!("the entry carries the Activity");
@@ -2219,52 +2310,51 @@ mod tests {
             panic!("the entry carries the Job");
         };
         assert_eq!(stopped.meta.key(), job.meta.key());
-        let JobState::Terminated { termination } = &stopped.status.state else {
-            panic!("the stop terminates the job");
+        assert_eq!(stopped.status.state, JobState::Pending);
+        let Some(StopCause::Terminate(termination)) = &stopped.spec.stop else {
+            panic!("the stop is recorded on the job's spec");
         };
         assert_eq!(termination.code, TerminationCode::Timeout);
     }
 
-    /// A job cancelled without the step being stopped is an inconsistency: the step cannot read an outcome
-    /// nobody asked for.
+    /// A job cancelled without the step being stopped is an ownership violation, so the task leaves the
+    /// step alone instead of inventing an outcome.
     #[tokio::test]
-    async fn a_job_cancelled_under_a_running_task_terminates_the_step() {
+    async fn a_job_cancelled_under_a_running_task_writes_nothing() {
         let version = version("orders", TASK_END);
         let (run, frame, activity) = started(&version, json!({}), "Work");
         let job = job(&activity, 6, JobState::Cancelled);
         let deps = seeded_with_jobs(&version, &run, &frame, &activity, vec![job]).await;
 
-        let activity = reconcile_activity_until_terminal(&activity, &deps).await;
-        let reason = &terminated(&activity).reason;
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
         assert!(
-            reason.contains("cancelled"),
-            "the reason says what happened: {reason}"
+            batch.events().is_empty(),
+            "a job stopped outside the step's stop leaves the activity alone"
         );
     }
 
-    /// A terminated job terminates the step with the same verdict.
+    /// A terminated job under a running task is likewise left alone, since only the step's stop may end it.
     #[tokio::test]
-    async fn a_terminated_job_terminates_the_step() {
+    async fn a_terminated_job_under_a_running_task_writes_nothing() {
         let version = version("orders", TASK_END);
         let (run, frame, activity) = started(&version, json!({}), "Work");
         let termination = Termination::inconsistent("the job could not run");
-        let job = job(
-            &activity,
-            6,
-            JobState::Terminated {
-                termination: termination.clone(),
-            },
-        );
+        let job = job(&activity, 6, JobState::Terminated { termination });
         let deps = seeded_with_jobs(&version, &run, &frame, &activity, vec![job]).await;
 
-        let activity = reconcile_activity_until_terminal(&activity, &deps).await;
-        assert_eq!(terminated(&activity), &termination);
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        assert!(
+            batch.events().is_empty(),
+            "a job terminated outside the step's stop leaves the activity alone"
+        );
     }
 
-    /// A stop on a Task cancels the Job it handed work to in the same batch and holds the step in
-    /// `Cancelling` until the job settles.
+    /// A stop on a Task enters `Cancelling` first, then asks the Job it handed work to stop through its
+    /// spec, and holds the step there until the job is terminal.
     #[tokio::test]
-    async fn cancelling_a_task_cancels_its_job_and_keeps_the_step_cancelling() {
+    async fn cancelling_a_task_marks_its_job_to_stop_and_keeps_the_step_cancelling() {
         let version = version("orders", TASK_END);
         let (run, frame, mut activity) = started(&version, json!({}), "Work");
         activity.spec.stop = Some(StopCause::Cancel);
@@ -2278,17 +2368,67 @@ mod tests {
         assert_eq!(
             events.len(),
             2,
-            "the job's stop and the step's state, one batch"
+            "the step's stopping state and the job's stop request, one batch"
         );
-        let Object::Job(stopped) = &events[0].object else {
-            panic!("the job's stop comes first");
-        };
-        assert_eq!(stopped.meta.key(), job.meta.key());
-        assert_eq!(stopped.status.state, JobState::Cancelled);
-        let Object::Activity(activity) = &events[1].object else {
-            panic!("the step's state follows");
+        let Object::Activity(activity) = &events[0].object else {
+            panic!("the step enters its stopping state first");
         };
         assert_eq!(activity.status.state, ActivityState::Cancelling);
+        let Object::Job(stopped) = &events[1].object else {
+            panic!("the job's stop request follows");
+        };
+        assert_eq!(events[1].kind, ChangeKind::Modified);
+        assert_eq!(stopped.meta.key(), job.meta.key());
+        assert_eq!(stopped.status.state, JobState::Pending);
+        assert_eq!(stopped.spec.stop, Some(StopCause::Cancel));
+    }
+
+    /// A stop on a Task with no job to wait for records `Cancelling` and then settles `Cancelled` directly.
+    #[tokio::test]
+    async fn cancelling_a_task_without_a_job_enters_cancelling_then_cancels() {
+        let version = version("orders", TASK_END);
+        let (run, frame, mut activity) = started(&version, json!({}), "Work");
+        activity.spec.stop = Some(StopCause::Cancel);
+        let deps = seeded_at(&version, &run, &frame, &activity, 100).await.0;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            2,
+            "the step enters cancelling and then cancels"
+        );
+        let Object::Activity(cancelling) = &events[0].object else {
+            panic!("the first entry carries the Activity");
+        };
+        assert_eq!(cancelling.status.state, ActivityState::Cancelling);
+        let Object::Activity(cancelled) = &events[1].object else {
+            panic!("the second entry carries the Activity");
+        };
+        assert_eq!(cancelled.status.state, ActivityState::Cancelled);
+    }
+
+    /// Once the job of a cancelling Task is terminal, the next look records the step as cancelled.
+    #[tokio::test]
+    async fn a_task_stop_settles_once_its_job_is_terminal() {
+        let version = version("orders", TASK_END);
+        let (run, frame, mut activity) = started(&version, json!({}), "Work");
+        activity.spec.stop = Some(StopCause::Cancel);
+        activity.status.state = ActivityState::Cancelling;
+        let mut job = job(&activity, 6, JobState::Cancelled);
+        job.spec.stop = Some(StopCause::Cancel);
+        let (deps, _clock) =
+            seeded_with_jobs_at(&version, &run, &frame, &activity, vec![job], 100).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "settling the step is one entry");
+        let Object::Activity(activity) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(activity.status.state, ActivityState::Cancelled);
     }
 
     /// A marked Task marks the Job it created for deletion and stays until the Job is removed.

@@ -20,7 +20,7 @@ use spica_engine::{
 use spica_logstream::{LogError, LogReadStream, Lsn, LsnRange, ReadEnd, Record, TailState};
 use spica_logstream_rocksdb::RocksDbLogStream;
 use spica_protocol::{Event, decode_event};
-use spica_storage::{ActivityFilter, Transaction};
+use spica_storage::{ActivityFilter, FiberFilter, JobFilter, Transaction};
 use spica_storage_rocksdb::RocksDbStorage;
 
 /// The directories an engine's seams live in. RocksDB keeps its files open, so the guard owns the
@@ -390,8 +390,8 @@ impl Storage for PausingStorage {
         self.inner.get_fiber(key).await
     }
 
-    async fn list_fibers(&self) -> Result<Vec<Fiber>, ExecutionError> {
-        self.inner.list_fibers().await
+    async fn list_fibers(&self, filter: FiberFilter) -> Result<Vec<Fiber>, ExecutionError> {
+        self.inner.list_fibers(filter).await
     }
 
     async fn get_activity(&self, key: &ObjectKey) -> Result<Option<Activity>, ExecutionError> {
@@ -409,8 +409,8 @@ impl Storage for PausingStorage {
         self.inner.get_job(key).await
     }
 
-    async fn list_jobs(&self) -> Result<Vec<Job>, ExecutionError> {
-        self.inner.list_jobs().await
+    async fn list_jobs(&self, filter: JobFilter) -> Result<Vec<Job>, ExecutionError> {
+        self.inner.list_jobs(filter).await
     }
 
     async fn cursor(&self) -> Result<u64, ExecutionError> {
@@ -473,8 +473,8 @@ impl Transaction for PausingTransaction<'_> {
         self.inner.get_fiber(key).await
     }
 
-    async fn list_fibers(&mut self) -> Result<Vec<Fiber>, ExecutionError> {
-        self.inner.list_fibers().await
+    async fn list_fibers(&mut self, filter: FiberFilter) -> Result<Vec<Fiber>, ExecutionError> {
+        self.inner.list_fibers(filter).await
     }
 
     async fn get_activity(&mut self, key: &ObjectKey) -> Result<Option<Activity>, ExecutionError> {
@@ -492,8 +492,8 @@ impl Transaction for PausingTransaction<'_> {
         self.inner.get_job(key).await
     }
 
-    async fn list_jobs(&mut self) -> Result<Vec<Job>, ExecutionError> {
-        self.inner.list_jobs().await
+    async fn list_jobs(&mut self, filter: JobFilter) -> Result<Vec<Job>, ExecutionError> {
+        self.inner.list_jobs(filter).await
     }
 
     async fn cursor(&mut self) -> Result<u64, ExecutionError> {

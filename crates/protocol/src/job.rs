@@ -3,7 +3,7 @@ use serde_json::Value;
 
 use crate::activity::ActivityKind;
 use crate::object::{ObjectKind, ObjectKindMarker, ObjectMeta, ObjectRef};
-use crate::stop::Termination;
+use crate::stop::{StopCause, Termination};
 
 /// The [`ObjectKindMarker`] tying a [`Job`]'s meta to [`ObjectKind::Job`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,9 +17,9 @@ impl ObjectKindMarker for JobKind {
 /// One unit of work a Task state handed to an external worker.
 ///
 /// The row is the state's outbox: `spec` is the request, frozen when the state evaluated it, and `status`
-/// is what the worker and the engine have done with it. The owning step writes a stop directly and marks
+/// is what the worker and the engine have done with it. The owning step records a stop on `spec` and marks
 /// the job for deletion while workers claim and settle by key; the committer serializes those writes on
-/// the job's key, and a marked job's own reconciler removes it.
+/// the job's key, and the job's own reconciler carries out the stop or removes it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Job {
     pub meta: ObjectMeta<JobKind>,
@@ -27,7 +27,7 @@ pub struct Job {
     pub status: JobStatus,
 }
 
-/// What the Task state asked for: which pool serves the work, and with what payload.
+/// What the Task state asked for: which pool serves the work, with what payload, and any stop to carry out.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobSpec {
     /// The resource workers poll for — the ASL `Resource`, taken literally. It is part of the request,
@@ -36,6 +36,8 @@ pub struct JobSpec {
     /// The evaluated `Arguments`: the payload the worker receives. Frozen at creation so every claim
     /// reads the same request, however late it happens.
     pub arguments: Value,
+    /// The stop the owning step asked for; the job's reconciler turns it into the terminal outcome.
+    pub stop: Option<StopCause>,
 }
 
 /// Where the job has got to.
@@ -162,6 +164,7 @@ mod tests {
             spec: JobSpec {
                 resource: "arn:aws:states:::lambda:invoke".to_string(),
                 arguments: json!({"order": "a"}),
+                stop: None,
             },
             status: JobStatus {
                 state: JobState::Pending,

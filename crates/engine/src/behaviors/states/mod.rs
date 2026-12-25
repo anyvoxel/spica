@@ -12,10 +12,10 @@ pub(crate) mod task;
 pub(crate) mod wait;
 
 use async_trait::async_trait;
+use serde_json::Value;
 use spica_asl::{CompiledState, CompiledTransition};
-use spica_protocol::{
-    Activity, ActivityState, Continuation, Ending, Fiber, FiberOwner, Job, StopCause,
-};
+use spica_protocol::{Activity, ActivityState, Continuation, Ending, Fiber, FiberOwner, StopCause};
+use spica_storage::FiberFilter;
 use tracing::info;
 
 use crate::error::ExecutionError;
@@ -169,32 +169,26 @@ pub(super) async fn child_fibers(
     ctx: &mut ReconcileCtx<'_>,
     activity: &Activity,
 ) -> Result<Vec<Fiber>, ExecutionError> {
-    let owner = activity.meta.reference();
-    Ok(ctx
-        .txn()
-        .list_fibers()
-        .await?
-        .into_iter()
-        .filter(
-            |fiber| matches!(&fiber.meta.owner, FiberOwner::Activity(parent) if parent == &owner),
-        )
-        .collect())
+    let owner = FiberOwner::Activity(activity.meta.reference());
+    ctx.txn().list_fibers(FiberFilter::owned_by(owner)).await
 }
 
-/// Every Job this step created, addressed by the step's own reference so a recreated step's jobs are not
-/// taken for this one's.
-pub(super) async fn owned_jobs(
-    ctx: &mut ReconcileCtx<'_>,
-    activity: &Activity,
-) -> Result<Vec<Job>, ExecutionError> {
-    let owner = activity.meta.reference();
-    Ok(ctx
-        .txn()
-        .list_jobs()
-        .await?
-        .into_iter()
-        .filter(|job| job.meta.owner == owner)
-        .collect())
+/// JSONata yields numbers as floats, so an integral float in `min..=max` is an integer here as well.
+pub(super) fn evaluated_seconds(value: &Value, min: i64, max: i64) -> Option<i64> {
+    let Value::Number(number) = value else {
+        return None;
+    };
+    if let Some(seconds) = number.as_i64() {
+        return (min..=max).contains(&seconds).then_some(seconds);
+    }
+    let seconds = number.as_f64()?;
+    if !seconds.is_finite()
+        || seconds.fract() != 0.0
+        || !(min as f64..=max as f64).contains(&seconds)
+    {
+        return None;
+    }
+    Some(seconds as i64)
 }
 
 /// What a compiled transition tells the frame to do after the step: follow it to the target path, or end

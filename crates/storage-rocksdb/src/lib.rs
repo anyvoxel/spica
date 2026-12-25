@@ -15,7 +15,7 @@ use serde::de::DeserializeOwned;
 use spica_protocol::{
     Activity, Execution, ExecutionError, Fiber, Flow, FlowVersion, Job, ObjectKey,
 };
-use spica_storage::{ActivityFilter, Storage, Transaction};
+use spica_storage::{ActivityFilter, FiberFilter, JobFilter, Storage, Transaction};
 
 const FLOWS: &str = "flows";
 const FLOW_VERSIONS: &str = "flow_versions";
@@ -175,8 +175,12 @@ impl Storage for RocksDbStorage {
         self.read_row(FIBERS, key)
     }
 
-    async fn list_fibers(&self) -> Result<Vec<Fiber>, ExecutionError> {
-        let mut fibers: Vec<Fiber> = self.list_rows(FIBERS)?;
+    async fn list_fibers(&self, filter: FiberFilter) -> Result<Vec<Fiber>, ExecutionError> {
+        let mut fibers: Vec<Fiber> = self
+            .list_rows(FIBERS)?
+            .into_iter()
+            .filter(|fiber| filter.matches(fiber))
+            .collect();
         fibers.sort_by_key(|fiber| fiber.meta.key());
         Ok(fibers)
     }
@@ -202,8 +206,12 @@ impl Storage for RocksDbStorage {
         self.read_row(JOBS, key)
     }
 
-    async fn list_jobs(&self) -> Result<Vec<Job>, ExecutionError> {
-        let mut jobs: Vec<Job> = self.list_rows(JOBS)?;
+    async fn list_jobs(&self, filter: JobFilter) -> Result<Vec<Job>, ExecutionError> {
+        let mut jobs: Vec<Job> = self
+            .list_rows(JOBS)?
+            .into_iter()
+            .filter(|job| filter.matches(job))
+            .collect();
         jobs.sort_by_key(|job| job.meta.key());
         Ok(jobs)
     }
@@ -365,8 +373,12 @@ impl Transaction for RocksDbTransaction<'_> {
         self.read_row(FIBERS, key)
     }
 
-    async fn list_fibers(&mut self) -> Result<Vec<Fiber>, ExecutionError> {
-        let mut fibers: Vec<Fiber> = self.list_rows(FIBERS)?;
+    async fn list_fibers(&mut self, filter: FiberFilter) -> Result<Vec<Fiber>, ExecutionError> {
+        let mut fibers: Vec<Fiber> = self
+            .list_rows(FIBERS)?
+            .into_iter()
+            .filter(|fiber| filter.matches(fiber))
+            .collect();
         fibers.sort_by_key(|fiber| fiber.meta.key());
         Ok(fibers)
     }
@@ -392,8 +404,12 @@ impl Transaction for RocksDbTransaction<'_> {
         self.read_row(JOBS, key)
     }
 
-    async fn list_jobs(&mut self) -> Result<Vec<Job>, ExecutionError> {
-        let mut jobs: Vec<Job> = self.list_rows(JOBS)?;
+    async fn list_jobs(&mut self, filter: JobFilter) -> Result<Vec<Job>, ExecutionError> {
+        let mut jobs: Vec<Job> = self
+            .list_rows::<Job>(JOBS)?
+            .into_iter()
+            .filter(|job| filter.matches(job))
+            .collect();
         jobs.sort_by_key(|job| job.meta.key());
         Ok(jobs)
     }
@@ -521,8 +537,9 @@ mod tests {
     use spica_asl::{CompiledPassState, CompiledState, CompiledTransition, StatePath};
     use spica_protocol::{
         ActivityKind, ActivitySpec, ActivityState, ActivityStatus, ExecutionKind, ExecutionSpec,
-        ExecutionState, ExecutionStatus, FiberKind, JobKind, JobSpec, JobState, JobStatus, NoOwner,
-        ObjectKind, ObjectMeta, ObjectName, ObjectRef, ObjectUid,
+        ExecutionState, ExecutionStatus, FiberKind, FiberOwner, FiberSpec, FiberStatus, JobKind,
+        JobSpec, JobState, JobStatus, NoOwner, ObjectKind, ObjectMeta, ObjectName, ObjectRef,
+        ObjectUid,
     };
 
     fn key(name: &str) -> ObjectKey {
@@ -580,6 +597,27 @@ mod tests {
         }
     }
 
+    fn fiber(owner: &FiberOwner, name: &str, uid: u64) -> Fiber {
+        let execution = ObjectRef::<ExecutionKind>::new(
+            ObjectName::new("run-1").expect("the fixture name is valid"),
+            ObjectUid::from(1u128),
+        );
+        Fiber {
+            meta: ObjectMeta::<FiberKind>::new(
+                ObjectName::new(name).expect("the fixture name is valid"),
+                ObjectUid::from(u128::from(uid)),
+                100,
+                owner.clone(),
+            ),
+            spec: FiberSpec::root(execution),
+            status: FiberStatus {
+                state: ExecutionState::Running,
+                current_activity: None,
+                variables: Default::default(),
+            },
+        }
+    }
+
     fn job(uid: u64) -> Job {
         let execution = ObjectName::new("run-1").expect("the fixture name is valid");
         let name = ObjectName::generated_sequence(execution.base(), uid);
@@ -590,11 +628,151 @@ mod tests {
             spec: JobSpec {
                 resource: "pool".to_string(),
                 arguments: json!({}),
+                stop: None,
             },
             status: JobStatus {
                 state: JobState::Pending,
             },
         }
+    }
+
+    fn job_owned_by(owner: &ObjectRef<ActivityKind>, uid: u64) -> Job {
+        let execution = ObjectName::new("run-1").expect("the fixture name is valid");
+        let name = ObjectName::generated_sequence(execution.base(), uid);
+        Job {
+            meta: ObjectMeta::<JobKind>::new(
+                name,
+                ObjectUid::from(u128::from(uid)),
+                100,
+                owner.clone(),
+            ),
+            spec: JobSpec {
+                resource: "pool".to_string(),
+                arguments: json!({}),
+                stop: None,
+            },
+            status: JobStatus {
+                state: JobState::Pending,
+            },
+        }
+    }
+
+    /// Listing fibers by owner returns only that owner incarnation's rows, in address order.
+    #[tokio::test]
+    async fn fibers_can_be_listed_by_owner() {
+        let dir = tempfile::tempdir().expect("a temporary directory is available");
+        let storage = RocksDbStorage::open(dir.path()).expect("the projection opens");
+        let activity = ObjectRef::<ActivityKind>::new(
+            ObjectName::new("activity-1").expect("the fixture name is valid"),
+            ObjectUid::from(1u128),
+        );
+        let recreated = ObjectRef::<ActivityKind>::new(
+            ObjectName::new("activity-1").expect("the fixture name is valid"),
+            ObjectUid::from(2u128),
+        );
+        let owner = FiberOwner::Activity(activity);
+        let other = FiberOwner::Activity(recreated);
+        let first = fiber(&owner, "fiber-1", 1);
+        let foreign = fiber(&other, "fiber-2", 2);
+        let second = fiber(&owner, "fiber-3", 3);
+        let mut transaction = storage.begin_write().expect("the transaction opens");
+        transaction
+            .put_fiber(second.clone())
+            .expect("the stage succeeds");
+        transaction
+            .put_fiber(foreign.clone())
+            .expect("the stage succeeds");
+        transaction
+            .put_fiber(first.clone())
+            .expect("the stage succeeds");
+        transaction.commit(1, 0).await.expect("the commit succeeds");
+
+        assert_eq!(
+            storage
+                .list_fibers(FiberFilter::owned_by(owner.clone()))
+                .await
+                .expect("the read succeeds"),
+            vec![first.clone(), second.clone()]
+        );
+        assert_eq!(
+            storage
+                .list_fibers(FiberFilter::all())
+                .await
+                .expect("the read succeeds"),
+            vec![first.clone(), foreign, second.clone()]
+        );
+
+        let staged = fiber(&owner, "fiber-4", 4);
+        let mut transaction = storage.begin_write().expect("the transaction opens");
+        transaction
+            .put_fiber(staged.clone())
+            .expect("the stage succeeds");
+        assert_eq!(
+            transaction
+                .list_fibers(FiberFilter::owned_by(owner))
+                .await
+                .expect("the read succeeds"),
+            vec![first, second, staged],
+            "a staged row of the owner is visible to the filtered list"
+        );
+    }
+
+    /// Listing jobs by owner returns only that Activity incarnation's rows, in address order.
+    #[tokio::test]
+    async fn jobs_can_be_listed_by_owner() {
+        let dir = tempfile::tempdir().expect("a temporary directory is available");
+        let storage = RocksDbStorage::open(dir.path()).expect("the projection opens");
+        let owner = ObjectRef::<ActivityKind>::new(
+            ObjectName::new("activity-1").expect("the fixture name is valid"),
+            ObjectUid::from(1u128),
+        );
+        let recreated = ObjectRef::<ActivityKind>::new(
+            ObjectName::new("activity-1").expect("the fixture name is valid"),
+            ObjectUid::from(2u128),
+        );
+        let first = job_owned_by(&owner, 1);
+        let foreign = job_owned_by(&recreated, 2);
+        let second = job_owned_by(&owner, 3);
+        let mut transaction = storage.begin_write().expect("the transaction opens");
+        transaction
+            .put_job(second.clone())
+            .expect("the stage succeeds");
+        transaction
+            .put_job(foreign.clone())
+            .expect("the stage succeeds");
+        transaction
+            .put_job(first.clone())
+            .expect("the stage succeeds");
+        transaction.commit(1, 0).await.expect("the commit succeeds");
+
+        assert_eq!(
+            storage
+                .list_jobs(JobFilter::owned_by(owner.clone()))
+                .await
+                .expect("the read succeeds"),
+            vec![first.clone(), second.clone()]
+        );
+        assert_eq!(
+            storage
+                .list_jobs(JobFilter::all())
+                .await
+                .expect("the read succeeds"),
+            vec![first.clone(), foreign, second.clone()]
+        );
+
+        let staged = job_owned_by(&owner, 4);
+        let mut transaction = storage.begin_write().expect("the transaction opens");
+        transaction
+            .put_job(staged.clone())
+            .expect("the stage succeeds");
+        assert_eq!(
+            transaction
+                .list_jobs(JobFilter::owned_by(owner))
+                .await
+                .expect("the read succeeds"),
+            vec![first, second, staged],
+            "a staged row of the owner is visible to the filtered list"
+        );
     }
 
     /// Listing activities by owner returns only that Fiber incarnation's rows, in address order.
@@ -684,7 +862,10 @@ mod tests {
 
         assert_eq!(read(&storage, "run-1").await, Some(row));
         assert_eq!(
-            storage.list_jobs().await.expect("the read succeeds"),
+            storage
+                .list_jobs(JobFilter::all())
+                .await
+                .expect("the read succeeds"),
             vec![job(7)],
             "each typed row lands in its own column family"
         );

@@ -7,9 +7,38 @@
 use async_trait::async_trait;
 
 use spica_protocol::{
-    Activity, Execution, ExecutionError, Fiber, FiberKind, Flow, FlowVersion, Job, ObjectKey,
-    ObjectRef,
+    Activity, ActivityKind, Execution, ExecutionError, Fiber, FiberKind, FiberOwner, Flow,
+    FlowVersion, Job, ObjectKey, ObjectRef,
 };
+
+/// What a Fiber listing keeps. Every criterion that is set must match; no criteria means every row.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FiberFilter {
+    owner: Option<FiberOwner>,
+}
+
+impl FiberFilter {
+    /// Keep every Fiber row.
+    pub fn all() -> Self {
+        Self::default()
+    }
+
+    /// Keep only Fibers owned by one Execution or Activity incarnation.
+    pub fn owned_by(owner: FiberOwner) -> Self {
+        Self { owner: Some(owner) }
+    }
+
+    pub fn owner(&self) -> Option<&FiberOwner> {
+        self.owner.as_ref()
+    }
+
+    /// Whether `fiber` satisfies every criterion this filter sets.
+    pub fn matches(&self, fiber: &Fiber) -> bool {
+        self.owner
+            .as_ref()
+            .is_none_or(|owner| &fiber.meta.owner == owner)
+    }
+}
 
 /// What an Activity listing keeps. Every criterion that is set must match; no criteria means every row.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -28,11 +57,44 @@ impl ActivityFilter {
         Self { owner: Some(owner) }
     }
 
+    pub fn owner(&self) -> Option<&ObjectRef<FiberKind>> {
+        self.owner.as_ref()
+    }
+
     /// Whether `activity` satisfies every criterion this filter sets.
     pub fn matches(&self, activity: &Activity) -> bool {
         self.owner
             .as_ref()
             .is_none_or(|owner| &activity.meta.owner == owner)
+    }
+}
+
+/// What a Job listing keeps. Every criterion that is set must match; no criteria means every row.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JobFilter {
+    owner: Option<ObjectRef<ActivityKind>>,
+}
+
+impl JobFilter {
+    /// Keep every Job row.
+    pub fn all() -> Self {
+        Self::default()
+    }
+
+    /// Keep only Jobs owned by one Activity incarnation.
+    pub fn owned_by(owner: ObjectRef<ActivityKind>) -> Self {
+        Self { owner: Some(owner) }
+    }
+
+    pub fn owner(&self) -> Option<&ObjectRef<ActivityKind>> {
+        self.owner.as_ref()
+    }
+
+    /// Whether `job` satisfies every criterion this filter sets.
+    pub fn matches(&self, job: &Job) -> bool {
+        self.owner
+            .as_ref()
+            .is_none_or(|owner| &job.meta.owner == owner)
     }
 }
 
@@ -58,7 +120,7 @@ pub trait Transaction: Send {
 
     async fn get_fiber(&mut self, key: &ObjectKey) -> Result<Option<Fiber>, ExecutionError>;
 
-    async fn list_fibers(&mut self) -> Result<Vec<Fiber>, ExecutionError>;
+    async fn list_fibers(&mut self, filter: FiberFilter) -> Result<Vec<Fiber>, ExecutionError>;
 
     async fn get_activity(&mut self, key: &ObjectKey) -> Result<Option<Activity>, ExecutionError>;
 
@@ -69,7 +131,7 @@ pub trait Transaction: Send {
 
     async fn get_job(&mut self, key: &ObjectKey) -> Result<Option<Job>, ExecutionError>;
 
-    async fn list_jobs(&mut self) -> Result<Vec<Job>, ExecutionError>;
+    async fn list_jobs(&mut self, filter: JobFilter) -> Result<Vec<Job>, ExecutionError>;
 
     async fn cursor(&mut self) -> Result<u64, ExecutionError>;
 
@@ -138,8 +200,8 @@ pub trait Storage: Send + Sync {
 
     async fn get_fiber(&self, key: &ObjectKey) -> Result<Option<Fiber>, ExecutionError>;
 
-    /// Every Fiber row.
-    async fn list_fibers(&self) -> Result<Vec<Fiber>, ExecutionError>;
+    /// Every Fiber row that satisfies `filter`, in address order.
+    async fn list_fibers(&self, filter: FiberFilter) -> Result<Vec<Fiber>, ExecutionError>;
 
     async fn get_activity(&self, key: &ObjectKey) -> Result<Option<Activity>, ExecutionError>;
 
@@ -151,8 +213,8 @@ pub trait Storage: Send + Sync {
 
     async fn get_job(&self, key: &ObjectKey) -> Result<Option<Job>, ExecutionError>;
 
-    /// Every Job row.
-    async fn list_jobs(&self) -> Result<Vec<Job>, ExecutionError>;
+    /// Every Job row that satisfies `filter`, in address order.
+    async fn list_jobs(&self, filter: JobFilter) -> Result<Vec<Job>, ExecutionError>;
 
     /// The last log LSN whose whole batch is applied, or 0 when nothing has been applied yet.
     async fn cursor(&self) -> Result<u64, ExecutionError>;

@@ -240,7 +240,7 @@ mod tests {
     use crate::testing::{NoopTask, TestSeams, flow, flow_key, generated_job, handed_out};
     use spica_logstream::Lsn;
     use spica_protocol::{Event, Object, ObjectUid, encode_batch};
-    use spica_storage::Storage;
+    use spica_storage::{JobFilter, Storage};
     use spica_storage_rocksdb::RocksDbStorage;
 
     /// The chain's two seams, plus the scheduler over them and the queue its runnable tasks land in: an object
@@ -530,7 +530,11 @@ mod tests {
 
         let reopened = RocksDbStorage::open(dir.path()).expect("the projection reopens");
         assert_eq!(
-            reopened.list_jobs().await.expect("the read succeeds").len(),
+            reopened
+                .list_jobs(JobFilter::all())
+                .await
+                .expect("the read succeeds")
+                .len(),
             1,
             "the row survived"
         );
