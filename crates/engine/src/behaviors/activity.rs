@@ -612,10 +612,10 @@ mod tests {
         assert_eq!(activity.meta.updated_at, 100);
     }
 
-    /// A Wait whose deadline is now or already passed completes on its first look, with the input it
-    /// entered with because it declared no Output.
+    /// A deadline that is now or already passed is still recorded first; the next look sees it and
+    /// completes with the input the step entered with because the state declared no Output.
     #[tokio::test]
-    async fn a_wait_whose_deadline_has_arrived_completes_without_waiting() {
+    async fn a_wait_whose_deadline_has_arrived_records_it_before_completing() {
         let definitions = [
             r#"{"StartAt":"Init","States":{"Init":{"Type":"Wait","Seconds":0,"End":true}}}"#,
             r#"{"StartAt":"Init","States":{"Init":{"Type":"Wait","Timestamp":"1970-01-01T00:01:40Z","End":true}}}"#,
@@ -625,9 +625,22 @@ mod tests {
             let (run, frame, activity) = started(&version, json!({"order": "a"}), "Init");
             let (deps, _clock) = seeded_at(&version, &run, &frame, &activity, 100).await;
 
-            let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+            let first = stage(&reconcile(activity.meta.key()), &deps).await;
+            let events = first.events();
+            assert_eq!(events.len(), 1, "entering the wait is one entry");
+            let Object::Activity(activity) = &events[0].object else {
+                panic!("the entry carries the Activity");
+            };
+            assert_eq!(activity.status.state, ActivityState::Running);
+            assert_eq!(activity.status.wait_until, Some(100), "{definition}");
+            assert_eq!(activity.meta.updated_at, 100);
 
-            let Object::Activity(activity) = &batch.events()[0].object else {
+            crate::testing::apply_events(&deps.storage(), events).await;
+
+            let second = stage(&reconcile(activity.meta.key()), &deps).await;
+            let events = second.events();
+            assert_eq!(events.len(), 1, "completing the wait is one entry");
+            let Object::Activity(activity) = &events[0].object else {
                 panic!("the entry carries the Activity");
             };
             assert_eq!(
@@ -771,6 +784,32 @@ mod tests {
                 "the cause names the field: {cause}"
             );
         }
+    }
+
+    /// A Seconds delay that lands beyond the clock's range ends the step as a runtime error.
+    #[tokio::test]
+    async fn a_wait_seconds_beyond_the_clock_range_fails_the_step() {
+        let definition = r#"{"StartAt":"Init","States":{"Init":{
+            "Type":"Wait",
+            "Seconds":1,
+            "End":true
+        }}}"#;
+        let version = version("orders", definition);
+        let (run, frame, activity) = started(&version, json!({}), "Init");
+        let (deps, _clock) = seeded_at(&version, &run, &frame, &activity, i64::MAX).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let Object::Activity(activity) = &batch.events()[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        let (error, cause) = failing_end(activity);
+        assert_eq!(error.as_deref(), Some("States.Runtime"));
+        let cause = cause.as_deref().expect("the failure explains itself");
+        assert!(
+            cause.contains("Seconds") && cause.contains("beyond the supported range"),
+            "the cause names the field and the range: {cause}"
+        );
     }
 
     /// A literal Timestamp is the absolute instant the state waits for.

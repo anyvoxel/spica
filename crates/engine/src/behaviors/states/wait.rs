@@ -4,24 +4,34 @@ use spica_asl::{
     CompiledWaitDelay, CompiledWaitSeconds, CompiledWaitState, CompiledWaitTimestamp,
     MAX_WAIT_SECONDS,
 };
-use spica_protocol::{Activity, ActivityState, Continuation, Fiber, Termination};
+use spica_protocol::{Activity, ActivityState, Fiber};
 use tracing::debug;
 
-use crate::behaviors::activity::terminate_activity;
 use crate::error::ExecutionError;
 use crate::evaluator::{Evaluator, QUERY_EVALUATION_ERROR};
 use crate::runtime::ReconcileCtx;
 
 use super::{StateReconciler, to_continuation};
 
+const RUNTIME_ERROR: &str = "States.Runtime";
+
 /// Runs a Wait state: records the instant its step can continue, and completes it once the clock reaches it.
 pub(crate) struct WaitStateReconciler<'a> {
     pub(super) state: &'a CompiledWaitState,
 }
 
-enum DeadlineError {
-    Inconsistent(String),
+enum WaitUntilError {
+    Runtime(String),
     Evaluation(String),
+}
+
+impl WaitUntilError {
+    fn into_error(self) -> (&'static str, String) {
+        match self {
+            Self::Runtime(cause) => (RUNTIME_ERROR, cause),
+            Self::Evaluation(cause) => (QUERY_EVALUATION_ERROR, cause),
+        }
+    }
 }
 
 #[async_trait]
@@ -37,50 +47,29 @@ impl StateReconciler for WaitStateReconciler<'_> {
         if activity.status.state != ActivityState::Running {
             return Ok(());
         }
-        if let Some(until) = activity.status.wait_until {
-            let now = ctx.now();
-            if now < until {
-                // Registering on every look re-arms the in-memory timer after a restart, since the
-                // waiting row is the durable record of when the wake is due.
-                ctx.schedule_activity_wakeup(activity.meta.key(), until);
-                debug!(activity = %activity.meta.key(), until, "an activity is waiting");
-                return Ok(());
-            }
-            return Self::complete(ctx, activity, wait, continuation).await;
-        }
         let now = ctx.now();
-        let until = match Self::deadline(ctx.evaluator(), &activity, wait, now) {
-            Ok(until) => until,
-            Err(DeadlineError::Inconsistent(reason)) => {
-                return terminate_activity(ctx, activity, Termination::inconsistent(reason)).await;
-            }
-            Err(DeadlineError::Evaluation(cause)) => {
-                return ctx
-                    .complete_activity_as_failure(
-                        activity,
-                        Some(QUERY_EVALUATION_ERROR.to_string()),
-                        Some(cause),
-                    )
-                    .await;
-            }
+        let Some(until) = activity.status.wait_until else {
+            let until = match Self::resolve_wait_until(ctx.evaluator(), &activity, wait, now) {
+                Ok(until) => until,
+                Err(error) => {
+                    let (code, cause) = error.into_error();
+                    return ctx
+                        .complete_activity_as_failure(activity, Some(code.to_string()), Some(cause))
+                        .await;
+                }
+            };
+            debug!(activity = %activity.meta.key(), until, "an activity entered waiting");
+            activity.enter_waiting(until);
+            ctx.txn().update_activity(activity).await;
+            return Ok(());
         };
-        if until <= now {
-            return Self::complete(ctx, activity, wait, continuation).await;
+        if now < until {
+            // Registering on every look re-arms the in-memory timer after a restart, since the
+            // waiting row is the durable record of when the wake is due.
+            ctx.schedule_activity_wakeup(activity.meta.key(), until);
+            debug!(activity = %activity.meta.key(), until, "an activity is waiting");
+            return Ok(());
         }
-        debug!(activity = %activity.meta.key(), until, "an activity entered waiting");
-        activity.enter_waiting(until);
-        ctx.txn().update_activity(activity).await;
-        Ok(())
-    }
-}
-
-impl WaitStateReconciler<'_> {
-    async fn complete(
-        ctx: &mut ReconcileCtx<'_>,
-        mut activity: Activity,
-        wait: &CompiledWaitState,
-        continuation: Continuation,
-    ) -> Result<(), ExecutionError> {
         let output = match ctx.evaluator().evaluate_output(
             &activity,
             &wait.output,
@@ -118,18 +107,20 @@ impl WaitStateReconciler<'_> {
         ctx.txn().update_activity(activity).await;
         Ok(())
     }
+}
 
-    fn deadline(
+impl WaitStateReconciler<'_> {
+    fn resolve_wait_until(
         evaluator: &Evaluator,
         activity: &Activity,
         wait: &CompiledWaitState,
         now: i64,
-    ) -> Result<i64, DeadlineError> {
+    ) -> Result<i64, WaitUntilError> {
         let state = activity.spec.state.state_name();
         match &wait.delay {
             CompiledWaitDelay::Seconds(CompiledWaitSeconds::Literal(seconds)) => {
                 now.checked_add(*seconds).ok_or_else(|| {
-                    DeadlineError::Inconsistent(format!(
+                    WaitUntilError::Runtime(format!(
                         "the Seconds of {state:?} moves the deadline beyond the supported range"
                     ))
                 })
@@ -142,14 +133,14 @@ impl WaitStateReconciler<'_> {
                         &description,
                         &Value::String(expression.as_str().to_string()),
                     )
-                    .map_err(DeadlineError::Evaluation)?;
+                    .map_err(WaitUntilError::Evaluation)?;
                 let seconds = Self::evaluated_seconds(&value).ok_or_else(|| {
-                    DeadlineError::Evaluation(format!(
+                    WaitUntilError::Evaluation(format!(
                         "{description} evaluated to {value}, which is not an integer from 0 to {MAX_WAIT_SECONDS}"
                     ))
                 })?;
                 now.checked_add(seconds).ok_or_else(|| {
-                    DeadlineError::Inconsistent(format!(
+                    WaitUntilError::Runtime(format!(
                         "the Seconds of {state:?} moves the deadline beyond the supported range"
                     ))
                 })
@@ -163,14 +154,14 @@ impl WaitStateReconciler<'_> {
                         &description,
                         &Value::String(expression.as_str().to_string()),
                     )
-                    .map_err(DeadlineError::Evaluation)?;
+                    .map_err(WaitUntilError::Evaluation)?;
                 let Value::String(text) = value else {
-                    return Err(DeadlineError::Evaluation(format!(
+                    return Err(WaitUntilError::Evaluation(format!(
                         "{description} evaluated to {value}, which is not an RFC3339 timestamp string"
                     )));
                 };
                 parse_timestamp(&text).map_err(|error| {
-                    DeadlineError::Evaluation(format!(
+                    WaitUntilError::Evaluation(format!(
                         "{description} evaluated to {text:?}, which is not an RFC3339 timestamp: {error}"
                     ))
                 })
