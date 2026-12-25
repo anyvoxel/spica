@@ -82,9 +82,6 @@ pub(crate) fn bind<L: LogStream + ?Sized + 'static>(
                     return;
                 }
 
-                // The batch's records share one creation time, taken from the engine clock rather than from
-                // the objects the events describe.
-                let created_at = ctx.now();
                 let side_effects = ctx.take_side_effects();
                 let (batch, active) = ctx.finish();
                 if batch.events().is_empty() {
@@ -124,7 +121,7 @@ pub(crate) fn bind<L: LogStream + ?Sized + 'static>(
                     }
                 };
 
-                let records = match encode_batch(&batch, created_at) {
+                let records = match encode_batch(&batch) {
                     Ok(records) => records,
                     Err(error) => fatal(
                         &crate::error::ExecutionError::Log(error.to_string()),
@@ -199,10 +196,10 @@ mod tests {
 
     use crate::error::ExecutionError;
     use crate::runtime::Reply;
+    use crate::runtime::committer::{ReadSet, WriteSet};
     use crate::testing::{NoopTask, TestSeams, flow, flow_key, handed_out};
     use spica_logstream::{Lsn, ReadEnd};
     use spica_protocol::{Flow, Object, decode_event};
-    use spica_storage::{ReadSet, WriteSet};
 
     async fn read_event(logstream: &Arc<dyn LogStream>, lsn: u64) -> Option<Object> {
         let lsn = Lsn::new(lsn);
@@ -305,7 +302,8 @@ mod tests {
 
     /// The seams a test runs on, holding the rows it starts from.
     async fn seams(flows: Vec<Flow>) -> TestSeams {
-        let seams = TestSeams::open();
+        let mut seams = TestSeams::open();
+        seams.use_fixed_clock(100);
         let storage = seams.storage();
         let mut txn = crate::testing::txn(&storage);
         for flow in flows {
@@ -555,8 +553,9 @@ mod tests {
                 while attempts.load(Ordering::SeqCst) == 0 {
                     tokio::task::yield_now().await;
                 }
-                storage
-                    .commit(Vec::new(), 1, 0)
+                let transaction = storage.begin_write().expect("the transaction opens");
+                transaction
+                    .commit(1, 0)
                     .await
                     .expect("the projection advances");
                 committer.applied(Lsn::new(1));

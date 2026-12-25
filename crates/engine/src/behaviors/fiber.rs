@@ -203,7 +203,6 @@ impl FiberReconciler {
         // The frame's pointer and the step it points at land together: a crash cannot leave a frame
         // waiting on a step that was never created, or a step nobody is waiting on.
         fiber.status.current_activity = Some(activity_ref);
-        fiber.meta.updated_at = now;
         debug!(fiber = %self.key, state = %start_at, "activated a start state");
         ctx.txn().update_fiber(fiber.clone()).await;
         ctx.txn().create_activity(Activity {
@@ -254,7 +253,6 @@ impl FiberReconciler {
                     }
                 };
                 fiber.status.current_activity = None;
-                fiber.meta.updated_at = ctx.now();
                 ctx.txn().update_fiber(fiber).await;
                 return Ok(());
             }
@@ -294,7 +292,6 @@ impl FiberReconciler {
         // The scope the frame now holds and the pointer to the next step travel with the step's creation:
         // the child's snapshot cannot outlive a crash that lost the frame's scope.
         fiber.status.current_activity = Some(activity_ref);
-        fiber.meta.updated_at = now;
         debug!(fiber = %self.key, from = %activity.spec.state, to = %next, "followed a state transition");
         ctx.txn().update_fiber(fiber.clone()).await;
         ctx.txn().create_activity(Activity {
@@ -347,7 +344,6 @@ impl FiberReconciler {
                     StopCause::Terminate(termination) => ExecutionState::Terminated { termination },
                 };
                 fiber.status.current_activity = None;
-                fiber.meta.updated_at = ctx.now();
                 ctx.txn().update_fiber(fiber).await;
             }
             return Ok(());
@@ -365,14 +361,12 @@ impl FiberReconciler {
                 continue;
             }
             activity.spec.stop = Some(cause.clone());
-            activity.meta.updated_at = ctx.now();
             info!(fiber = %self.key, activity = %activity.meta.key(), "asked an activity to stop");
             ctx.txn().update_activity(activity).await;
         }
         if fiber.status.state != stopping {
             info!(fiber = %self.key, ?stopping, "a fiber is stopping");
             fiber.status.state = stopping;
-            fiber.meta.updated_at = ctx.now();
             ctx.txn().update_fiber(fiber).await;
         }
         Ok(())
@@ -390,7 +384,6 @@ impl FiberReconciler {
         }
         info!(fiber = %self.key, code = ?termination.code, reason = %termination.reason, "a fiber is terminating itself");
         fiber.spec.stop = Some(StopCause::Terminate(termination));
-        fiber.meta.updated_at = ctx.now();
         ctx.txn().update_fiber(fiber).await;
         Ok(())
     }
@@ -419,7 +412,6 @@ impl FiberReconciler {
             }
             let now = ctx.now();
             activity.meta.deletion_timestamp = Some(now);
-            activity.meta.updated_at = now;
             info!(fiber = %self.key, activity = %activity.meta.key(), "marked an activity for deletion");
             ctx.txn().update_activity(activity).await;
         }
@@ -1420,7 +1412,7 @@ mod tests {
         frame.status.state = ExecutionState::Completed(Completion::Succeeded { output: json!({}) });
         frame.meta.deletion_timestamp = Some(200);
 
-        FiberTaskDispatcher.changed(&Event::modified(frame.clone()), &queue);
+        FiberTaskDispatcher.changed(&Event::modified(frame.clone(), 100), &queue);
 
         assert_eq!(handed_out(&runnable_tasks), Some(frame.meta.key()));
     }
@@ -1435,7 +1427,7 @@ mod tests {
         let mut frame = fiber(&run);
         frame.status.state = ExecutionState::Completed(Completion::Succeeded { output: json!({}) });
 
-        FiberTaskDispatcher.changed(&Event::modified(frame.clone()), &queue);
+        FiberTaskDispatcher.changed(&Event::modified(frame.clone(), 100), &queue);
 
         assert_eq!(handed_out(&runnable_tasks), Some(frame.meta.key()));
     }
@@ -1447,7 +1439,7 @@ mod tests {
         let version = version("orders", PASS_END);
         let run = execution(&version, json!({}));
 
-        FiberTaskDispatcher.changed(&Event::deleted(fiber(&run)), &queue);
+        FiberTaskDispatcher.changed(&Event::deleted(fiber(&run), 100), &queue);
 
         assert!(handed_out(&runnable_tasks).is_none());
     }
@@ -1468,13 +1460,13 @@ mod tests {
             None,
         );
 
-        FiberTaskDispatcher.changed(&Event::modified(done.clone()), &enqueuer);
+        FiberTaskDispatcher.changed(&Event::modified(done.clone(), 100), &enqueuer);
         assert_eq!(handed_out(&runnable_tasks), Some(frame.meta.key()));
 
         // The first job still holds the frame, so the removal is asked of a scheduler that has nothing else
         // waiting on this object.
         let (second, second_jobs, _seams) = queue();
-        FiberTaskDispatcher.changed(&Event::deleted(done), &second);
+        FiberTaskDispatcher.changed(&Event::deleted(done, 100), &second);
         assert_eq!(handed_out(&second_jobs), Some(frame.meta.key()));
     }
 

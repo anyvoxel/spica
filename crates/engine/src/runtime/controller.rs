@@ -6,7 +6,7 @@ use tokio::sync::{mpsc, watch};
 use tracing::info;
 
 use spica_logstream::LogStream;
-use spica_protocol::{Batch, Event, GeneratedSuffix};
+use spica_protocol::{Batch, Event, GeneratedSuffix, Object};
 use spica_storage::ActivityFilter;
 
 use crate::error::ExecutionError;
@@ -28,6 +28,13 @@ pub(crate) struct Controller<L: LogStream + ?Sized + 'static = dyn LogStream> {
     informer: Arc<Informer>,
     applier: EventApplier<L>,
     workers: usize,
+}
+
+/// A synthetic event for a row already in the projection: its time is the row's last recorded change.
+fn created_snapshot(object: impl Into<Object>) -> Event {
+    let object = object.into();
+    let timestamp = object.updated_at();
+    Event::created(object, timestamp)
 }
 
 impl<L: LogStream + ?Sized + 'static> Controller<L> {
@@ -98,12 +105,12 @@ impl<L: LogStream + ?Sized + 'static> Controller<L> {
         let synthetic = Batch::new(
             flows
                 .into_iter()
-                .map(Event::created)
-                .chain(versions.into_iter().map(Event::created))
-                .chain(executions.into_iter().map(Event::created))
-                .chain(fibers.into_iter().map(Event::created))
-                .chain(activities.into_iter().map(Event::created))
-                .chain(jobs.into_iter().map(Event::created))
+                .map(created_snapshot)
+                .chain(versions.into_iter().map(created_snapshot))
+                .chain(executions.into_iter().map(created_snapshot))
+                .chain(fibers.into_iter().map(created_snapshot))
+                .chain(activities.into_iter().map(created_snapshot))
+                .chain(jobs.into_iter().map(created_snapshot))
                 .collect(),
         );
         info!(
@@ -231,14 +238,15 @@ mod tests {
         let (mut controller, runnable_tasks) = controller(&logstream, &storage);
         for now in 0..3 {
             // The first entry brings the flow into existence; the rest update it.
+            let row = flow("c", now);
             let event = if now == 0 {
-                Event::created(flow("c", now))
+                Event::created(row, now)
             } else {
-                Event::modified(flow("c", now))
+                Event::modified(row, now)
             };
             let batch = Batch::new(vec![event]);
             logstream
-                .append_batch(encode_batch(&batch, 100).expect("the batch encodes"))
+                .append_batch(encode_batch(&batch).expect("the batch encodes"))
                 .await
                 .expect("the append succeeds");
         }

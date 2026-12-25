@@ -10,7 +10,7 @@ use crate::error::ExecutionError;
 use crate::runtime::deps::Deps;
 use crate::runtime::informer::Informer;
 use crate::runtime::scheduler::Scheduler;
-use crate::runtime::txn::Txn;
+use crate::runtime::txn::apply_event;
 
 /// Fold one batch's events into rows, the cursor and the generated-name high-water in one atomic commit.
 pub(crate) async fn apply_events(
@@ -19,20 +19,16 @@ pub(crate) async fn apply_events(
     cursor: u64,
 ) -> Result<(), ExecutionError> {
     let mut sequence = storage.last_generated_sequence().await?;
-    let mut txn = Txn::new(storage.as_ref())?;
+    let mut transaction = storage.begin_write()?;
     for event in events {
-        txn.stage_event(event).await;
+        apply_event(transaction.as_mut(), event)?;
     }
     for event in events {
         if let Some(GeneratedSuffix::Sequence(value)) = event.object.name().suffix() {
             sequence = sequence.max(value);
         }
     }
-    if let Some(fault) = txn.take_fault() {
-        return Err(ExecutionError::Storage(fault));
-    }
-    let mutations = txn.into_writes();
-    storage.commit(mutations, cursor, sequence).await
+    transaction.commit(cursor, sequence).await
 }
 
 /// §5.3 item 1's applier: what turns durable log records into the object view, and — only once a whole
@@ -293,7 +289,7 @@ mod tests {
     }
 
     async fn append_events(logstream: &Arc<dyn LogStream>, events: Vec<Event>) -> Lsn {
-        let records = encode_batch(&Batch::new(events), 100).expect("the batch encodes");
+        let records = encode_batch(&Batch::new(events)).expect("the batch encodes");
         logstream
             .append_batch(records)
             .await
@@ -302,7 +298,9 @@ mod tests {
     }
 
     async fn append(logstream: &Arc<dyn LogStream>, object: impl Into<Object>) -> Lsn {
-        append_events(logstream, vec![Event::created(object)]).await
+        let object = object.into();
+        let timestamp = object.updated_at();
+        append_events(logstream, vec![Event::created(object, timestamp)]).await
     }
 
     /// The order §5.3's chain rests on: an entry is visible in the projection before the object its task
@@ -458,9 +456,9 @@ mod tests {
         append_events(
             &seams.logstream,
             vec![
-                Event::modified(missing.clone()),
-                Event::modified(other.clone()),
-                Event::deleted(other),
+                Event::modified(missing.clone(), 100),
+                Event::modified(other.clone(), 100),
+                Event::deleted(other, 100),
             ],
         )
         .await;
@@ -497,12 +495,12 @@ mod tests {
 
         let mut marked = flow("c", 100);
         marked.meta.deletion_timestamp = Some(200);
-        append_events(&seams.logstream, vec![Event::modified(marked)]).await;
+        append_events(&seams.logstream, vec![Event::modified(marked, 100)]).await;
         applier.replay().await.expect("the replay succeeds");
 
         let mut stale = flow("c", 100);
         stale.meta.resource_version = "from-the-entry".to_string();
-        append_events(&seams.logstream, vec![Event::modified(stale.clone())]).await;
+        append_events(&seams.logstream, vec![Event::modified(stale.clone(), 100)]).await;
         applier.replay().await.expect("the replay succeeds");
 
         let mut stored = stale;
@@ -525,7 +523,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("a temporary directory is available");
         let storage: Arc<dyn Storage> =
             Arc::new(RocksDbStorage::open(dir.path()).expect("the projection opens"));
-        apply_events(&storage, &[Event::created(generated_job(7))], 7)
+        apply_events(&storage, &[Event::created(generated_job(7), 100)], 7)
             .await
             .expect("the write succeeds");
         drop(storage);
@@ -545,7 +543,7 @@ mod tests {
             7
         );
         let storage: Arc<dyn Storage> = Arc::new(reopened);
-        apply_events(&storage, &[Event::created(generated_job(3))], 8)
+        apply_events(&storage, &[Event::created(generated_job(3), 100)], 8)
             .await
             .expect("the write succeeds");
         assert_eq!(
@@ -571,8 +569,8 @@ mod tests {
         let last_lsn = append_events(
             &seams.logstream,
             vec![
-                Event::created(first.clone()),
-                Event::created(second.clone()),
+                Event::created(first.clone(), 100),
+                Event::created(second.clone(), 100),
             ],
         )
         .await;

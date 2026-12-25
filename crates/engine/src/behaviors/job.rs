@@ -134,7 +134,7 @@ impl Task for JobReconciler {
             return Ok(());
         }
         info!(job = %job.meta.key(), worker = %claim.worker, "the lease of a claimed job ran out");
-        job.enter_pending(now);
+        job.enter_pending();
         ctx.txn().update_job(job).await;
         Ok(())
     }
@@ -200,14 +200,11 @@ impl Task for ClaimJob {
             return Ok(());
         };
         info!(job = %job.meta.key(), worker = %self.worker, lease_until, "a job was claimed");
-        job.enter_running(
-            JobClaim {
-                worker: self.worker.clone(),
-                lease_until,
-            },
-            now,
-        );
-        ctx.txn().update_job(job.clone()).await;
+        job.enter_running(JobClaim {
+            worker: self.worker.clone(),
+            lease_until,
+        });
+        let job = ctx.txn().update_job(job).await;
         let reply = self.reply.clone();
         ctx.append_side_effect(move || reply.accept(job));
         Ok(())
@@ -248,8 +245,8 @@ impl Task for CompleteJob {
             return Ok(());
         }
         info!(job = %job.meta.key(), worker = %self.worker, "a job completed");
-        job.enter_completed(self.output.clone(), ctx.now());
-        ctx.txn().update_job(job.clone()).await;
+        job.enter_completed(self.output.clone());
+        let job = ctx.txn().update_job(job).await;
         let reply = self.reply.clone();
         ctx.append_side_effect(move || reply.accept(job));
         Ok(())
@@ -291,8 +288,8 @@ impl Task for FailJob {
             return Ok(());
         }
         info!(job = %job.meta.key(), worker = %self.worker, error = %self.error, "a job failed");
-        job.enter_failed(self.error.clone(), self.cause.clone(), ctx.now());
-        ctx.txn().update_job(job.clone()).await;
+        job.enter_failed(self.error.clone(), self.cause.clone());
+        let job = ctx.txn().update_job(job).await;
         let reply = self.reply.clone();
         ctx.append_side_effect(move || reply.accept(job));
         Ok(())
@@ -704,7 +701,10 @@ mod tests {
             marked,
         ] {
             let (enqueuer, runnable_tasks, _seams) = queue();
-            dispatcher.changed(&Event::modified(job.clone()), &enqueuer);
+            dispatcher.changed(
+                &Event::modified(job.clone(), job.meta.updated_at),
+                &enqueuer,
+            );
             assert_eq!(handed_out(&runnable_tasks), Some(job.meta.key()));
         }
 
@@ -713,6 +713,7 @@ mod tests {
             &Event {
                 kind: ChangeKind::Deleted,
                 object: Object::Job(job_row(JobState::Pending)),
+                timestamp: 100,
             },
             &enqueuer,
         );

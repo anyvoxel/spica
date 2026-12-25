@@ -76,7 +76,6 @@ impl StateReconciler for TaskStateReconciler<'_> {
                 continue;
             }
             job.meta.deletion_timestamp = Some(now);
-            job.meta.updated_at = now;
             info!(activity = %activity.meta.key(), job = %job.meta.key(), "marked an owned job for deletion");
             ctx.txn().update_job(job).await;
         }
@@ -94,7 +93,6 @@ impl StateReconciler for TaskStateReconciler<'_> {
         if activity.status.state.is_terminal() {
             return Ok(());
         }
-        let now = ctx.now();
         let mut moving = false;
         for mut job in owned_jobs(ctx, &activity).await? {
             if job.status.state.is_terminal() {
@@ -103,8 +101,8 @@ impl StateReconciler for TaskStateReconciler<'_> {
             moving = true;
             info!(activity = %activity.meta.key(), job = %job.meta.key(), ?cause, "a job was stopped");
             match &cause {
-                StopCause::Cancel => job.enter_cancelled(now),
-                StopCause::Terminate(termination) => job.enter_terminated(termination.clone(), now),
+                StopCause::Cancel => job.enter_cancelled(),
+                StopCause::Terminate(termination) => job.enter_terminated(termination.clone()),
             }
             ctx.txn().update_job(job).await;
         }
@@ -185,7 +183,7 @@ impl TaskStateReconciler<'_> {
         );
         ctx.txn().create_job(job);
         if let Some(deadline) = deadline {
-            activity.enter_waiting(deadline, now);
+            activity.enter_waiting(deadline);
             ctx.txn().update_activity(activity).await;
         }
         Ok(())
@@ -266,7 +264,7 @@ impl TaskStateReconciler<'_> {
         let reason = termination.reason.clone();
         ctx.complete_activity_as_failure(activity, Some(TIMEOUT_ERROR.to_string()), Some(reason))
             .await?;
-        job.enter_terminated(termination, ctx.now());
+        job.enter_terminated(termination);
         ctx.txn().update_job(job).await;
         Ok(())
     }
@@ -317,7 +315,7 @@ impl TaskStateReconciler<'_> {
             }
         };
         info!(activity = %activity.meta.key(), "a task completed");
-        activity.enter_completed(output, continuation, assigned, ctx.now());
+        activity.enter_completed(output, continuation, assigned);
         ctx.txn().update_activity(activity).await;
         Ok(())
     }

@@ -5,8 +5,48 @@ use tokio::sync::watch;
 use tracing::debug;
 
 use spica_logstream::Lsn;
-use spica_protocol::ObjectKey;
-use spica_storage::{ReadSet, WriteSet};
+use spica_protocol::{ObjectKey, ObjectKind};
+
+/// The rows and kind-wide scans one reconcile observed: a commit to any of them invalidates its result.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ReadSet {
+    keys: BTreeSet<ObjectKey>,
+    kinds: BTreeSet<ObjectKind>,
+}
+
+impl ReadSet {
+    pub(crate) fn record_key(&mut self, key: ObjectKey) {
+        self.keys.insert(key);
+    }
+
+    pub(crate) fn record_kind(&mut self, kind: ObjectKind) {
+        self.kinds.insert(kind);
+    }
+
+    pub(crate) fn keys(&self) -> &BTreeSet<ObjectKey> {
+        &self.keys
+    }
+
+    pub(crate) fn kinds(&self) -> &BTreeSet<ObjectKind> {
+        &self.kinds
+    }
+}
+
+/// The rows one reconcile wrote; matching a committed or pending write is a conflict.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WriteSet {
+    keys: BTreeSet<ObjectKey>,
+}
+
+impl WriteSet {
+    pub(crate) fn record(&mut self, key: ObjectKey) {
+        self.keys.insert(key);
+    }
+
+    pub(crate) fn keys(&self) -> &BTreeSet<ObjectKey> {
+        &self.keys
+    }
+}
 
 /// A commit rejected before it reached the log.
 #[derive(Clone, Debug)]

@@ -115,7 +115,7 @@ impl Task for CreateFlow {
                 return Ok(());
             }
         };
-        ctx.txn().create_flow(flow.clone());
+        let flow = ctx.txn().create_flow(flow);
         ctx.txn().create_flow_version(version);
         // The answer rides with the batch: only the job that appends it knows the write is durable, so the
         // caller hears "yes" no earlier than the log does — and hears with the row the entry carries.
@@ -172,8 +172,7 @@ impl Task for PublishFlowVersion {
             }
         };
         flow.status.latest_version = version;
-        flow.meta.updated_at = now;
-        ctx.txn().create_flow_version(next.clone());
+        let next = ctx.txn().create_flow_version(next);
         ctx.txn().update_flow(flow).await;
         // The answer rides with the batch: only the job that appends it knows the write is durable, so the
         // caller hears "yes" no earlier than the log does — and hears with the version row it appended.

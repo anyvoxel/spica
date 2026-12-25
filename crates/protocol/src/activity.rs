@@ -130,30 +130,29 @@ pub enum Ending {
 
 impl Activity {
     /// Record that the running Activity is waiting for `until` before it can complete.
-    pub fn enter_waiting(&mut self, until: i64, now: i64) {
+    pub fn enter_waiting(&mut self, until: i64) {
         self.status.state = ActivityState::Running;
         self.status.wait_until = Some(until);
-        self.meta.updated_at = now;
     }
 
     /// Accept a caller's stop, with work still in flight to end.
-    pub fn enter_cancelling(&mut self, now: i64) {
-        self.enter(ActivityState::Cancelling, now);
+    pub fn enter_cancelling(&mut self) {
+        self.enter(ActivityState::Cancelling);
     }
 
     /// Accept a stop the engine decided, with work still in flight to end.
-    pub fn enter_terminating(&mut self, termination: Termination, now: i64) {
-        self.enter(ActivityState::Terminating { termination }, now);
+    pub fn enter_terminating(&mut self, termination: Termination) {
+        self.enter(ActivityState::Terminating { termination });
     }
 
     /// Record that nothing is left in flight: the stop is complete.
-    pub fn enter_cancelled(&mut self, now: i64) {
-        self.enter(ActivityState::Cancelled, now);
+    pub fn enter_cancelled(&mut self) {
+        self.enter(ActivityState::Cancelled);
     }
 
     /// Record that the engine ended the Activity: the termination it was stopped by is the outcome.
-    pub fn enter_terminated(&mut self, termination: Termination, now: i64) {
-        self.enter(ActivityState::Terminated { termination }, now);
+    pub fn enter_terminated(&mut self, termination: Termination) {
+        self.enter(ActivityState::Terminated { termination });
     }
 
     /// Record that the state produced `output`, assigned `assigned`, and what the frame does next.
@@ -162,23 +161,18 @@ impl Activity {
         output: Value,
         continuation: Continuation,
         assigned: Option<Map<String, Value>>,
-        now: i64,
     ) {
-        self.enter(
-            ActivityState::Completed {
-                output,
-                continuation,
-                assigned,
-            },
-            now,
-        );
+        self.enter(ActivityState::Completed {
+            output,
+            continuation,
+            assigned,
+        });
     }
 
-    /// The one place a state moves, so a caller cannot change the state without moving updated_at with it.
-    fn enter(&mut self, state: ActivityState, now: i64) {
+    /// The one place a state moves, so a stale wake-up never survives a transition.
+    fn enter(&mut self, state: ActivityState) {
         self.status.state = state;
         self.status.wait_until = None;
-        self.meta.updated_at = now;
     }
 }
 
@@ -330,7 +324,7 @@ mod tests {
 
     /// A completion carries what the state produced, what it assigned, and what follows it.
     #[test]
-    fn entering_completed_records_the_outcome_and_its_time() {
+    fn entering_completed_records_the_outcome() {
         let mut activity = running_activity();
         let mut assigned = Map::new();
         assigned.insert("memo".to_string(), json!("a-memo"));
@@ -339,7 +333,6 @@ mod tests {
             json!({"order": "a"}),
             Continuation::Next(path("After")),
             Some(assigned.clone()),
-            200,
         );
 
         assert_eq!(
@@ -350,19 +343,17 @@ mod tests {
                 assigned: Some(assigned),
             }
         );
-        assert_eq!(activity.meta.updated_at, 200);
     }
 
     /// A waiting Activity stays running with the instant it can continue.
     #[test]
-    fn entering_waiting_records_the_deadline_and_its_time() {
+    fn entering_waiting_records_the_deadline() {
         let mut activity = running_activity();
 
-        activity.enter_waiting(250, 200);
+        activity.enter_waiting(250);
 
         assert_eq!(activity.status.state, ActivityState::Running);
         assert_eq!(activity.status.wait_until, Some(250));
-        assert_eq!(activity.meta.updated_at, 200);
     }
 
     /// The deadline travels on the status, so a restart can rebuild the timer's schedule from the row it
@@ -392,17 +383,15 @@ mod tests {
     #[test]
     fn leaving_waiting_clears_the_deadline() {
         let mut activity = running_activity();
-        activity.enter_waiting(250, 200);
+        activity.enter_waiting(250);
 
         activity.enter_completed(
             json!({"order": "a"}),
             Continuation::End(Ending::Succeed),
             None,
-            300,
         );
 
         assert_eq!(activity.status.wait_until, None);
-        assert_eq!(activity.meta.updated_at, 300);
     }
 
     /// A failing ending carries only the error: whatever the state had recorded cannot survive into another
@@ -414,7 +403,6 @@ mod tests {
             json!({"stale": true}),
             Continuation::Next(path("Stale")),
             None,
-            150,
         );
 
         activity.enter_completed(
@@ -424,7 +412,6 @@ mod tests {
                 cause: Some("bad expression".to_string()),
             }),
             None,
-            200,
         );
 
         assert_eq!(
@@ -438,7 +425,6 @@ mod tests {
                 assigned: None,
             }
         );
-        assert_eq!(activity.meta.updated_at, 200);
     }
 
     /// Both halves of a stop carry no outcome, and each one is a recorded move of its own.
@@ -446,12 +432,11 @@ mod tests {
     fn a_cancel_records_each_half_of_the_stop() {
         let mut activity = running_activity();
 
-        activity.enter_cancelling(200);
+        activity.enter_cancelling();
         assert_eq!(activity.status.state, ActivityState::Cancelling);
 
-        activity.enter_cancelled(300);
+        activity.enter_cancelled();
         assert_eq!(activity.status.state, ActivityState::Cancelled);
-        assert_eq!(activity.meta.updated_at, 300);
     }
 
     /// The termination a stop is carried out by travels in the state itself, so the settle reports the
@@ -461,7 +446,7 @@ mod tests {
         let mut activity = running_activity();
         let termination = Termination::inconsistent("the state is a Task");
 
-        activity.enter_terminating(termination.clone(), 200);
+        activity.enter_terminating(termination.clone());
         assert_eq!(
             activity.status.state,
             ActivityState::Terminating {
@@ -469,7 +454,7 @@ mod tests {
             }
         );
 
-        activity.enter_terminated(termination.clone(), 300);
+        activity.enter_terminated(termination.clone());
         assert_eq!(
             activity.status.state,
             ActivityState::Terminated { termination }
@@ -481,9 +466,9 @@ mod tests {
     #[test]
     fn a_cancel_drops_a_pending_termination() {
         let mut activity = running_activity();
-        activity.enter_terminating(Termination::inconsistent("the state is a Task"), 200);
+        activity.enter_terminating(Termination::inconsistent("the state is a Task"));
 
-        activity.enter_cancelled(300);
+        activity.enter_cancelled();
 
         assert_eq!(activity.status.state, ActivityState::Cancelled);
     }

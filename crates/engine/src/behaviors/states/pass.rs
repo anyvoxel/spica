@@ -59,7 +59,7 @@ impl StateReconciler for PassStateReconciler<'_> {
             }
         };
         debug!(activity = %activity.meta.key(), "an activity completed");
-        activity.enter_completed(output, continuation, assigned, ctx.now());
+        activity.enter_completed(output, continuation, assigned);
         ctx.txn().update_activity(activity).await;
         Ok(())
     }

@@ -135,29 +135,28 @@ pub(crate) async fn settle_stop(
     if activity.status.state.is_terminal() {
         return Ok(());
     }
-    let now = ctx.now();
     match (&cause, &activity.status.state) {
         (StopCause::Cancel, ActivityState::Cancelling) => {
             if moving {
                 return Ok(());
             }
             info!(activity = %activity.meta.key(), "an activity was cancelled");
-            activity.enter_cancelled(now);
+            activity.enter_cancelled();
         }
         (StopCause::Cancel, _) => {
             info!(activity = %activity.meta.key(), "an activity is cancelling");
-            activity.enter_cancelling(now);
+            activity.enter_cancelling();
         }
         (StopCause::Terminate(termination), ActivityState::Terminating { .. }) => {
             if moving {
                 return Ok(());
             }
             info!(activity = %activity.meta.key(), reason = %termination.reason, "an activity was terminated");
-            activity.enter_terminated(termination.clone(), now);
+            activity.enter_terminated(termination.clone());
         }
         (StopCause::Terminate(termination), _) => {
             info!(activity = %activity.meta.key(), "an activity is terminating");
-            activity.enter_terminating(termination.clone(), now);
+            activity.enter_terminating(termination.clone());
         }
     }
     ctx.txn().update_activity(activity).await;

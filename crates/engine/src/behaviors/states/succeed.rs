@@ -40,7 +40,7 @@ impl StateReconciler for SucceedStateReconciler<'_> {
             }
         };
         debug!(activity = %activity.meta.key(), "a succeed state ended the run");
-        activity.enter_completed(output, Continuation::End(Ending::Succeed), None, ctx.now());
+        activity.enter_completed(output, Continuation::End(Ending::Succeed), None);
         ctx.txn().update_activity(activity).await;
         Ok(())
     }

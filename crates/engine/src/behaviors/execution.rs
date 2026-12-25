@@ -155,7 +155,7 @@ impl Task for CreateExecution {
                 state: ExecutionState::Running,
             },
         };
-        ctx.txn().create_execution(execution.clone());
+        let execution = ctx.txn().create_execution(execution);
         // The answer rides with the batch: only the job that appends it knows the write is durable, so the
         // caller hears "yes" no earlier than the log does — and hears with the row the entry carries.
         let reply = self.reply.clone();
@@ -199,9 +199,8 @@ impl Task for DeleteExecution {
         }
         let now = ctx.now();
         execution.meta.deletion_timestamp = Some(now);
-        execution.meta.updated_at = now;
         info!(execution = %self.key, "marked an execution for deletion");
-        ctx.txn().update_execution(execution.clone()).await;
+        let execution = ctx.txn().update_execution(execution).await;
         let reply = self.reply.clone();
         ctx.append_side_effect(move || reply.accept(execution));
         Ok(())
@@ -252,11 +251,9 @@ impl Task for CancelExecution {
             ctx.append_side_effect(move || reply.reject(error));
             return Ok(());
         }
-        let now = ctx.now();
         execution.spec.stop = Some(StopCause::Cancel);
-        execution.meta.updated_at = now;
         info!(execution = %self.key, "asked an execution to cancel");
-        ctx.txn().update_execution(execution.clone()).await;
+        let execution = ctx.txn().update_execution(execution).await;
         let reply = self.reply.clone();
         ctx.append_side_effect(move || reply.accept(execution));
         Ok(())
@@ -397,7 +394,6 @@ impl ExecutionReconciler {
     ) -> Result<(), ExecutionError> {
         if fiber.spec.stop.as_ref() != Some(&cause) {
             fiber.spec.stop = Some(cause.clone());
-            fiber.meta.updated_at = ctx.now();
             info!(execution = %self.key, ?cause, "started stopping the root fiber");
             ctx.txn().update_fiber(fiber).await;
         }
@@ -408,7 +404,6 @@ impl ExecutionReconciler {
         if !execution.status.state.is_terminal() && execution.status.state != stopping {
             info!(execution = %self.key, ?stopping, "an execution is stopping");
             execution.status.state = stopping;
-            execution.meta.updated_at = ctx.now();
             ctx.txn().update_execution(execution).await;
         }
         Ok(())
@@ -428,7 +423,6 @@ impl ExecutionReconciler {
         }
         info!(execution = %self.key, ?state, "an execution reached its outcome");
         execution.status.state = state;
-        execution.meta.updated_at = ctx.now();
         ctx.txn().update_execution(execution).await;
         Ok(())
     }
@@ -457,7 +451,6 @@ impl ExecutionReconciler {
         }
         let now = ctx.now();
         fiber.meta.deletion_timestamp = Some(now);
-        fiber.meta.updated_at = now;
         info!(execution = %self.key, "marked the root fiber for deletion");
         ctx.txn().update_fiber(fiber).await;
         Ok(())
@@ -1193,7 +1186,7 @@ mod tests {
         run.status.state = ExecutionState::Completed(Completion::Succeeded { output: json!({}) });
         run.meta.deletion_timestamp = Some(200);
 
-        ExecutionTaskDispatcher.changed(&Event::modified(run.clone()), &queue);
+        ExecutionTaskDispatcher.changed(&Event::modified(run.clone(), 100), &queue);
 
         assert_eq!(handed_out(&runnable_tasks), Some(execution_key("run-1")));
     }
@@ -1205,7 +1198,7 @@ mod tests {
         let version = version("orders", 1, 100);
         let run = execution("run-1", &version, json!({}), 100);
 
-        ExecutionTaskDispatcher.changed(&Event::deleted(run), &queue);
+        ExecutionTaskDispatcher.changed(&Event::deleted(run, 100), &queue);
 
         assert!(handed_out(&runnable_tasks).is_none());
     }
@@ -1219,13 +1212,13 @@ mod tests {
         let run = execution("run-1", &version, json!({}), 100);
         let frame = fiber(&run);
 
-        ExecutionTaskDispatcher.changed(&Event::modified(frame.clone()), &enqueuer);
+        ExecutionTaskDispatcher.changed(&Event::modified(frame.clone(), 100), &enqueuer);
         assert_eq!(handed_out(&runnable_tasks), Some(execution_key("run-1")));
 
         // The first job still holds the run, so the removal is asked of a scheduler that has nothing else
         // waiting on this object.
         let (second, second_jobs, _seams) = queue();
-        ExecutionTaskDispatcher.changed(&Event::deleted(frame), &second);
+        ExecutionTaskDispatcher.changed(&Event::deleted(frame, 100), &second);
         assert_eq!(handed_out(&second_jobs), Some(execution_key("run-1")));
     }
 
@@ -1280,7 +1273,7 @@ mod tests {
             },
         };
 
-        ExecutionTaskDispatcher.changed(&Event::modified(activity), &queue);
+        ExecutionTaskDispatcher.changed(&Event::modified(activity, 100), &queue);
 
         assert!(
             handed_out(&runnable_tasks).is_none(),
@@ -1295,7 +1288,7 @@ mod tests {
         let mut run = execution("run-1", &version, json!({}), 100);
         run.status.state = ExecutionState::Cancelling;
 
-        ExecutionTaskDispatcher.changed(&Event::modified(run), &queue);
+        ExecutionTaskDispatcher.changed(&Event::modified(run, 100), &queue);
 
         assert_eq!(handed_out(&runnable_tasks), Some(execution_key("run-1")));
     }

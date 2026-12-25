@@ -881,6 +881,30 @@ impl Object {
         }
     }
 
+    /// Unix seconds of the last change recorded for this object.
+    pub fn updated_at(&self) -> i64 {
+        match self {
+            Self::Flow(flow) => flow.meta.updated_at,
+            Self::FlowVersion(version) => version.meta.updated_at,
+            Self::Execution(execution) => execution.meta.updated_at,
+            Self::Fiber(fiber) => fiber.meta.updated_at,
+            Self::Activity(activity) => activity.meta.updated_at,
+            Self::Job(job) => job.meta.updated_at,
+        }
+    }
+
+    /// Stamp the object's last change time, normally from the event that records it.
+    pub fn set_updated_at(&mut self, updated_at: i64) {
+        match self {
+            Self::Flow(flow) => flow.meta.updated_at = updated_at,
+            Self::FlowVersion(version) => version.meta.updated_at = updated_at,
+            Self::Execution(execution) => execution.meta.updated_at = updated_at,
+            Self::Fiber(fiber) => fiber.meta.updated_at = updated_at,
+            Self::Activity(activity) => activity.meta.updated_at = updated_at,
+            Self::Job(job) => job.meta.updated_at = updated_at,
+        }
+    }
+
     /// Replace the opaque revision with the one the applier derived from the log entry.
     pub fn set_resource_version(&mut self, resource_version: String) {
         match self {

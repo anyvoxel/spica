@@ -5,6 +5,7 @@
 
 #![allow(dead_code)]
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,7 +20,7 @@ use spica_engine::{
 use spica_logstream::{LogError, LogReadStream, Lsn, LsnRange, ReadEnd, Record, TailState};
 use spica_logstream_rocksdb::RocksDbLogStream;
 use spica_protocol::{Event, decode_event};
-use spica_storage::{ActivityFilter, Mutation, Session};
+use spica_storage::{ActivityFilter, Transaction};
 use spica_storage_rocksdb::RocksDbStorage;
 
 /// The directories an engine's seams live in. RocksDB keeps its files open, so the guard owns the
@@ -420,44 +421,197 @@ impl Storage for PausingStorage {
         self.inner.last_generated_sequence().await
     }
 
-    fn begin(&self) -> Result<Box<dyn Session + '_>, ExecutionError> {
-        self.inner.begin()
+    fn begin_write(&self) -> Result<Box<dyn Transaction + '_>, ExecutionError> {
+        Ok(Box::new(PausingTransaction {
+            inner: self.inner.begin_write()?,
+            gate: Arc::clone(&self.gate),
+            written: BTreeSet::new(),
+        }))
+    }
+}
+
+/// A transaction that reports its writes to the gate before and after committing them.
+struct PausingTransaction<'a> {
+    inner: Box<dyn Transaction + 'a>,
+    gate: Arc<Gate>,
+    written: BTreeSet<ObjectKey>,
+}
+
+#[async_trait]
+impl Transaction for PausingTransaction<'_> {
+    async fn get_flow(&mut self, key: &ObjectKey) -> Result<Option<Flow>, ExecutionError> {
+        self.inner.get_flow(key).await
+    }
+
+    async fn list_flows(&mut self) -> Result<Vec<Flow>, ExecutionError> {
+        self.inner.list_flows().await
+    }
+
+    async fn get_flow_version(
+        &mut self,
+        key: &ObjectKey,
+    ) -> Result<Option<FlowVersion>, ExecutionError> {
+        self.inner.get_flow_version(key).await
+    }
+
+    async fn list_flow_versions(&mut self) -> Result<Vec<FlowVersion>, ExecutionError> {
+        self.inner.list_flow_versions().await
+    }
+
+    async fn get_execution(
+        &mut self,
+        key: &ObjectKey,
+    ) -> Result<Option<Execution>, ExecutionError> {
+        self.inner.get_execution(key).await
+    }
+
+    async fn list_executions(&mut self) -> Result<Vec<Execution>, ExecutionError> {
+        self.inner.list_executions().await
+    }
+
+    async fn get_fiber(&mut self, key: &ObjectKey) -> Result<Option<Fiber>, ExecutionError> {
+        self.inner.get_fiber(key).await
+    }
+
+    async fn list_fibers(&mut self) -> Result<Vec<Fiber>, ExecutionError> {
+        self.inner.list_fibers().await
+    }
+
+    async fn get_activity(&mut self, key: &ObjectKey) -> Result<Option<Activity>, ExecutionError> {
+        self.inner.get_activity(key).await
+    }
+
+    async fn list_activities(
+        &mut self,
+        filter: ActivityFilter,
+    ) -> Result<Vec<Activity>, ExecutionError> {
+        self.inner.list_activities(filter).await
+    }
+
+    async fn get_job(&mut self, key: &ObjectKey) -> Result<Option<Job>, ExecutionError> {
+        self.inner.get_job(key).await
+    }
+
+    async fn list_jobs(&mut self) -> Result<Vec<Job>, ExecutionError> {
+        self.inner.list_jobs().await
+    }
+
+    async fn cursor(&mut self) -> Result<u64, ExecutionError> {
+        self.inner.cursor().await
+    }
+
+    async fn last_generated_sequence(&mut self) -> Result<u64, ExecutionError> {
+        self.inner.last_generated_sequence().await
+    }
+
+    fn snapshot(&self) -> u64 {
+        self.inner.snapshot()
+    }
+
+    fn put_flow(&mut self, flow: Flow) -> Result<(), ExecutionError> {
+        let key = flow.meta.key();
+        self.inner.put_flow(flow)?;
+        self.written.insert(key);
+        Ok(())
+    }
+
+    fn delete_flow(&mut self, key: &ObjectKey) -> Result<(), ExecutionError> {
+        self.inner.delete_flow(key)?;
+        self.written.insert(key.clone());
+        Ok(())
+    }
+
+    fn put_flow_version(&mut self, version: FlowVersion) -> Result<(), ExecutionError> {
+        let key = version.meta.key();
+        self.inner.put_flow_version(version)?;
+        self.written.insert(key);
+        Ok(())
+    }
+
+    fn delete_flow_version(&mut self, key: &ObjectKey) -> Result<(), ExecutionError> {
+        self.inner.delete_flow_version(key)?;
+        self.written.insert(key.clone());
+        Ok(())
+    }
+
+    fn put_execution(&mut self, execution: Execution) -> Result<(), ExecutionError> {
+        let key = execution.meta.key();
+        self.inner.put_execution(execution)?;
+        self.written.insert(key);
+        Ok(())
+    }
+
+    fn delete_execution(&mut self, key: &ObjectKey) -> Result<(), ExecutionError> {
+        self.inner.delete_execution(key)?;
+        self.written.insert(key.clone());
+        Ok(())
+    }
+
+    fn put_fiber(&mut self, fiber: Fiber) -> Result<(), ExecutionError> {
+        let key = fiber.meta.key();
+        self.inner.put_fiber(fiber)?;
+        self.written.insert(key);
+        Ok(())
+    }
+
+    fn delete_fiber(&mut self, key: &ObjectKey) -> Result<(), ExecutionError> {
+        self.inner.delete_fiber(key)?;
+        self.written.insert(key.clone());
+        Ok(())
+    }
+
+    fn put_activity(&mut self, activity: Activity) -> Result<(), ExecutionError> {
+        let key = activity.meta.key();
+        self.inner.put_activity(activity)?;
+        self.written.insert(key);
+        Ok(())
+    }
+
+    fn delete_activity(&mut self, key: &ObjectKey) -> Result<(), ExecutionError> {
+        self.inner.delete_activity(key)?;
+        self.written.insert(key.clone());
+        Ok(())
+    }
+
+    fn put_job(&mut self, job: Job) -> Result<(), ExecutionError> {
+        let key = job.meta.key();
+        self.inner.put_job(job)?;
+        self.written.insert(key);
+        Ok(())
+    }
+
+    fn delete_job(&mut self, key: &ObjectKey) -> Result<(), ExecutionError> {
+        self.inner.delete_job(key)?;
+        self.written.insert(key.clone());
+        Ok(())
     }
 
     async fn commit(
-        &self,
-        mutations: Vec<Mutation>,
+        self: Box<Self>,
         cursor: u64,
         last_generated_sequence: u64,
     ) -> Result<(), ExecutionError> {
-        let mut keys = Vec::new();
-        for mutation in &mutations {
-            match mutation {
-                Mutation::PutFlow(row) => keys.push(row.meta.key()),
-                Mutation::DeleteFlow(key) => keys.push(key.clone()),
-                Mutation::PutFlowVersion(row) => keys.push(row.meta.key()),
-                Mutation::DeleteFlowVersion(key) => keys.push(key.clone()),
-                Mutation::PutExecution(row) => keys.push(row.meta.key()),
-                Mutation::DeleteExecution(key) => keys.push(key.clone()),
-                Mutation::PutFiber(row) => keys.push(row.meta.key()),
-                Mutation::DeleteFiber(key) => keys.push(key.clone()),
-                Mutation::PutActivity(row) => keys.push(row.meta.key()),
-                Mutation::DeleteActivity(key) => keys.push(key.clone()),
-                Mutation::PutJob(row) => keys.push(row.meta.key()),
-                Mutation::DeleteJob(key) => keys.push(key.clone()),
-            }
-        }
-        if self.gate.should_fail_commit() {
+        let Self {
+            inner,
+            gate,
+            written,
+        } = *self;
+        let keys: Vec<ObjectKey> = written.into_iter().collect();
+        if gate.should_fail_commit() {
+            inner.cancel();
             return Err(ExecutionError::Storage(
                 "the projection was made to fail this commit".to_string(),
             ));
         }
-        self.gate.reach(Point::BeforeApply, &keys, cursor).await;
-        self.inner
-            .commit(mutations, cursor, last_generated_sequence)
-            .await?;
-        self.gate.reach(Point::AfterApply, &keys, cursor).await;
+        gate.reach(Point::BeforeApply, &keys, cursor).await;
+        inner.commit(cursor, last_generated_sequence).await?;
+        gate.reach(Point::AfterApply, &keys, cursor).await;
         Ok(())
+    }
+
+    fn cancel(self: Box<Self>) {
+        let Self { inner, .. } = *self;
+        inner.cancel();
     }
 }
 

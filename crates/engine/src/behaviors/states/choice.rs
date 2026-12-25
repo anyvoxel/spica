@@ -158,7 +158,7 @@ impl StateReconciler for ChoiceStateReconciler<'_> {
             }
         };
         debug!(activity = %activity.meta.key(), "a choice state completed");
-        activity.enter_completed(output, Continuation::Next(next), assigned, ctx.now());
+        activity.enter_completed(output, Continuation::Next(next), assigned);
         ctx.txn().update_activity(activity).await;
         Ok(())
     }
