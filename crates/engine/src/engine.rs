@@ -9,7 +9,7 @@ use spica_protocol::{
     Activity, Execution, Fiber, Flow, FlowVersion, GeneratedSuffix, Job, JobState, ObjectKey,
     ObjectKind, ObjectName, PlainName,
 };
-use spica_storage::{ActivityFilter, Storage};
+use spica_storage::{ActivityFilter, JobFilter, Storage};
 
 use crate::behaviors::activity::ActivityTaskDispatcher;
 use crate::behaviors::execution::ExecutionTaskDispatcher;
@@ -289,7 +289,7 @@ impl Engine {
         };
         let jobs = self
             .storage
-            .list_jobs()
+            .list_jobs(JobFilter::all())
             .await?
             .into_iter()
             .filter(|job| job.meta.name.is_generated() && job.meta.name.base() == &execution)
@@ -324,7 +324,7 @@ impl Engine {
     ) -> Result<Vec<Job>, ExecutionError> {
         let candidates = self
             .storage
-            .list_jobs()
+            .list_jobs(JobFilter::all())
             .await?
             .into_iter()
             .filter(|job| job.spec.resource == resource && job.status.state == JobState::Pending)

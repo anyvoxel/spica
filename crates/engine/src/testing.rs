@@ -222,6 +222,7 @@ pub(crate) fn generated_job(sequence: u64) -> Job {
         spec: JobSpec {
             resource: "pool".to_string(),
             arguments: json!({}),
+            stop: None,
         },
         status: JobStatus {
             state: JobState::Pending,

@@ -5,26 +5,36 @@ use spica_protocol::{
     Activity, ActivityState, Continuation, Fiber, Job, JobKind, JobSpec, JobState, JobStatus,
     ObjectMeta, ObjectName, StopCause, Termination, TerminationCode,
 };
-use tracing::{debug, info};
+use spica_storage::JobFilter;
+use tracing::{debug, error, info, warn};
 
-use crate::behaviors::activity::terminate_activity;
 use crate::error::ExecutionError;
 use crate::evaluator::{Evaluator, QUERY_EVALUATION_ERROR};
 use crate::runtime::ReconcileCtx;
 
-use super::{StateReconciler, owned_jobs, settle_stop, to_continuation};
+use super::{StateReconciler, evaluated_seconds, to_continuation};
 
 /// The error ASL reports when a task runs past its `TimeoutSeconds`.
 const TIMEOUT_ERROR: &str = "States.Timeout";
-
+/// The error ASL reports when a runtime value or deadline leaves the supported range.
+const RUNTIME_ERROR: &str = "States.Runtime";
 /// Runs a Task state: creates the Job a worker claims, waits for its outcome, and records the step's end.
 pub(crate) struct TaskStateReconciler<'a> {
     pub(super) state: &'a CompiledTaskState,
 }
 
 enum DeadlineError {
-    Inconsistent(String),
+    Runtime(String),
     Evaluation(String),
+}
+
+impl DeadlineError {
+    fn into_error(self) -> (&'static str, String) {
+        match self {
+            Self::Runtime(cause) => (RUNTIME_ERROR, cause),
+            Self::Evaluation(cause) => (QUERY_EVALUATION_ERROR, cause),
+        }
+    }
 }
 
 #[async_trait]
@@ -42,19 +52,22 @@ impl StateReconciler for TaskStateReconciler<'_> {
         if activity.status.state != ActivityState::Running {
             return Ok(());
         }
-        let mut jobs = owned_jobs(ctx, &activity).await?;
-        let Some(job) = jobs.pop() else {
-            return Self::create(ctx, activity, task, execution).await;
-        };
-        if !jobs.is_empty() {
-            let reason = format!(
-                "the state {:?} owns {} jobs, but one task is one job",
-                activity.spec.state.state_name(),
-                jobs.len() + 1
+        let mut jobs = ctx
+            .txn()
+            .list_jobs(JobFilter::owned_by(activity.meta.reference()))
+            .await?;
+        if jobs.len() > 1 {
+            warn!(
+                activity = %activity.meta.key(),
+                jobs = jobs.len(),
+                "a task owns more than one job; waiting instead of guessing"
             );
-            return terminate_activity(ctx, activity, Termination::inconsistent(reason)).await;
+            return Ok(());
         }
-        Self::advance(ctx, activity, task, job, continuation).await
+        let Some(job) = jobs.pop() else {
+            return Self::start_job(ctx, activity, task, execution).await;
+        };
+        Self::sync_job_status(ctx, activity, task, job, continuation).await
     }
 
     /// A marked Task marks the job it created and stays until the job has removed itself.
@@ -63,7 +76,10 @@ impl StateReconciler for TaskStateReconciler<'_> {
         ctx: &mut ReconcileCtx<'_>,
         activity: Activity,
     ) -> Result<(), ExecutionError> {
-        let jobs = owned_jobs(ctx, &activity).await?;
+        let jobs = ctx
+            .txn()
+            .list_jobs(JobFilter::owned_by(activity.meta.reference()))
+            .await?;
         if jobs.is_empty() {
             info!(activity = %activity.meta.key(), "an activity was removed");
             ctx.txn().delete_activity(activity).await;
@@ -82,38 +98,75 @@ impl StateReconciler for TaskStateReconciler<'_> {
         Ok(())
     }
 
-    /// A stop on a Task ends the job it handed work to in the same batch and holds the step in its stopping
-    /// state until the job settles.
+    /// A stop enters the step's stopping state first, asks every unfinished job to stop through its spec,
+    /// and settles the step once every job is terminal.
     async fn reconcile_stop(
         &self,
         ctx: &mut ReconcileCtx<'_>,
-        activity: Activity,
+        mut activity: Activity,
         cause: StopCause,
     ) -> Result<(), ExecutionError> {
         if activity.status.state.is_terminal() {
             return Ok(());
         }
+        let stopping = matches!(
+            (&cause, &activity.status.state),
+            (StopCause::Cancel, ActivityState::Cancelling)
+                | (StopCause::Terminate(_), ActivityState::Terminating { .. })
+        );
+        if !stopping {
+            match &cause {
+                StopCause::Cancel => {
+                    info!(activity = %activity.meta.key(), "an activity is cancelling");
+                    activity.enter_cancelling();
+                }
+                StopCause::Terminate(termination) => {
+                    info!(activity = %activity.meta.key(), "an activity is terminating");
+                    activity.enter_terminating(termination.clone());
+                }
+            }
+            ctx.txn().update_activity(activity.clone()).await;
+        }
         let mut moving = false;
-        for mut job in owned_jobs(ctx, &activity).await? {
+        let jobs = ctx
+            .txn()
+            .list_jobs(JobFilter::owned_by(activity.meta.reference()))
+            .await?;
+        for mut job in jobs {
             if job.status.state.is_terminal() {
                 continue;
             }
             moving = true;
-            info!(activity = %activity.meta.key(), job = %job.meta.key(), ?cause, "a job was stopped");
-            match &cause {
-                StopCause::Cancel => job.enter_cancelled(),
-                StopCause::Terminate(termination) => job.enter_terminated(termination.clone()),
+            if job.spec.stop.as_ref() == Some(&cause) {
+                debug!(activity = %activity.meta.key(), job = %job.meta.key(), ?cause, "a job is already stopping");
+                continue;
             }
+            info!(activity = %activity.meta.key(), job = %job.meta.key(), ?cause, "a job was asked to stop");
+            job.spec.stop = Some(cause.clone());
             ctx.txn().update_job(job).await;
         }
-        settle_stop(ctx, activity, cause, moving).await
+        if moving {
+            return Ok(());
+        }
+        match &cause {
+            StopCause::Cancel => {
+                info!(activity = %activity.meta.key(), "an activity was cancelled");
+                activity.enter_cancelled();
+            }
+            StopCause::Terminate(termination) => {
+                info!(activity = %activity.meta.key(), reason = %termination.reason, "an activity was terminated");
+                activity.enter_terminated(termination.clone());
+            }
+        }
+        ctx.txn().update_activity(activity).await;
+        Ok(())
     }
 }
 
 impl TaskStateReconciler<'_> {
     /// Freeze the state's request into a Job and let a worker find it. The step records its timeout beside
     /// the job, so a job a worker never claims still ends the step.
-    async fn create(
+    async fn start_job(
         ctx: &mut ReconcileCtx<'_>,
         mut activity: Activity,
         task: &CompiledTaskState,
@@ -139,18 +192,14 @@ impl TaskStateReconciler<'_> {
             // ASL hands the effective input to the task when the state gives no Arguments.
             None => activity.spec.input.clone(),
         };
-        let deadline = match Self::deadline(ctx.evaluator(), &activity, task, ctx.now()) {
+        // TODO: revisit whether the Task timeout deadline belongs on the Activity or on the Job together
+        // with the per-attempt heartbeat deadline.
+        let deadline = match Self::resolve_deadline(ctx.evaluator(), &activity, task, ctx.now()) {
             Ok(deadline) => deadline,
-            Err(DeadlineError::Inconsistent(reason)) => {
-                return terminate_activity(ctx, activity, Termination::inconsistent(reason)).await;
-            }
-            Err(DeadlineError::Evaluation(cause)) => {
+            Err(error) => {
+                let (code, cause) = error.into_error();
                 return ctx
-                    .complete_activity_as_failure(
-                        activity,
-                        Some(QUERY_EVALUATION_ERROR.to_string()),
-                        Some(cause),
-                    )
+                    .complete_activity_as_failure(activity, Some(code.to_string()), Some(cause))
                     .await;
             }
         };
@@ -170,6 +219,7 @@ impl TaskStateReconciler<'_> {
             spec: JobSpec {
                 resource: task.resource.clone(),
                 arguments,
+                stop: None,
             },
             status: JobStatus {
                 state: JobState::Pending,
@@ -191,7 +241,7 @@ impl TaskStateReconciler<'_> {
 
     /// Read the job's outcome and act on it. A job still waiting or running keeps the step waiting, unless
     /// the step's deadline has passed; a settled one ends the step.
-    async fn advance(
+    async fn sync_job_status(
         ctx: &mut ReconcileCtx<'_>,
         activity: Activity,
         task: &CompiledTaskState,
@@ -213,10 +263,10 @@ impl TaskStateReconciler<'_> {
                     debug!(activity = %activity.meta.key(), job = %job.meta.key(), deadline, "a task waits for a worker");
                     return Ok(());
                 }
-                Self::time_out(ctx, activity, job, deadline).await
+                Self::fail_on_timeout(ctx, activity, job, deadline).await
             }
             JobState::Completed { output } => {
-                Self::complete(ctx, activity, task, output, continuation).await
+                Self::complete_with_result(ctx, activity, task, output, continuation).await
             }
             JobState::Failed { error, cause } => {
                 // TODO: Retry and Catch are not implemented; a failed job ends its step as a failure.
@@ -224,25 +274,28 @@ impl TaskStateReconciler<'_> {
                     .await
             }
             JobState::Terminated { termination } => {
-                terminate_activity(ctx, activity, termination.clone()).await
+                error!(
+                    activity = %activity.meta.key(),
+                    job = %job.meta.key(),
+                    ?termination,
+                    "a job was terminated without a stop of its task"
+                );
+                Ok(())
             }
             JobState::Cancelled => {
-                terminate_activity(
-                    ctx,
-                    activity,
-                    Termination::inconsistent(format!(
-                        "the job {} was cancelled without a stop of its step",
-                        job.meta.key()
-                    )),
-                )
-                .await
+                error!(
+                    activity = %activity.meta.key(),
+                    job = %job.meta.key(),
+                    "a job was cancelled without a stop of its task"
+                );
+                Ok(())
             }
         }
     }
 
     /// End the step as `States.Timeout` and stop the job in the same batch: a worker may still be running
     /// it, and the job must not stay claimed by a step that is gone.
-    async fn time_out(
+    async fn fail_on_timeout(
         ctx: &mut ReconcileCtx<'_>,
         activity: Activity,
         mut job: Job,
@@ -264,14 +317,14 @@ impl TaskStateReconciler<'_> {
         let reason = termination.reason.clone();
         ctx.complete_activity_as_failure(activity, Some(TIMEOUT_ERROR.to_string()), Some(reason))
             .await?;
-        job.enter_terminated(termination);
+        job.spec.stop = Some(StopCause::Terminate(termination));
         ctx.txn().update_job(job).await;
         Ok(())
     }
 
     /// The state's data boundary: `Output` and `Assign` read the job's result as `$states.result`, and a
     /// state without an `Output` hands the result on.
-    async fn complete(
+    async fn complete_with_result(
         ctx: &mut ReconcileCtx<'_>,
         mut activity: Activity,
         task: &CompiledTaskState,
@@ -322,7 +375,7 @@ impl TaskStateReconciler<'_> {
 
     /// The instant the job must settle by, evaluated when the job is created so every look reads the same
     /// deadline.
-    fn deadline(
+    fn resolve_deadline(
         evaluator: &Evaluator,
         activity: &Activity,
         task: &CompiledTaskState,
@@ -345,7 +398,7 @@ impl TaskStateReconciler<'_> {
                         &Value::String(expression.as_str().to_string()),
                     )
                     .map_err(DeadlineError::Evaluation)?;
-                evaluated_seconds(&value).ok_or_else(|| {
+                evaluated_seconds(&value, 1, MAX_TASK_SECONDS).ok_or_else(|| {
                     DeadlineError::Evaluation(format!(
                         "{description} evaluated to {value}, which is not a positive integer no greater than {MAX_TASK_SECONDS}"
                     ))
@@ -353,33 +406,14 @@ impl TaskStateReconciler<'_> {
             }
         };
         if !(1..=MAX_TASK_SECONDS).contains(&seconds) {
-            return Err(DeadlineError::Inconsistent(format!(
+            return Err(DeadlineError::Runtime(format!(
                 "{description} is {seconds}, which is not a positive integer no greater than {MAX_TASK_SECONDS}"
             )));
         }
         now.checked_add(seconds).map(Some).ok_or_else(|| {
-            DeadlineError::Inconsistent(format!(
+            DeadlineError::Runtime(format!(
                 "{description} moves the deadline beyond the supported range"
             ))
         })
     }
-}
-
-/// JSONata yields numbers as floats, so an integral float is an integer here as well. A task's timeout,
-/// unlike a Wait's, must be positive.
-fn evaluated_seconds(value: &Value) -> Option<i64> {
-    let Value::Number(number) = value else {
-        return None;
-    };
-    if let Some(seconds) = number.as_i64() {
-        return (1..=MAX_TASK_SECONDS).contains(&seconds).then_some(seconds);
-    }
-    let seconds = number.as_f64()?;
-    if !seconds.is_finite()
-        || seconds.fract() != 0.0
-        || !(1.0..=MAX_TASK_SECONDS as f64).contains(&seconds)
-    {
-        return None;
-    }
-    Some(seconds as i64)
 }

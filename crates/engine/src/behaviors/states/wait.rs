@@ -11,7 +11,7 @@ use crate::error::ExecutionError;
 use crate::evaluator::{Evaluator, QUERY_EVALUATION_ERROR};
 use crate::runtime::ReconcileCtx;
 
-use super::{StateReconciler, to_continuation};
+use super::{StateReconciler, evaluated_seconds, to_continuation};
 
 const RUNTIME_ERROR: &str = "States.Runtime";
 
@@ -134,7 +134,7 @@ impl WaitStateReconciler<'_> {
                         &Value::String(expression.as_str().to_string()),
                     )
                     .map_err(WaitUntilError::Evaluation)?;
-                let seconds = Self::evaluated_seconds(&value).ok_or_else(|| {
+                let seconds = evaluated_seconds(&value, 0, MAX_WAIT_SECONDS).ok_or_else(|| {
                     WaitUntilError::Evaluation(format!(
                         "{description} evaluated to {value}, which is not an integer from 0 to {MAX_WAIT_SECONDS}"
                     ))
@@ -167,28 +167,6 @@ impl WaitStateReconciler<'_> {
                 })
             }
         }
-    }
-
-    fn checked_seconds(value: i64) -> Option<i64> {
-        (0..=MAX_WAIT_SECONDS).contains(&value).then_some(value)
-    }
-
-    /// JSONata yields numbers as floats, so an integral float is an integer here as well.
-    fn evaluated_seconds(value: &Value) -> Option<i64> {
-        let Value::Number(number) = value else {
-            return None;
-        };
-        if let Some(seconds) = number.as_i64() {
-            return Self::checked_seconds(seconds);
-        }
-        let seconds = number.as_f64()?;
-        if !seconds.is_finite()
-            || seconds.fract() != 0.0
-            || !(0.0..=MAX_WAIT_SECONDS as f64).contains(&seconds)
-        {
-            return None;
-        }
-        Some(seconds as i64)
     }
 }
 

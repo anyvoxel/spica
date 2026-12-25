@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tracing::{debug, info};
 
-use spica_protocol::{ChangeKind, Event, Job, JobClaim, JobState, Object, ObjectKey};
+use spica_protocol::{ChangeKind, Event, Job, JobClaim, JobState, Object, ObjectKey, StopCause};
 
 use crate::error::ExecutionError;
 use crate::request::Request;
@@ -11,9 +11,9 @@ use crate::runtime::{Enqueuer, ReconcileCtx, Reply, Task};
 
 /// Answers the requests that run and settle Jobs, and queues the work that keeps their lease current.
 ///
-/// Claims and settlements arrive by key, and the step that owns a Job writes its stop directly and marks
-/// it for deletion; first-committer-wins serializes those writes with claims and settlements on the Job key.
-/// A marked Job's own reconciler removes it.
+/// Claims and settlements arrive by key, and the step that owns a Job records a stop on the job's spec and
+/// marks it for deletion; first-committer-wins serializes those writes with claims and settlements on the
+/// Job key. The Job's own reconciler carries out the stop or removes it.
 pub struct JobTaskDispatcher;
 
 impl TaskDispatcher for JobTaskDispatcher {
@@ -98,7 +98,8 @@ impl TaskDispatcher for JobTaskDispatcher {
     }
 }
 
-/// One look at a Job: arm the wake for a claimed lease, release one that ran out, or remove a marked job.
+/// One look at a Job: carry out a recorded stop, arm the wake for a claimed lease, release one that ran
+/// out, or remove a marked job.
 ///
 /// Registering on every look re-arms the in-memory timer after a restart, since the claimed row is the
 /// durable record of when the release is due.
@@ -121,6 +122,19 @@ impl Task for JobReconciler {
             // the owning step to look again.
             info!(job = %job.meta.key(), "a job was removed");
             ctx.txn().delete_job(job).await;
+            return Ok(());
+        }
+        if let Some(cause) = &job.spec.stop {
+            if job.status.state.is_terminal() {
+                debug!(job = %job.meta.key(), ?cause, "a settled job keeps its outcome despite a stop");
+                return Ok(());
+            }
+            info!(job = %job.meta.key(), ?cause, "a job was stopped");
+            match cause {
+                StopCause::Cancel => job.enter_cancelled(),
+                StopCause::Terminate(termination) => job.enter_terminated(termination.clone()),
+            }
+            ctx.txn().update_job(job).await;
             return Ok(());
         }
         let JobState::Running { claim } = &job.status.state else {
@@ -168,6 +182,12 @@ impl Task for ClaimJob {
         if job.meta.deletion_timestamp.is_some() {
             let error =
                 ExecutionError::InvalidRequest(format!("the job {} is being deleted", self.key));
+            let reply = self.reply.clone();
+            ctx.append_side_effect(move || reply.reject(error));
+            return Ok(());
+        }
+        if job.spec.stop.is_some() {
+            let error = ExecutionError::InvalidRequest(format!("the job {} is stopping", self.key));
             let reply = self.reply.clone();
             ctx.append_side_effect(move || reply.reject(error));
             return Ok(());
@@ -239,6 +259,12 @@ impl Task for CompleteJob {
             ctx.append_side_effect(move || reply.reject(error));
             return Ok(());
         }
+        if job.spec.stop.is_some() {
+            let error = ExecutionError::InvalidRequest(format!("the job {} is stopping", self.key));
+            let reply = self.reply.clone();
+            ctx.append_side_effect(move || reply.reject(error));
+            return Ok(());
+        }
         if let Err(error) = check_job_claimed_by_worker(&job, &self.worker, ctx.now()) {
             let reply = self.reply.clone();
             ctx.append_side_effect(move || reply.reject(error));
@@ -278,6 +304,12 @@ impl Task for FailJob {
         if job.meta.deletion_timestamp.is_some() {
             let error =
                 ExecutionError::InvalidRequest(format!("the job {} is being deleted", self.key));
+            let reply = self.reply.clone();
+            ctx.append_side_effect(move || reply.reject(error));
+            return Ok(());
+        }
+        if job.spec.stop.is_some() {
+            let error = ExecutionError::InvalidRequest(format!("the job {} is stopping", self.key));
             let reply = self.reply.clone();
             ctx.append_side_effect(move || reply.reject(error));
             return Ok(());
@@ -344,7 +376,7 @@ mod tests {
     use crate::testing::{FixedClock, TestSeams, handed_out, queue, stage, stage_with_effects};
     use spica_protocol::{
         ActivityKind, Batch, JobSpec, JobStatus, ObjectKind, ObjectMeta, ObjectName, ObjectRef,
-        ObjectUid,
+        ObjectUid, Termination, TerminationCode,
     };
 
     fn job_row(state: JobState) -> Job {
@@ -363,6 +395,7 @@ mod tests {
             spec: JobSpec {
                 resource: "arn:aws:states:::lambda:invoke".to_string(),
                 arguments: json!({"order": "a"}),
+                stop: None,
             },
             status: JobStatus { state },
         }
@@ -754,5 +787,115 @@ mod tests {
             &queue,
         ));
         assert_eq!(handed_out(&runnable_tasks), None);
+    }
+
+    /// A stop recorded on a pending job's spec cancels it on the job's own look.
+    #[tokio::test]
+    async fn a_spec_stop_cancels_a_pending_job() {
+        let mut job = job_row(JobState::Pending);
+        job.spec.stop = Some(StopCause::Cancel);
+        let (deps, _clock) = seeded(job.clone(), 100).await;
+
+        let batch = stage(&reconciler(&job), &deps).await;
+
+        let (kind, stopped) = written(&batch);
+        assert_eq!(*kind, ChangeKind::Modified);
+        assert_eq!(stopped.status.state, JobState::Cancelled);
+    }
+
+    /// A terminate stop carried on the spec records the termination the step named.
+    #[tokio::test]
+    async fn a_spec_termination_terminates_a_claimed_job() {
+        let termination = Termination {
+            code: TerminationCode::Timeout,
+            reason: "the task exceeded its deadline".to_string(),
+        };
+        let mut job = job_row(running("workers-a", 130));
+        job.spec.stop = Some(StopCause::Terminate(termination.clone()));
+        let (deps, _clock) = seeded(job.clone(), 100).await;
+
+        let batch = stage(&reconciler(&job), &deps).await;
+
+        let (_, stopped) = written(&batch);
+        assert_eq!(stopped.status.state, JobState::Terminated { termination });
+    }
+
+    /// A job that settled before its stop reached the reconciler keeps the outcome it recorded.
+    #[tokio::test]
+    async fn a_settled_job_keeps_its_outcome_despite_a_spec_stop() {
+        let mut job = job_row(JobState::Completed {
+            output: json!({"total": 3}),
+        });
+        job.spec.stop = Some(StopCause::Cancel);
+        let (deps, _clock) = seeded(job.clone(), 100).await;
+
+        let batch = stage(&reconciler(&job), &deps).await;
+
+        assert!(batch.events().is_empty(), "a settled job writes nothing");
+    }
+
+    /// A stopping job refuses claims so a worker cannot pick up work the step already asked to stop.
+    #[tokio::test]
+    async fn a_claim_on_a_stopping_job_is_refused() {
+        let mut job = job_row(JobState::Pending);
+        job.spec.stop = Some(StopCause::Cancel);
+        let (deps, _clock) = seeded(job.clone(), 100).await;
+        let (reply, answer) = Reply::channel();
+
+        let (batch, side_effects) = stage_with_effects(
+            &ClaimJob {
+                key: job.meta.key(),
+                worker: "workers-a".to_string(),
+                lease_seconds: 30,
+                reply,
+            },
+            &deps,
+        )
+        .await;
+        side_effects.flush();
+
+        assert!(batch.events().is_empty(), "a stopping job writes no claim");
+        assert!(
+            answer
+                .await
+                .expect("the answer arrived")
+                .expect_err("the claim is refused")
+                .to_string()
+                .contains("stopping")
+        );
+    }
+
+    /// A stopping job refuses settlement from its worker, leaving the stop to the job's reconciler.
+    #[tokio::test]
+    async fn a_settlement_on_a_stopping_job_is_refused() {
+        let mut job = job_row(running("workers-a", 130));
+        job.spec.stop = Some(StopCause::Cancel);
+        let (deps, _clock) = seeded(job.clone(), 100).await;
+        let (reply, answer) = Reply::channel();
+
+        let (batch, side_effects) = stage_with_effects(
+            &CompleteJob {
+                key: job.meta.key(),
+                worker: "workers-a".to_string(),
+                output: json!(null),
+                reply,
+            },
+            &deps,
+        )
+        .await;
+        side_effects.flush();
+
+        assert!(
+            batch.events().is_empty(),
+            "a stopping job writes no settlement"
+        );
+        assert!(
+            answer
+                .await
+                .expect("the answer arrived")
+                .expect_err("the settlement is refused")
+                .to_string()
+                .contains("stopping")
+        );
     }
 }
