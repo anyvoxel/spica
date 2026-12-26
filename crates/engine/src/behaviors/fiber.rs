@@ -126,6 +126,7 @@ impl FiberReconciler {
             // The step has not finished; its own change brings this task back. A stopping one is still
             // stopping, so the frame has nothing to read from it yet.
             ActivityState::Running
+            | ActivityState::Completing { .. }
             | ActivityState::Cancelling
             | ActivityState::Terminating { .. } => Ok(()),
             ActivityState::Completed {
@@ -218,6 +219,7 @@ impl FiberReconciler {
             status: ActivityStatus {
                 state: ActivityState::Running,
                 wait_until: None,
+                runtime: None,
             },
         });
         Ok(())
@@ -308,6 +310,7 @@ impl FiberReconciler {
             status: ActivityStatus {
                 state: ActivityState::Running,
                 wait_until: None,
+                runtime: None,
             },
         });
         Ok(())
@@ -333,6 +336,7 @@ impl FiberReconciler {
                 matches!(
                     activity.status.state,
                     ActivityState::Running
+                        | ActivityState::Completing { .. }
                         | ActivityState::Cancelling
                         | ActivityState::Terminating { .. }
                 )
@@ -564,6 +568,7 @@ mod tests {
             status: ActivityStatus {
                 state: status,
                 wait_until: None,
+                runtime: None,
             },
         }
     }
@@ -590,6 +595,21 @@ mod tests {
                 output,
                 continuation,
                 assigned,
+            },
+        )
+    }
+
+    fn completing_step(frame: &Fiber, state: &str) -> Activity {
+        step(
+            frame,
+            state,
+            ActivityState::Completing {
+                output: Value::Null,
+                continuation: Continuation::End(Ending::Fail {
+                    error: Some("Boom".to_string()),
+                    cause: Some("an item failed".to_string()),
+                }),
+                assigned: None,
             },
         )
     }
@@ -975,6 +995,49 @@ mod tests {
             batch.events().is_empty(),
             "a waiting frame must not append an entry"
         );
+    }
+
+    /// A step still cleaning up its children is not finished: the frame waits for its completion like it
+    /// waits for any other non-terminal state.
+    #[tokio::test]
+    async fn a_completing_step_keeps_the_fiber_running() {
+        let version = version("orders", PASS_END);
+        let run = execution(&version, json!({}));
+        let completing = completing_step(&fiber(&run), "Init");
+        let frame = pointed_at(fiber(&run), &completing);
+        let deps = seeded(&version, &run, &frame, vec![completing]).await;
+
+        let batch = stage(&reconcile(&frame), &deps).await;
+
+        assert!(
+            batch.events().is_empty(),
+            "a frame waits while its step is completing"
+        );
+    }
+
+    /// A stop on the frame reaches a step that is completing as well: the step is marked with the frame's
+    /// cause and settles the stop itself.
+    #[tokio::test]
+    async fn a_cancelling_fiber_marks_a_completing_step() {
+        let version = version("orders", PASS_END);
+        let run = execution(&version, json!({}));
+        let completing = completing_step(&fiber(&run), "Init");
+        let mut frame = pointed_at(fiber(&run), &completing);
+        frame.spec.stop = Some(StopCause::Cancel);
+        let deps = seeded(&version, &run, &frame, vec![completing]).await;
+
+        let batch = stage(&reconcile(&frame), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 2, "the step's mark and the frame's state");
+        let Object::Activity(marked) = &events[0].object else {
+            panic!("the activity comes first");
+        };
+        assert_eq!(marked.spec.stop, Some(StopCause::Cancel));
+        let Object::Fiber(updated) = &events[1].object else {
+            panic!("the frame's state follows");
+        };
+        assert_eq!(updated.status.state, ExecutionState::Cancelling);
     }
 
     /// The uid in the reference is what keeps a recreated version from being followed: the name still

@@ -17,13 +17,15 @@ use jsonata_core::parser;
 use jsonata_core::value::JValue;
 use serde_json::{Map, Value};
 
-/// The data a state's expressions can read: its input, the variables in scope when it entered, and — for
-/// the fields a `Task` state evaluates after its work settled — the result it settled with.
+/// The data a state's expressions can read: its input, the variables in scope when it entered, the context
+/// a field is evaluated under when it provides one, and — for the fields a `Task` state evaluates after its
+/// work settled — the result it settled with.
 #[derive(Clone, Copy)]
 pub struct EvaluationContext<'a> {
     pub input: &'a Value,
     pub variables: &'a Map<String, Value>,
     pub result: Option<&'a Value>,
+    pub context: Option<&'a Value>,
 }
 
 /// An expression inside a value that could not be parsed or evaluated.
@@ -103,6 +105,9 @@ fn evaluate_expression(
     if let Some(result) = context.result {
         states.insert("result".to_string(), result.clone());
     }
+    if let Some(context) = context.context {
+        states.insert("context".to_string(), context.clone());
+    }
     jsonata.bind("states".to_string(), JValue::from(Value::Object(states)));
     let result = Evaluator::with_context(jsonata)
         .evaluate(&ast, &JValue::from(context.input.clone()))
@@ -134,6 +139,7 @@ mod tests {
                 input,
                 variables: &variables,
                 result: None,
+                context: None,
             },
         )
     }
@@ -212,10 +218,40 @@ mod tests {
                     input: &input,
                     variables: &variables,
                     result: None,
+                    context: None,
                 },
             )
             .expect("the expression evaluates"),
             json!("memo-a-a")
+        );
+    }
+
+    /// A field that supplies a context object exposes it as `$states.context` without changing how the
+    /// state input and variables are bound.
+    #[test]
+    fn a_supplied_context_is_bound_as_states_context() {
+        let input = json!({"order": "a"});
+        let mut variables = Map::new();
+        variables.insert("tag".to_string(), json!("memo"));
+
+        assert_eq!(
+            evaluate_value(
+                &json!({
+                    "sku": "{% $states.context.Map.Item.Value.sku %}",
+                    "matched": "{% $states.context.Map.Item.Index = 1 %}",
+                    "label": "{% $tag & \"-\" & $states.input.order %}"
+                }),
+                EvaluationContext {
+                    input: &input,
+                    variables: &variables,
+                    result: None,
+                    context: Some(&json!({
+                        "Map": {"Item": {"Index": 1, "Value": {"sku": "B"}}}
+                    })),
+                },
+            )
+            .expect("the expression evaluates"),
+            json!({"sku": "B", "matched": true, "label": "memo-a"})
         );
     }
 
@@ -236,6 +272,7 @@ mod tests {
                     input: &input,
                     variables: &variables,
                     result: None,
+                    context: None,
                 },
             )
             .expect("the expression evaluates"),

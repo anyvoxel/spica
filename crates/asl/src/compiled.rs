@@ -9,9 +9,9 @@ use serde_json::Value;
 
 use crate::{
     AssignObject, Catcher, ChoiceCondition, ChoiceState, IntOrExpr, JsonataExpr, MapItems,
-    MapState, MapToleratedFailurePercentage, ParallelState, PassState, Retrier, State,
-    StateMachine, StatePath, TaskHeartbeatSeconds, TaskState, TaskTimeoutSeconds, Transition,
-    WaitDelay, WaitSeconds, WaitState, WaitTimestamp,
+    MapState, MapToleratedFailureCount, MapToleratedFailurePercentage, ParallelState, PassState,
+    Retrier, State, StateMachine, StatePath, TaskHeartbeatSeconds, TaskState, TaskTimeoutSeconds,
+    Transition, WaitDelay, WaitSeconds, WaitState, WaitTimestamp,
 };
 
 /// The upper bound ASL places on a relative Wait duration, in seconds.
@@ -153,8 +153,30 @@ pub struct CompiledMapState {
     pub transition: CompiledTransition,
     pub item_processor: StatePath,
     pub items: Option<MapItems>,
+    #[serde(default)]
+    pub item_selector: Option<Value>,
+    #[serde(default)]
+    pub max_concurrency: CompiledMapMaxConcurrency,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerated_failure_count: Option<MapToleratedFailureCount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerated_failure_percentage: Option<MapToleratedFailurePercentage>,
     pub retry: Vec<CompiledRetrier>,
     pub catch: Vec<CompiledCatcher>,
+}
+
+/// A compiled `MaxConcurrency`: a literal, or an expression evaluated once when the Map starts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CompiledMapMaxConcurrency {
+    Literal(i64),
+    Expr(JsonataExpr),
+}
+
+impl Default for CompiledMapMaxConcurrency {
+    fn default() -> Self {
+        Self::Literal(0)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -445,9 +467,6 @@ impl Compiler {
         table: &StatePath,
         states: &HashMap<String, State>,
     ) -> Result<CompiledMapState, CompileError> {
-        if let Some(reason) = unsupported_map(map, name) {
-            return Err(CompileError::new(path.clone(), reason));
-        }
         let Some(processor) = &map.item_processor else {
             return Err(CompileError::new(
                 path.clone(),
@@ -465,12 +484,20 @@ impl Compiler {
         }
         let processor_table = path.item_processor();
         self.compile_scope(&processor_table, &processor.states)?;
+        let max_concurrency = match map.max_concurrency() {
+            IntOrExpr::Int(limit) => CompiledMapMaxConcurrency::Literal(limit),
+            IntOrExpr::Expr(expression) => CompiledMapMaxConcurrency::Expr(expression),
+        };
         Ok(CompiledMapState {
             output: map.output.clone(),
             assign: map.assign.clone(),
             transition: resolve_transition(&map.transition, name, path, table, states)?,
             item_processor: processor_table.state(&processor.start_at),
             items: map.items.clone(),
+            item_selector: map.item_selector.clone(),
+            max_concurrency,
+            tolerated_failure_count: map.tolerated_failure_count.clone(),
+            tolerated_failure_percentage: map.tolerated_failure_percentage.clone(),
             retry: compile_retries(&map.retry),
             catch: compile_catchers(&map.catch, name, path, table, states)?,
         })
@@ -615,56 +642,6 @@ fn compile_task_timeout(
     }
 }
 
-/// The Map fields this subset does not run: it opens every item at once and fails on the first item
-/// failure, which is what their spec defaults ask for, so only a definition overriding a default is refused.
-fn unsupported_map(map: &MapState, name: &str) -> Option<String> {
-    if map.item_selector.is_some() {
-        return Some(format!(
-            "the ItemSelector of the Map state {name:?} is not supported yet"
-        ));
-    }
-    match map.max_concurrency() {
-        IntOrExpr::Int(0) => {}
-        IntOrExpr::Int(limit) => {
-            return Some(format!(
-                "a MaxConcurrency of {limit} in the Map state {name:?} is not supported yet: every item runs at once"
-            ));
-        }
-        IntOrExpr::Expr(_) => {
-            return Some(format!(
-                "an expression MaxConcurrency of the Map state {name:?} is not supported yet"
-            ));
-        }
-    }
-    match map.tolerated_failure_count() {
-        IntOrExpr::Int(0) => {}
-        IntOrExpr::Int(count) => {
-            return Some(format!(
-                "a ToleratedFailureCount of {count} in the Map state {name:?} is not supported yet"
-            ));
-        }
-        IntOrExpr::Expr(_) => {
-            return Some(format!(
-                "an expression ToleratedFailureCount of the Map state {name:?} is not supported yet"
-            ));
-        }
-    }
-    match map.tolerated_failure_percentage() {
-        MapToleratedFailurePercentage::Number(percentage) if percentage.as_f64() == Some(0.0) => {}
-        MapToleratedFailurePercentage::Number(percentage) => {
-            return Some(format!(
-                "a ToleratedFailurePercentage of {percentage} in the Map state {name:?} is not supported yet"
-            ));
-        }
-        MapToleratedFailurePercentage::Expr(_) => {
-            return Some(format!(
-                "an expression ToleratedFailurePercentage of the Map state {name:?} is not supported yet"
-            ));
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -754,6 +731,113 @@ mod tests {
         assert_eq!(items.item_processor, processor);
         assert!(compiled.states.contains_key(&processor));
         assert_eq!(compiled.states.len(), 7);
+    }
+
+    #[test]
+    fn a_map_item_selector_is_compiled_and_older_compiled_maps_read_as_none() {
+        let compiled = compile(
+            r#"{
+              "StartAt": "M",
+              "States": {
+                "M": {
+                  "Type": "Map",
+                  "ItemSelector": {"sku": "{% $states.context.Map.Item.Value.sku %}"},
+                  "ItemProcessor": {
+                    "StartAt": "W",
+                    "States": {"W": {"Type": "Pass", "End": true}}
+                  },
+                  "End": true
+                }
+              }
+            }"#,
+        )
+        .expect("ItemSelector is supported");
+        let map_path = StatePath::root().state("M");
+        let CompiledState::Map(map) = &compiled.states[&map_path] else {
+            panic!("M is a Map");
+        };
+        assert_eq!(
+            map.item_selector,
+            Some(serde_json::json!({
+                "sku": "{% $states.context.Map.Item.Value.sku %}"
+            }))
+        );
+
+        let mut older = serde_json::to_value(map).expect("the compiled map encodes");
+        older
+            .as_object_mut()
+            .expect("a compiled map is an object")
+            .remove("item_selector");
+        let restored: CompiledMapState =
+            serde_json::from_value(older).expect("a compiled map without ItemSelector reads");
+        assert_eq!(restored.item_selector, None);
+    }
+
+    /// MaxConcurrency is preserved as a literal or expression; a compiled map from before the field existed
+    /// reads as unlimited.
+    #[test]
+    fn max_concurrency_is_compiled_and_older_compiled_maps_default_to_unlimited() {
+        let compiled = compile(
+            r#"{
+              "StartAt": "M",
+              "States": {
+                "M": {
+                  "Type": "Map",
+                  "MaxConcurrency": "{% $states.input.limit %}",
+                  "ItemProcessor": {
+                    "StartAt": "W",
+                    "States": {"W": {"Type": "Pass", "End": true}}
+                  },
+                  "End": true
+                }
+              }
+            }"#,
+        )
+        .expect("MaxConcurrency is supported");
+        let map_path = StatePath::root().state("M");
+        let CompiledState::Map(map) = &compiled.states[&map_path] else {
+            panic!("M is a Map");
+        };
+        assert_eq!(
+            map.max_concurrency,
+            CompiledMapMaxConcurrency::Expr(
+                JsonataExpr::new("{% $states.input.limit %}").expect("the expression is wrapped")
+            )
+        );
+
+        let mut older = serde_json::to_value(map).expect("the compiled map encodes");
+        older
+            .as_object_mut()
+            .expect("a compiled map is an object")
+            .remove("max_concurrency");
+        let restored: CompiledMapState =
+            serde_json::from_value(older).expect("a compiled map without MaxConcurrency reads");
+        assert_eq!(
+            restored.max_concurrency,
+            CompiledMapMaxConcurrency::Literal(0)
+        );
+
+        let compiled = compile(
+            r#"{
+              "StartAt": "M",
+              "States": {
+                "M": {
+                  "Type": "Map",
+                  "MaxConcurrency": 3,
+                  "ItemProcessor": {
+                    "StartAt": "W",
+                    "States": {"W": {"Type": "Pass", "End": true}}
+                  },
+                  "End": true
+                }
+              }
+            }"#,
+        )
+        .expect("a literal MaxConcurrency is supported");
+        let CompiledState::Map(map) = &compiled.states[&StatePath::root().state("M")] else {
+            panic!("M is a Map");
+        };
+        assert_eq!(map.max_concurrency, CompiledMapMaxConcurrency::Literal(3));
     }
 
     #[test]
@@ -877,29 +961,55 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_map_fields_and_literal_ranges_are_checked_at_compile_time() {
-        for (field, definition) in [
-            (
-                "MaxConcurrency",
-                r#"{"StartAt": "M", "States": {"M": {"Type": "Map", "MaxConcurrency": 1, "ItemProcessor": {"StartAt": "W", "States": {"W": {"Type": "Pass", "End": true}}}, "End": true}}}"#,
-            ),
-            (
-                "ToleratedFailureCount",
-                r#"{"StartAt": "M", "States": {"M": {"Type": "Map", "ToleratedFailureCount": 1, "ItemProcessor": {"StartAt": "W", "States": {"W": {"Type": "Pass", "End": true}}}, "End": true}}}"#,
-            ),
-            (
-                "ToleratedFailurePercentage",
-                r#"{"StartAt": "M", "States": {"M": {"Type": "Map", "ToleratedFailurePercentage": 1, "ItemProcessor": {"StartAt": "W", "States": {"W": {"Type": "Pass", "End": true}}}, "End": true}}}"#,
-            ),
-            (
-                "ItemSelector",
-                r#"{"StartAt": "M", "States": {"M": {"Type": "Map", "ItemSelector": {}, "ItemProcessor": {"StartAt": "W", "States": {"W": {"Type": "Pass", "End": true}}}, "End": true}}}"#,
-            ),
-        ] {
-            let error = compile(definition).expect_err("the field is unsupported");
-            assert!(error.message().contains(field), "{field}: {error}");
-        }
+    fn tolerated_failure_fields_compile_and_older_compiled_maps_omit_them() {
+        let compiled = compile(
+            r#"{
+              "StartAt": "M",
+              "States": {
+                "M": {
+                  "Type": "Map",
+                  "ToleratedFailureCount": "{% $states.input.failures %}",
+                  "ToleratedFailurePercentage": 12.5,
+                  "ItemProcessor": {
+                    "StartAt": "W",
+                    "States": {"W": {"Type": "Pass", "End": true}}
+                  },
+                  "End": true
+                }
+              }
+            }"#,
+        )
+        .expect("the tolerated failure thresholds compile");
+        let CompiledState::Map(map) = &compiled.states[&StatePath::root().state("M")] else {
+            panic!("M is a Map");
+        };
+        assert_eq!(
+            map.tolerated_failure_count,
+            Some(IntOrExpr::Expr(
+                JsonataExpr::new("{% $states.input.failures %}")
+                    .expect("the expression is wrapped")
+            ))
+        );
+        assert_eq!(
+            map.tolerated_failure_percentage,
+            Some(MapToleratedFailurePercentage::Number(
+                serde_json::Number::from_f64(12.5).expect("12.5 is representable")
+            ))
+        );
 
+        let mut older = serde_json::to_value(map).expect("the compiled map encodes");
+        let older = older.as_object_mut().expect("a compiled map is an object");
+        older.remove("tolerated_failure_count");
+        older.remove("tolerated_failure_percentage");
+        let restored: CompiledMapState =
+            serde_json::from_value(serde_json::Value::Object(older.clone()))
+                .expect("an older compiled map reads");
+        assert_eq!(restored.tolerated_failure_count, None);
+        assert_eq!(restored.tolerated_failure_percentage, None);
+    }
+
+    #[test]
+    fn literal_ranges_are_checked_at_compile_time() {
         let seconds = compile(
             r#"{"StartAt": "W", "States": {"W": {"Type": "Wait", "Seconds": -1, "End": true}}}"#,
         )

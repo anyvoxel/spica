@@ -601,6 +601,7 @@ mod tests {
             status: ActivityStatus {
                 state: ActivityState::Running,
                 wait_until: None,
+                runtime: None,
             },
         }
     }

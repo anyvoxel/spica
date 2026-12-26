@@ -1,9 +1,12 @@
 use async_trait::async_trait;
 use serde_json::{Map, Value};
-use spica_asl::{CompiledMapState, MapItems};
+use spica_asl::{
+    CompiledMapMaxConcurrency, CompiledMapState, IntOrExpr, MapItems, MapToleratedFailurePercentage,
+};
 use spica_protocol::{
-    Activity, ActivityState, Completion, Continuation, ExecutionState, Fiber, FiberOwner,
-    FiberSpec, FiberStatus, ObjectKey, ObjectKind, ObjectMeta, ObjectName, StopCause,
+    Activity, ActivityRuntime, ActivityState, Completion, Continuation, Ending, ExecutionState,
+    Fiber, FiberOwner, FiberSpec, FiberStatus, MapActivityPlan, MapActivityProgress,
+    MapActivityRuntime, ObjectKey, ObjectKind, ObjectMeta, ObjectName, StopCause,
 };
 use spica_storage::FiberFilter;
 use tracing::{debug, error, info, warn};
@@ -29,7 +32,7 @@ impl StateReconciler for MapStateReconciler<'_> {
     async fn reconcile(
         &self,
         ctx: &mut ReconcileCtx<'_>,
-        activity: Activity,
+        mut activity: Activity,
     ) -> Result<(), ExecutionError> {
         let map = self.state;
         if activity.status.state != ActivityState::Running {
@@ -37,34 +40,60 @@ impl StateReconciler for MapStateReconciler<'_> {
         }
         let continuation = to_continuation(&map.transition);
 
-        // Children exist once, all written by the look that translated the items, so their presence is what
-        // tells a later look it has work to aggregate rather than work to open.
-        let children = ctx
+        let mut children = ctx
             .txn()
             .list_fibers(FiberFilter::owned_by(FiberOwner::Activity(
                 activity.meta.reference(),
             )))
             .await?;
-        if children.is_empty() {
-            return self.start_child_fibers(ctx, activity, continuation).await;
-        }
+        children.sort_by_key(|child| child.spec.index.unwrap_or(u64::MAX));
 
-        // Each result sits at the index its frame carries, so the array order comes from the indices
-        // rather than the order the rows are read back in.
-        let mut outputs = vec![None; children.len()];
+        let (mut runtime, runtime_new) = match activity.status.runtime.take() {
+            Some(ActivityRuntime::Map(runtime)) => (runtime, false),
+            None if children.is_empty() => match self.build_runtime(ctx.evaluator(), &activity) {
+                Ok(Some(runtime)) => (runtime, true),
+                Ok(None) => {
+                    return self
+                        .complete_activity_as_succeed(ctx, activity, Vec::new(), continuation)
+                        .await;
+                }
+                Err(cause) => {
+                    return ctx
+                        .complete_activity_as_failure(
+                            activity,
+                            Some(QUERY_EVALUATION_ERROR.to_string()),
+                            Some(cause),
+                        )
+                        .await;
+                }
+            },
+            None => {
+                warn!(
+                    activity = %activity.meta.key(),
+                    items = children.len(),
+                    "a running map had no runtime plan; restoring an unlimited plan from its item frames"
+                );
+                (Self::runtime_from_children(&children), true)
+            }
+        };
+
+        let total = runtime.plan.selected_items.len();
+        let mut outputs = vec![None; total];
+        let mut progress = MapActivityProgress {
+            started: children.len() as u64,
+            succeeded: 0,
+            failed: 0,
+        };
+        let mut active = 0u64;
+        let mut first_failure = None;
+        let mut unexpected_stop = false;
         for child in &children {
             match &child.status.state {
                 ExecutionState::Running
                 | ExecutionState::Cancelling
-                | ExecutionState::Terminating { .. } => {
-                    debug!(
-                        activity = %activity.meta.key(),
-                        fiber = %child.meta.key(),
-                        "waiting for a map item to settle"
-                    );
-                    return Ok(());
-                }
+                | ExecutionState::Terminating { .. } => active += 1,
                 ExecutionState::Completed(Completion::Succeeded { output }) => {
+                    progress.succeeded += 1;
                     let Some(index) = child.spec.index else {
                         warn!(
                             activity = %activity.meta.key(),
@@ -78,8 +107,8 @@ impl StateReconciler for MapStateReconciler<'_> {
                             activity = %activity.meta.key(),
                             fiber = %child.meta.key(),
                             index,
-                            items = children.len(),
-                            "an item frame is indexed outside the items the state opened"
+                            items = total,
+                            "an item frame is indexed outside the items the state planned"
                         );
                         continue;
                     };
@@ -92,17 +121,9 @@ impl StateReconciler for MapStateReconciler<'_> {
                         );
                     }
                 }
-                // ASL fails the Map unless failures are tolerated, and the tolerated thresholds are not
-                // supported yet — so any item's failure is the state's failure, carrying that item's verdict.
                 ExecutionState::Completed(Completion::Failed { error, cause }) => {
-                    return Self::complete_activity_as_failure_and_stop_siblings(
-                        ctx,
-                        activity,
-                        &children,
-                        error.clone(),
-                        cause.clone(),
-                    )
-                    .await;
+                    progress.failed += 1;
+                    first_failure.get_or_insert_with(|| (error.clone(), cause.clone()));
                 }
                 ExecutionState::Terminated { termination } => {
                     error!(
@@ -111,7 +132,7 @@ impl StateReconciler for MapStateReconciler<'_> {
                         ?termination,
                         "an item frame was terminated without a stop of its map"
                     );
-                    return Ok(());
+                    unexpected_stop = true;
                 }
                 ExecutionState::Cancelled => {
                     error!(
@@ -119,21 +140,129 @@ impl StateReconciler for MapStateReconciler<'_> {
                         fiber = %child.meta.key(),
                         "an item frame was cancelled without a stop of its map"
                     );
-                    return Ok(());
+                    unexpected_stop = true;
                 }
             }
         }
-        if outputs.iter().any(Option::is_none) {
-            warn!(
+        if progress.failed > runtime.plan.tolerated_failures {
+            let Some((error, cause)) = first_failure else {
+                return Ok(());
+            };
+            info!(
                 activity = %activity.meta.key(),
-                items = children.len(),
-                "some items the Map state opened have no result"
+                failed = progress.failed,
+                tolerated = runtime.plan.tolerated_failures,
+                "a map exceeded its tolerated failures and is completing"
             );
+            activity.enter_completing(
+                Value::Null,
+                Continuation::End(Ending::Fail { error, cause }),
+                None,
+            );
+            ctx.txn().update_activity(activity).await;
+            return Ok(());
+        }
+        if unexpected_stop {
+            return Ok(());
+        }
+        if progress.started as usize > total {
+            error!(
+                activity = %activity.meta.key(),
+                started = progress.started,
+                planned = total,
+                "a map has more item frames than its plan contains"
+            );
+            return Ok(());
         }
 
-        let outputs = outputs.into_iter().flatten().collect();
-        self.complete_activity_as_succeed(ctx, activity, outputs, continuation)
-            .await
+        let failed = progress.failed;
+        let mut dirty = runtime_new;
+        if runtime.progress != progress {
+            runtime.progress = progress;
+            dirty = true;
+        }
+
+        if runtime.progress.started as usize == total && active == 0 {
+            let missing = outputs.iter().filter(|output| output.is_none()).count() as u64;
+            if missing != failed {
+                warn!(
+                    activity = %activity.meta.key(),
+                    items = total,
+                    failed = failed,
+                    missing,
+                    "some planned map items have no result"
+                );
+            }
+            let outputs = outputs.into_iter().flatten().collect();
+            return self
+                .complete_activity_as_succeed(ctx, activity, outputs, continuation)
+                .await;
+        }
+
+        let pending = total - runtime.progress.started as usize;
+        let free = match runtime.plan.max_concurrency {
+            Some(limit) => usize::try_from(limit.saturating_sub(active)).unwrap_or(usize::MAX),
+            None => pending,
+        };
+        let to_launch = pending.min(free);
+        if to_launch == 0 {
+            debug!(
+                activity = %activity.meta.key(),
+                active,
+                started = runtime.progress.started,
+                planned = total,
+                "waiting for a map item to settle"
+            );
+            if dirty {
+                activity.status.runtime = Some(ActivityRuntime::Map(runtime));
+                ctx.txn().update_activity(activity).await;
+            }
+            return Ok(());
+        }
+
+        let first_index = runtime.progress.started as usize;
+        let launched: Vec<(u64, Value)> = runtime.plan.selected_items
+            [first_index..first_index + to_launch]
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(offset, item)| ((first_index + offset) as u64, item))
+            .collect();
+        runtime.progress.started += to_launch as u64;
+        let activity_key = activity.meta.key();
+        let execution = activity.spec.execution.clone();
+        let owner = activity.meta.reference();
+        let variables = activity.spec.variables.clone();
+        activity.status.runtime = Some(ActivityRuntime::Map(runtime));
+        ctx.txn().update_activity(activity).await;
+
+        let now = ctx.now();
+        let count = launched.len();
+        for (index, item) in launched {
+            let uid = ctx.next_uid();
+            let key = ObjectKey::new(
+                ObjectKind::Fiber,
+                ObjectName::generated_sequence(execution.name().base(), ctx.next_sequence()),
+            );
+            ctx.txn().create_fiber(Fiber {
+                meta: ObjectMeta::new(key.name, uid, now, FiberOwner::Activity(owner.clone())),
+                spec: FiberSpec {
+                    execution: execution.clone(),
+                    input: Some(item),
+                    variables: variables.clone(),
+                    index: Some(index),
+                    start_at: Some(map.item_processor.clone()),
+                    stop: None,
+                },
+                status: FiberStatus {
+                    state: ExecutionState::Running,
+                    current_activity: None,
+                    variables: Map::new(),
+                },
+            });
+        }
+        info!(activity = %activity_key, items = count, "a map state opened its item frames");
+        Ok(())
     }
 
     /// A marked Map marks the item frames it owns and stays until each has removed itself.
@@ -234,87 +363,169 @@ impl StateReconciler for MapStateReconciler<'_> {
 }
 
 impl MapStateReconciler<'_> {
-    /// End the state as its item's failure, and stop the items still running: ASL fails the Map on the first
-    /// failure when none is tolerated, so a sibling left running would spend work nobody will read.
-    async fn complete_activity_as_failure_and_stop_siblings(
-        ctx: &mut ReconcileCtx<'_>,
-        activity: Activity,
-        children: &[Fiber],
-        error: Option<String>,
-        cause: Option<String>,
-    ) -> Result<(), ExecutionError> {
-        for child in children {
-            if child.status.state.is_terminal()
-                || child.spec.stop.as_ref() == Some(&StopCause::Cancel)
-            {
-                continue;
-            }
-            let mut child = child.clone();
-            child.spec.stop = Some(StopCause::Cancel);
-            debug!(activity = %activity.meta.key(), fiber = %child.meta.key(), "cancelling an item frame of a failed map");
-            ctx.txn().update_fiber(child).await;
+    /// Evaluate the state's plan once, before any item frame exists. `None` means there are no items and
+    /// the state can complete immediately.
+    fn build_runtime(
+        &self,
+        evaluator: &Evaluator,
+        activity: &Activity,
+    ) -> Result<Option<MapActivityRuntime>, String> {
+        let items = self.evaluate_items(evaluator, activity)?;
+        if items.is_empty() {
+            return Ok(None);
         }
-        ctx.complete_activity_as_failure(activity, error, cause)
-            .await
+        let selected_items = self.select_items(evaluator, activity, items)?;
+        let max_concurrency = self.resolve_max_concurrency(evaluator, activity)?;
+        let tolerated_failures =
+            self.resolve_tolerated_failures(evaluator, activity, selected_items.len())?;
+        Ok(Some(MapActivityRuntime {
+            plan: MapActivityPlan {
+                selected_items,
+                max_concurrency,
+                tolerated_failures,
+            },
+            progress: MapActivityProgress {
+                started: 0,
+                succeeded: 0,
+                failed: 0,
+            },
+        }))
     }
 
-    /// Translate the state's items into one child frame each, or complete the state at once when there are
-    /// none. Each frame carries its item as its input and its index, so the item runs the processor like a
-    /// run runs a definition and its result keeps its place.
-    async fn start_child_fibers(
+    /// A running Map from before runtime plans existed has already opened every item frame, so its plan is
+    /// the child inputs ordered by their original indices, with no concurrency limit.
+    fn runtime_from_children(children: &[Fiber]) -> MapActivityRuntime {
+        let mut selected_items = vec![Value::Null; children.len()];
+        for child in children {
+            let Some(index) = child.spec.index else {
+                continue;
+            };
+            let Some(slot) = selected_items.get_mut(index as usize) else {
+                continue;
+            };
+            *slot = child.spec.input.clone().unwrap_or(Value::Null);
+        }
+        MapActivityRuntime {
+            plan: MapActivityPlan {
+                selected_items,
+                max_concurrency: None,
+                tolerated_failures: 0,
+            },
+            progress: MapActivityProgress {
+                started: children.len() as u64,
+                succeeded: 0,
+                failed: 0,
+            },
+        }
+    }
+
+    fn resolve_max_concurrency(
         &self,
-        ctx: &mut ReconcileCtx<'_>,
-        activity: Activity,
-        continuation: Continuation,
-    ) -> Result<(), ExecutionError> {
-        let map = self.state;
-        let items = match self.evaluate_items(ctx.evaluator(), &activity) {
-            Ok(items) => items,
-            Err(cause) => {
-                return ctx
-                    .complete_activity_as_failure(
-                        activity,
-                        Some(QUERY_EVALUATION_ERROR.to_string()),
-                        Some(cause),
+        evaluator: &Evaluator,
+        activity: &Activity,
+    ) -> Result<Option<u64>, String> {
+        let description = format!(
+            "the MaxConcurrency of {:?}",
+            activity.spec.state.state_name()
+        );
+        let limit = match &self.state.max_concurrency {
+            CompiledMapMaxConcurrency::Literal(limit) => {
+                if *limit < 0 {
+                    return Err(format!(
+                        "{description} is {limit}, which is not a non-negative integer"
+                    ));
+                }
+                *limit as u64
+            }
+            CompiledMapMaxConcurrency::Expr(expression) => {
+                let value = evaluator.evaluate_field(
+                    activity,
+                    &description,
+                    &Value::String(expression.as_str().to_string()),
+                )?;
+                evaluated_non_negative_integer(&value).ok_or_else(|| {
+                    format!(
+                        "{description} evaluated to {value}, which is not a non-negative integer"
                     )
-                    .await;
+                })?
             }
         };
-        if items.is_empty() {
-            return self
-                .complete_activity_as_succeed(ctx, activity, Vec::new(), continuation)
-                .await;
-        }
+        Ok((limit > 0).then_some(limit))
+    }
 
-        let now = ctx.now();
-        let execution = activity.spec.execution.clone();
-        let owner = activity.meta.reference();
-        let count = items.len();
-        for (index, item) in items.into_iter().enumerate() {
-            let uid = ctx.next_uid();
-            let key = ObjectKey::new(
-                ObjectKind::Fiber,
-                ObjectName::generated_sequence(execution.name().base(), ctx.next_sequence()),
-            );
-            ctx.txn().create_fiber(Fiber {
-                meta: ObjectMeta::new(key.name, uid, now, FiberOwner::Activity(owner.clone())),
-                spec: FiberSpec {
-                    execution: execution.clone(),
-                    input: Some(item),
-                    variables: activity.spec.variables.clone(),
-                    index: Some(index as u64),
-                    start_at: Some(map.item_processor.clone()),
-                    stop: None,
-                },
-                status: FiberStatus {
-                    state: ExecutionState::Running,
-                    current_activity: None,
-                    variables: Map::new(),
-                },
-            });
-        }
-        info!(activity = %activity.meta.key(), items = count, "a map state opened its item frames");
-        Ok(())
+    /// Evaluate the two tolerated-failure fields once and normalize them against the planned item count.
+    fn resolve_tolerated_failures(
+        &self,
+        evaluator: &Evaluator,
+        activity: &Activity,
+        total: usize,
+    ) -> Result<u64, String> {
+        let state_name = activity.spec.state.state_name();
+        let count = match &self.state.tolerated_failure_count {
+            None => None,
+            Some(IntOrExpr::Int(count)) => {
+                if *count < 0 {
+                    return Err(format!(
+                        "the ToleratedFailureCount of {state_name:?} is {count}, which is not a non-negative integer"
+                    ));
+                }
+                Some(*count as u64)
+            }
+            Some(IntOrExpr::Expr(expression)) => {
+                let description = format!("the ToleratedFailureCount of {state_name:?}");
+                let value = evaluator.evaluate_field(
+                    activity,
+                    &description,
+                    &Value::String(expression.as_str().to_string()),
+                )?;
+                Some(evaluated_non_negative_integer(&value).ok_or_else(|| {
+                    format!(
+                        "{description} evaluated to {value}, which is not a non-negative integer"
+                    )
+                })?)
+            }
+        };
+        let percentage = match &self.state.tolerated_failure_percentage {
+            None => None,
+            Some(MapToleratedFailurePercentage::Number(number)) => {
+                let description = format!("the ToleratedFailurePercentage of {state_name:?}");
+                Some(
+                    evaluated_percentage(&Value::Number(number.clone())).ok_or_else(|| {
+                        format!(
+                            "{description} is {number}, which is not a number between 0 and 100"
+                        )
+                    })?,
+                )
+            }
+            Some(MapToleratedFailurePercentage::Expr(expression)) => {
+                let description = format!("the ToleratedFailurePercentage of {state_name:?}");
+                let value = evaluator.evaluate_field(
+                    activity,
+                    &description,
+                    &Value::String(expression.as_str().to_string()),
+                )?;
+                Some(evaluated_percentage(&value).ok_or_else(|| {
+                    format!("{description} evaluated to {value}, which is not a number between 0 and 100")
+                })?)
+            }
+        };
+        let tolerated_by_percentage = percentage.map(|percentage| {
+            let tolerated = (percentage * total as f64 / 100.0).floor();
+            if tolerated <= 0.0 {
+                0
+            } else if tolerated >= total as f64 {
+                total as u64
+            } else {
+                tolerated as u64
+            }
+        });
+        let tolerated = match (count, tolerated_by_percentage) {
+            (Some(count), Some(percentage)) => count.min(percentage),
+            (Some(count), None) => count,
+            (None, Some(percentage)) => percentage,
+            (None, None) => 0,
+        };
+        Ok(tolerated.min(total as u64))
     }
 
     /// Evaluate the state's data boundary over the item results — the declared `Output` or the results
@@ -371,6 +582,34 @@ impl MapStateReconciler<'_> {
         Ok(())
     }
 
+    /// Transform each item through the state's `ItemSelector`, when it declares one. `$states.input` stays
+    /// the Map state's input; the item and its original index travel in `$states.context.Map.Item`.
+    fn select_items(
+        &self,
+        evaluator: &Evaluator,
+        activity: &Activity,
+        items: Vec<Value>,
+    ) -> Result<Vec<Value>, String> {
+        let Some(selector) = &self.state.item_selector else {
+            return Ok(items);
+        };
+        let state_name = activity.spec.state.state_name();
+        items
+            .into_iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let description = format!("the ItemSelector of {state_name:?} for item {index}");
+                evaluator.evaluate_item_selector(
+                    activity,
+                    index as u64,
+                    &item,
+                    selector,
+                    description,
+                )
+            })
+            .collect()
+    }
+
     /// The items the state processes: its literal or evaluated `Items`, or its input array when it declares
     /// none. Anything else makes the state one whose query cannot be evaluated.
     fn evaluate_items(
@@ -403,4 +642,28 @@ impl MapStateReconciler<'_> {
             },
         }
     }
+}
+
+/// JSONata yields numbers as floats, so an integral float is accepted as a non-negative integer too.
+fn evaluated_non_negative_integer(value: &Value) -> Option<u64> {
+    let Value::Number(number) = value else {
+        return None;
+    };
+    if let Some(value) = number.as_u64() {
+        return Some(value);
+    }
+    let value = number.as_f64()?;
+    if !value.is_finite() || value.fract() != 0.0 || value < 0.0 || value > i64::MAX as f64 {
+        return None;
+    }
+    Some(value as u64)
+}
+
+/// A tolerated-failure percentage is a finite number in `0..=100`.
+fn evaluated_percentage(value: &Value) -> Option<f64> {
+    let Value::Number(number) = value else {
+        return None;
+    };
+    let percentage = number.as_f64()?;
+    (percentage.is_finite() && (0.0..=100.0).contains(&percentage)).then_some(percentage)
 }

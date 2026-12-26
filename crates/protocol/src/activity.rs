@@ -59,6 +59,49 @@ pub struct ActivityStatus {
     /// it can continue; `None` when it is not waiting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_until: Option<i64>,
+    /// State-specific runtime data that must survive across looks; cleared when the Activity leaves
+    /// `Running`, because stopping and terminal outcomes only act on the work already opened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<ActivityRuntime>,
+}
+
+/// The state-specific runtime repository an Activity carries while it is running.
+///
+/// A tagged enum keeps only one state's data present and gives replay a concrete type to deserialize,
+/// instead of accumulating fields on `ActivityStatus` that every other state ignores.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ActivityRuntime {
+    Map(MapActivityRuntime),
+}
+
+/// What a running Map needs across looks: the iteration plan fixed at entry and its item progress.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapActivityRuntime {
+    pub plan: MapActivityPlan,
+    pub progress: MapActivityProgress,
+}
+
+/// The Map iteration plan, evaluated once before any item frame opens.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapActivityPlan {
+    /// Each original item after `ItemSelector`; the position is the item's original index.
+    pub selected_items: Vec<Value>,
+    /// The evaluated `MaxConcurrency`; `None` runs every remaining item at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrency: Option<u64>,
+    /// The number of failed items the Map tolerates, normalized once from `ToleratedFailureCount` and
+    /// `ToleratedFailurePercentage` against the planned item count.
+    #[serde(default)]
+    pub tolerated_failures: u64,
+}
+
+/// How far a Map's planned items have progressed, kept as a durable snapshot of its item frames.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapActivityProgress {
+    pub started: u64,
+    pub succeeded: u64,
+    pub failed: u64,
 }
 
 /// Where an Activity stands: the engine's handling of one unit of work, not the business result of the
@@ -77,6 +120,13 @@ pub enum ActivityState {
     /// once nothing is left, carrying the termination it was stopped by.
     Terminating {
         termination: Termination,
+    },
+    /// The Activity already decided what it will record as `Completed`, but still finishes owned work
+    /// before it enters that terminal state.
+    Completing {
+        output: Value,
+        continuation: Continuation,
+        assigned: Option<Map<String, Value>>,
     },
     Completed {
         output: Value,
@@ -155,6 +205,20 @@ impl Activity {
         self.enter(ActivityState::Terminated { termination });
     }
 
+    /// Record the completion the Activity will enter once its owned work has settled.
+    pub fn enter_completing(
+        &mut self,
+        output: Value,
+        continuation: Continuation,
+        assigned: Option<Map<String, Value>>,
+    ) {
+        self.enter(ActivityState::Completing {
+            output,
+            continuation,
+            assigned,
+        });
+    }
+
     /// Record that the state produced `output`, assigned `assigned`, and what the frame does next.
     pub fn enter_completed(
         &mut self,
@@ -173,6 +237,7 @@ impl Activity {
     fn enter(&mut self, state: ActivityState) {
         self.status.state = state;
         self.status.wait_until = None;
+        self.status.runtime = None;
     }
 }
 
@@ -225,6 +290,7 @@ mod tests {
             status: ActivityStatus {
                 state: ActivityState::Running,
                 wait_until: None,
+                runtime: None,
             },
         }
     }
@@ -240,6 +306,7 @@ mod tests {
                 assigned: None,
             },
             wait_until: None,
+            runtime: None,
         };
 
         let encoded = serde_json::to_value(&status).expect("the status encodes");
@@ -266,6 +333,7 @@ mod tests {
                 assigned: None,
             },
             wait_until: None,
+            runtime: None,
         };
         let encoded = serde_json::to_value(&ended).expect("the status encodes");
         assert_eq!(encoded["state"]["continuation"], json!({"end": "succeed"}));
@@ -289,6 +357,7 @@ mod tests {
                 assigned: None,
             },
             wait_until: None,
+            runtime: None,
         };
 
         let encoded = serde_json::to_value(&status).expect("the status encodes");
@@ -373,6 +442,7 @@ mod tests {
         let status = ActivityStatus {
             state: ActivityState::Running,
             wait_until: Some(1_700_000_000),
+            runtime: None,
         };
 
         let encoded = serde_json::to_value(&status).expect("the status encodes");
@@ -402,6 +472,123 @@ mod tests {
         );
 
         assert_eq!(activity.status.wait_until, None);
+    }
+
+    /// A Map runtime travels as a tagged variant, so replay restores its plan and progress instead of a
+    /// generic field shared by every state.
+    #[test]
+    fn a_map_runtime_round_trips_as_a_tagged_variant() {
+        let mut activity = running_activity();
+        activity.status.runtime = Some(ActivityRuntime::Map(MapActivityRuntime {
+            plan: MapActivityPlan {
+                selected_items: vec![json!({"sku": "A"})],
+                max_concurrency: Some(2),
+                tolerated_failures: 1,
+            },
+            progress: MapActivityProgress {
+                started: 1,
+                succeeded: 0,
+                failed: 0,
+            },
+        }));
+
+        let encoded = serde_json::to_value(&activity.status).expect("the status encodes");
+        assert_eq!(
+            encoded["runtime"],
+            json!({
+                "kind": "map",
+                "plan": {
+                    "selected_items": [{"sku": "A"}],
+                    "max_concurrency": 2,
+                    "tolerated_failures": 1
+                },
+                "progress": {"started": 1, "succeeded": 0, "failed": 0}
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<ActivityStatus>(encoded).expect("the status decodes"),
+            activity.status
+        );
+    }
+
+    /// Activity rows written before state-specific runtime data existed decode with no runtime.
+    #[test]
+    fn a_status_without_runtime_reads_as_none() {
+        let status: ActivityStatus = serde_json::from_value(json!({
+            "state": {"state": "running"}
+        }))
+        .expect("a row without runtime reads");
+
+        assert_eq!(status.runtime, None);
+    }
+
+    /// Leaving Running drops state-specific runtime data with the deadline, so stopping or terminal rows do
+    /// not carry a stale iteration plan.
+    #[test]
+    fn leaving_running_clears_the_runtime() {
+        let mut activity = running_activity();
+        activity.status.runtime = Some(ActivityRuntime::Map(MapActivityRuntime {
+            plan: MapActivityPlan {
+                selected_items: vec![json!("a")],
+                max_concurrency: None,
+                tolerated_failures: 0,
+            },
+            progress: MapActivityProgress {
+                started: 1,
+                succeeded: 0,
+                failed: 0,
+            },
+        }));
+
+        activity.enter_completed(json!([]), Continuation::End(Ending::Succeed), None);
+
+        assert_eq!(activity.status.runtime, None);
+    }
+
+    /// An older plan without tolerated failures reads as failing on the first failed item.
+    #[test]
+    fn a_plan_without_tolerated_failures_reads_as_zero() {
+        let plan: MapActivityPlan = serde_json::from_value(json!({
+            "selected_items": ["a"],
+            "max_concurrency": 1
+        }))
+        .expect("an older plan reads");
+
+        assert_eq!(plan.tolerated_failures, 0);
+    }
+
+    /// Completing keeps the decided failure until cleanup finishes, and leaving Running clears runtime data.
+    #[test]
+    fn completing_keeps_the_failure_and_clears_runtime() {
+        let mut activity = running_activity();
+        activity.status.runtime = Some(ActivityRuntime::Map(MapActivityRuntime {
+            plan: MapActivityPlan {
+                selected_items: vec![json!("a")],
+                max_concurrency: None,
+                tolerated_failures: 0,
+            },
+            progress: MapActivityProgress {
+                started: 1,
+                succeeded: 0,
+                failed: 1,
+            },
+        }));
+        let continuation = Continuation::End(Ending::Fail {
+            error: Some("Boom".to_string()),
+            cause: Some("a failed".to_string()),
+        });
+
+        activity.enter_completing(Value::Null, continuation.clone(), None);
+
+        assert_eq!(
+            activity.status.state,
+            ActivityState::Completing {
+                output: Value::Null,
+                continuation,
+                assigned: None,
+            }
+        );
+        assert_eq!(activity.status.runtime, None);
     }
 
     /// A failing ending carries only the error: whatever the state had recorded cannot survive into another

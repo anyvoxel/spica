@@ -3,7 +3,7 @@
 
 use std::fmt::Display;
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use spica_asl::AssignObject;
 use spica_jsonata::EvaluationContext;
 use spica_protocol::Activity;
@@ -24,6 +24,7 @@ impl Evaluator {
             input: &activity.spec.input,
             variables: &activity.spec.variables,
             result,
+            context: None,
         }
     }
 
@@ -44,6 +45,34 @@ impl Evaluator {
         value: &Value,
     ) -> Result<Value, String> {
         self.evaluate_with(self.context(activity, None), description, value)
+    }
+
+    pub(crate) fn evaluate_item_selector(
+        &self,
+        activity: &Activity,
+        index: u64,
+        item: &Value,
+        selector: &Value,
+        description: impl Display,
+    ) -> Result<Value, String> {
+        let context = json!({
+            "Map": {
+                "Item": {
+                    "Index": index,
+                    "Value": item,
+                }
+            }
+        });
+        self.evaluate_with(
+            EvaluationContext {
+                input: &activity.spec.input,
+                variables: &activity.spec.variables,
+                result: None,
+                context: Some(&context),
+            },
+            description,
+            selector,
+        )
     }
 
     pub(crate) fn evaluate_output(

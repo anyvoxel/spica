@@ -27,11 +27,11 @@ pub use catch::Catcher;
 pub use choice::{ChoiceCondition, ChoiceRule, ChoiceState};
 pub use compiled::{
     CompileError, CompiledCatcher, CompiledChoiceCondition, CompiledChoiceRule,
-    CompiledChoiceState, CompiledFailState, CompiledMapState, CompiledParallelState,
-    CompiledPassState, CompiledRetrier, CompiledState, CompiledStateMachine, CompiledSucceedState,
-    CompiledTaskHeartbeatSeconds, CompiledTaskState, CompiledTaskTimeoutSeconds,
-    CompiledTransition, CompiledWaitDelay, CompiledWaitSeconds, CompiledWaitState,
-    CompiledWaitTimestamp, MAX_TASK_SECONDS, MAX_WAIT_SECONDS,
+    CompiledChoiceState, CompiledFailState, CompiledMapMaxConcurrency, CompiledMapState,
+    CompiledParallelState, CompiledPassState, CompiledRetrier, CompiledState, CompiledStateMachine,
+    CompiledSucceedState, CompiledTaskHeartbeatSeconds, CompiledTaskState,
+    CompiledTaskTimeoutSeconds, CompiledTransition, CompiledWaitDelay, CompiledWaitSeconds,
+    CompiledWaitState, CompiledWaitTimestamp, MAX_TASK_SECONDS, MAX_WAIT_SECONDS,
 };
 pub use fail::FailState;
 pub use map::{

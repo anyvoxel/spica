@@ -18,7 +18,8 @@ pub mod stop;
 pub mod types;
 
 pub use self::activity::{
-    Activity, ActivityKind, ActivitySpec, ActivityState, ActivityStatus, Continuation, Ending,
+    Activity, ActivityKind, ActivityRuntime, ActivitySpec, ActivityState, ActivityStatus,
+    Continuation, Ending, MapActivityPlan, MapActivityProgress, MapActivityRuntime,
 };
 pub use self::error::ExecutionError;
 pub use self::execution::{
