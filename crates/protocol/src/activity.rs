@@ -75,11 +75,24 @@ pub enum ActivityRuntime {
     Map(MapActivityRuntime),
 }
 
-/// What a running Map needs across looks: the iteration plan fixed at entry and its item progress.
+/// What a running Map needs across looks: its iteration plan, progress, and retry state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MapActivityRuntime {
-    pub plan: MapActivityPlan,
+    /// The evaluated plan, or `None` until plan evaluation succeeds for this Activity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<MapActivityPlan>,
+    /// The counters for the attempt recorded in `progress.attempt`.
     pub progress: MapActivityProgress,
+    /// The Map attempt being prepared or executed; item frames of earlier attempts have smaller values.
+    #[serde(default)]
+    pub attempt: u32,
+    /// How many retries each `Retry` entry on the state has already used, indexed by entry position.
+    #[serde(default)]
+    pub retrier_attempts: Vec<u32>,
+    /// While set, the last attempt failed and old item frames are being cleaned up; the next attempt may
+    /// start once they are terminal and this Unix second has arrived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_attempt_at: Option<i64>,
 }
 
 /// The Map iteration plan, evaluated once before any item frame opens.
@@ -96,9 +109,12 @@ pub struct MapActivityPlan {
     pub tolerated_failures: u64,
 }
 
-/// How far a Map's planned items have progressed, kept as a durable snapshot of its item frames.
+/// How far one Map attempt has progressed, kept as a durable snapshot of its item frames.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MapActivityProgress {
+    /// The attempt these counters belong to.
+    #[serde(default)]
+    pub attempt: u32,
     pub started: u64,
     pub succeeded: u64,
     pub failed: u64,
@@ -480,16 +496,20 @@ mod tests {
     fn a_map_runtime_round_trips_as_a_tagged_variant() {
         let mut activity = running_activity();
         activity.status.runtime = Some(ActivityRuntime::Map(MapActivityRuntime {
-            plan: MapActivityPlan {
+            plan: Some(MapActivityPlan {
                 selected_items: vec![json!({"sku": "A"})],
                 max_concurrency: Some(2),
                 tolerated_failures: 1,
-            },
+            }),
             progress: MapActivityProgress {
+                attempt: 1,
                 started: 1,
                 succeeded: 0,
                 failed: 0,
             },
+            attempt: 1,
+            retrier_attempts: vec![2],
+            next_attempt_at: Some(1_700_000_100),
         }));
 
         let encoded = serde_json::to_value(&activity.status).expect("the status encodes");
@@ -502,13 +522,99 @@ mod tests {
                     "max_concurrency": 2,
                     "tolerated_failures": 1
                 },
-                "progress": {"started": 1, "succeeded": 0, "failed": 0}
+                "progress": {"attempt": 1, "started": 1, "succeeded": 0, "failed": 0},
+                "attempt": 1,
+                "retrier_attempts": [2],
+                "next_attempt_at": 1_700_000_100i64
             })
         );
         assert_eq!(
             serde_json::from_value::<ActivityStatus>(encoded).expect("the status decodes"),
             activity.status
         );
+    }
+
+    /// Map runtime rows written before retry state existed read as the initial attempt with no history.
+    #[test]
+    fn a_map_runtime_without_retry_state_reads_its_defaults() {
+        let runtime: ActivityRuntime = serde_json::from_value(json!({
+            "kind": "map",
+            "plan": {
+                "selected_items": ["a"],
+                "max_concurrency": 1,
+                "tolerated_failures": 0
+            },
+            "progress": {"started": 1, "succeeded": 0, "failed": 0}
+        }))
+        .expect("an older runtime reads");
+
+        assert_eq!(
+            runtime,
+            ActivityRuntime::Map(MapActivityRuntime {
+                plan: Some(MapActivityPlan {
+                    selected_items: vec![json!("a")],
+                    max_concurrency: Some(1),
+                    tolerated_failures: 0,
+                }),
+                progress: MapActivityProgress {
+                    attempt: 0,
+                    started: 1,
+                    succeeded: 0,
+                    failed: 0,
+                },
+                attempt: 0,
+                retrier_attempts: Vec::new(),
+                next_attempt_at: None,
+            })
+        );
+    }
+
+    /// A Map runtime waiting on a retry for a plan that never evaluated reads without a plan.
+    #[test]
+    fn a_map_runtime_without_a_plan_reads_none() {
+        for encoded in [
+            json!({
+                "kind": "map",
+                "progress": {"started": 0, "succeeded": 0, "failed": 0},
+                "attempt": 1,
+                "retrier_attempts": [1],
+                "next_attempt_at": 1_700_000_100i64
+            }),
+            json!({
+                "kind": "map",
+                "plan": null,
+                "progress": {"started": 0, "succeeded": 0, "failed": 0},
+                "attempt": 1,
+                "retrier_attempts": [1],
+                "next_attempt_at": 1_700_000_100i64
+            }),
+        ] {
+            let runtime: ActivityRuntime =
+                serde_json::from_value(encoded).expect("an unplanned runtime reads");
+
+            assert_eq!(
+                runtime,
+                ActivityRuntime::Map(MapActivityRuntime {
+                    plan: None,
+                    progress: MapActivityProgress {
+                        attempt: 0,
+                        started: 0,
+                        succeeded: 0,
+                        failed: 0,
+                    },
+                    attempt: 1,
+                    retrier_attempts: vec![1],
+                    next_attempt_at: Some(1_700_000_100),
+                }),
+                "a missing or null plan reads as unplanned"
+            );
+            let encoded = serde_json::to_value(&runtime).expect("the runtime encodes");
+            assert_eq!(
+                serde_json::from_value::<ActivityRuntime>(encoded)
+                    .expect("the encoded runtime decodes"),
+                runtime
+            );
+        }
     }
 
     /// Activity rows written before state-specific runtime data existed decode with no runtime.
@@ -528,16 +634,20 @@ mod tests {
     fn leaving_running_clears_the_runtime() {
         let mut activity = running_activity();
         activity.status.runtime = Some(ActivityRuntime::Map(MapActivityRuntime {
-            plan: MapActivityPlan {
+            plan: Some(MapActivityPlan {
                 selected_items: vec![json!("a")],
                 max_concurrency: None,
                 tolerated_failures: 0,
-            },
+            }),
             progress: MapActivityProgress {
+                attempt: 0,
                 started: 1,
                 succeeded: 0,
                 failed: 0,
             },
+            attempt: 0,
+            retrier_attempts: Vec::new(),
+            next_attempt_at: None,
         }));
 
         activity.enter_completed(json!([]), Continuation::End(Ending::Succeed), None);
@@ -562,16 +672,20 @@ mod tests {
     fn completing_keeps_the_failure_and_clears_runtime() {
         let mut activity = running_activity();
         activity.status.runtime = Some(ActivityRuntime::Map(MapActivityRuntime {
-            plan: MapActivityPlan {
+            plan: Some(MapActivityPlan {
                 selected_items: vec![json!("a")],
                 max_concurrency: None,
                 tolerated_failures: 0,
-            },
+            }),
             progress: MapActivityProgress {
+                attempt: 0,
                 started: 1,
                 succeeded: 0,
                 failed: 1,
             },
+            attempt: 0,
+            retrier_attempts: Vec::new(),
+            next_attempt_at: None,
         }));
         let continuation = Continuation::End(Ending::Fail {
             error: Some("Boom".to_string()),

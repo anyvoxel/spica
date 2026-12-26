@@ -344,6 +344,7 @@ impl ParallelStateReconciler<'_> {
                     variables: activity.spec.variables.clone(),
                     index: Some(index as u64),
                     start_at: Some(start_at.clone()),
+                    attempt: 0,
                     stop: None,
                 },
                 status: FiberStatus {

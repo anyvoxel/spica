@@ -24,6 +24,21 @@ impl Evaluator {
             input: &activity.spec.input,
             variables: &activity.spec.variables,
             result,
+            error_output: None,
+            context: None,
+        }
+    }
+
+    fn error_context<'a>(
+        &self,
+        activity: &'a Activity,
+        error_output: &'a Value,
+    ) -> EvaluationContext<'a> {
+        EvaluationContext {
+            input: &activity.spec.input,
+            variables: &activity.spec.variables,
+            result: None,
+            error_output: Some(error_output),
             context: None,
         }
     }
@@ -68,6 +83,7 @@ impl Evaluator {
                 input: &activity.spec.input,
                 variables: &activity.spec.variables,
                 result: None,
+                error_output: None,
                 context: Some(&context),
             },
             description,
@@ -116,6 +132,33 @@ impl Evaluator {
         owner: impl Display,
     ) -> Result<Option<Map<String, Value>>, String> {
         self.evaluate_assign_in(self.context(activity, Some(result)), assign, owner)
+    }
+
+    pub(crate) fn evaluate_catcher_output(
+        &self,
+        activity: &Activity,
+        error_output: &Value,
+        output: &Option<Value>,
+        description: impl Display,
+    ) -> Result<Value, String> {
+        match output {
+            Some(value) => self.evaluate_with(
+                self.error_context(activity, error_output),
+                description,
+                value,
+            ),
+            None => Ok(error_output.clone()),
+        }
+    }
+
+    pub(crate) fn evaluate_catcher_assign(
+        &self,
+        activity: &Activity,
+        error_output: &Value,
+        assign: &Option<AssignObject>,
+        owner: impl Display,
+    ) -> Result<Option<Map<String, Value>>, String> {
+        self.evaluate_assign_in(self.error_context(activity, error_output), assign, owner)
     }
 
     fn evaluate_output_in(

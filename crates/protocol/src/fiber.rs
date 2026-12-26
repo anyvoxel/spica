@@ -103,6 +103,10 @@ pub struct FiberSpec {
     /// leaves this unset and starts at the compiled machine's `start_at`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_at: Option<StatePath>,
+    /// The owning state's attempt this frame belongs to. Frames from earlier attempts stay terminal and
+    /// are excluded from the current attempt's results.
+    #[serde(default)]
+    pub attempt: u32,
     /// The stop this frame is under: the owning run or frame asked for it, or a look of the frame itself
     /// decided to terminate. An owner's request overwrites a self-issued cause; the frame's own reconcile
     /// carries it out.
@@ -118,6 +122,7 @@ impl FiberSpec {
             variables: Map::new(),
             index: None,
             start_at: None,
+            attempt: 0,
             stop: None,
         }
     }
@@ -177,7 +182,28 @@ mod tests {
 
         assert_eq!(spec.execution.into_raw().kind, ObjectKind::Execution);
         assert!(spec.variables.is_empty());
+        assert_eq!(spec.attempt, 0);
         assert!(spec.stop.is_none());
+    }
+
+    /// Fiber rows written before attempt tracking existed read as belonging to the initial attempt.
+    #[test]
+    fn a_fiber_spec_without_attempt_reads_as_zero() {
+        let execution = ObjectRef::<ExecutionKind>::new(
+            ObjectName::new("run-1").expect("the fixture name is valid"),
+            ObjectUid::from(1u128),
+        );
+        let mut encoded =
+            serde_json::to_value(FiberSpec::root(execution)).expect("the spec encodes");
+        encoded
+            .as_object_mut()
+            .expect("the spec is an object")
+            .remove("attempt");
+
+        let spec: FiberSpec =
+            serde_json::from_value(encoded).expect("a spec without attempt reads");
+
+        assert_eq!(spec.attempt, 0);
     }
 
     /// The frame's scope is its creation variables overlaid with the values its states updated: a later
