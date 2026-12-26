@@ -14,9 +14,9 @@ use tempfile::TempDir;
 use spica_logstream::LogStream;
 use spica_logstream_rocksdb::RocksDbLogStream;
 use spica_protocol::{
-    ActivityKind, Batch, Event, Flow, FlowKind, FlowSpec, FlowStatus, Job, JobKind, JobSpec,
-    JobState, JobStatus, NoOwner, ObjectKey, ObjectKind, ObjectMeta, ObjectName, ObjectRef,
-    ObjectUid,
+    ActivityKind, Batch, Event, ExecutionKind, Flow, FlowKind, FlowSpec, FlowStatus, Job, JobKind,
+    JobSpec, JobState, JobStatus, NoOwner, ObjectKey, ObjectKind, ObjectMeta, ObjectName,
+    ObjectRef, ObjectUid,
 };
 use spica_storage::Storage;
 use spica_storage_rocksdb::RocksDbStorage;
@@ -213,6 +213,7 @@ pub(crate) fn handed_out(runnable_tasks: &Receiver<RunnableTask>) -> Option<Obje
 pub(crate) fn generated_job(sequence: u64) -> Job {
     let base = ObjectName::new("run-1").expect("the fixture name is valid");
     let name = ObjectName::generated_sequence(base.base(), sequence);
+    let execution = ObjectRef::<ExecutionKind>::new(base.clone(), ObjectUid::from(1u128));
     let activity = ObjectRef::<ActivityKind>::new(
         ObjectName::generated_sequence(base.base(), sequence.saturating_sub(1)),
         ObjectUid::from(8u128),
@@ -222,6 +223,7 @@ pub(crate) fn generated_job(sequence: u64) -> Job {
         spec: JobSpec {
             resource: "pool".to_string(),
             arguments: json!({}),
+            execution,
             stop: None,
         },
         status: JobStatus {

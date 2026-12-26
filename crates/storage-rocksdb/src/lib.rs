@@ -571,6 +571,13 @@ mod tests {
         }
     }
 
+    fn run_execution(uid: u64) -> ObjectRef<ExecutionKind> {
+        ObjectRef::<ExecutionKind>::new(
+            ObjectName::new("run-1").expect("the fixture name is valid"),
+            ObjectUid::from(u128::from(uid)),
+        )
+    }
+
     fn activity(owner: &ObjectRef<FiberKind>, name: &str, uid: u64) -> Activity {
         Activity {
             meta: ObjectMeta::<ActivityKind>::new(
@@ -587,6 +594,7 @@ mod tests {
                     transition: CompiledTransition::End,
                 })),
                 input: json!({}),
+                execution: run_execution(1),
                 variables: Default::default(),
                 stop: None,
             },
@@ -598,10 +606,6 @@ mod tests {
     }
 
     fn fiber(owner: &FiberOwner, name: &str, uid: u64) -> Fiber {
-        let execution = ObjectRef::<ExecutionKind>::new(
-            ObjectName::new("run-1").expect("the fixture name is valid"),
-            ObjectUid::from(1u128),
-        );
         Fiber {
             meta: ObjectMeta::<FiberKind>::new(
                 ObjectName::new(name).expect("the fixture name is valid"),
@@ -609,7 +613,7 @@ mod tests {
                 100,
                 owner.clone(),
             ),
-            spec: FiberSpec::root(execution),
+            spec: FiberSpec::root(run_execution(1)),
             status: FiberStatus {
                 state: ExecutionState::Running,
                 current_activity: None,
@@ -628,6 +632,7 @@ mod tests {
             spec: JobSpec {
                 resource: "pool".to_string(),
                 arguments: json!({}),
+                execution: run_execution(1),
                 stop: None,
             },
             status: JobStatus {
@@ -649,6 +654,7 @@ mod tests {
             spec: JobSpec {
                 resource: "pool".to_string(),
                 arguments: json!({}),
+                execution: run_execution(1),
                 stop: None,
             },
             status: JobStatus {
@@ -825,6 +831,105 @@ mod tests {
                 .expect("the read succeeds"),
             vec![first, second, staged],
             "a staged row of the owner is visible to the filtered list"
+        );
+    }
+
+    /// Listing Jobs by execution returns only that Execution incarnation's rows, in address order.
+    #[tokio::test]
+    async fn jobs_can_be_listed_by_execution() {
+        let dir = tempfile::tempdir().expect("a temporary directory is available");
+        let storage = RocksDbStorage::open(dir.path()).expect("the projection opens");
+        let owner = ObjectRef::<ActivityKind>::new(
+            ObjectName::new("activity-1").expect("the fixture name is valid"),
+            ObjectUid::from(1u128),
+        );
+        let execution = run_execution(1);
+        let recreated = run_execution(2);
+        let first = job_owned_by(&owner, 1);
+        let mut foreign = job_owned_by(&owner, 2);
+        foreign.spec.execution = recreated;
+        let second = job_owned_by(&owner, 3);
+        let mut transaction = storage.begin_write().expect("the transaction opens");
+        transaction
+            .put_job(second.clone())
+            .expect("the stage succeeds");
+        transaction
+            .put_job(foreign.clone())
+            .expect("the stage succeeds");
+        transaction
+            .put_job(first.clone())
+            .expect("the stage succeeds");
+        transaction.commit(1, 0).await.expect("the commit succeeds");
+
+        assert_eq!(
+            storage
+                .list_jobs(JobFilter::in_execution(execution.clone()))
+                .await
+                .expect("the read succeeds"),
+            vec![first.clone(), second.clone()]
+        );
+
+        let staged = job_owned_by(&owner, 4);
+        let mut transaction = storage.begin_write().expect("the transaction opens");
+        transaction
+            .put_job(staged.clone())
+            .expect("the stage succeeds");
+        assert_eq!(
+            transaction
+                .list_jobs(JobFilter::in_execution(execution))
+                .await
+                .expect("the read succeeds"),
+            vec![first, second, staged],
+            "a staged row of the execution is visible to the filtered list"
+        );
+    }
+
+    /// Listing Activities by execution returns only that Execution incarnation's rows, in address order.
+    #[tokio::test]
+    async fn activities_can_be_listed_by_execution() {
+        let dir = tempfile::tempdir().expect("a temporary directory is available");
+        let storage = RocksDbStorage::open(dir.path()).expect("the projection opens");
+        let run = ObjectName::new("run-1").expect("the fixture name is valid");
+        let owner = ObjectRef::<FiberKind>::new(run.clone(), ObjectUid::from(1u128));
+        let recreated_fiber = ObjectRef::<FiberKind>::new(run, ObjectUid::from(2u128));
+        let execution = run_execution(1);
+        let recreated = run_execution(2);
+        let first = activity(&owner, "activity-1", 1);
+        let mut foreign = activity(&recreated_fiber, "activity-2", 2);
+        foreign.spec.execution = recreated;
+        let second = activity(&owner, "activity-3", 3);
+        let mut transaction = storage.begin_write().expect("the transaction opens");
+        transaction
+            .put_activity(second.clone())
+            .expect("the stage succeeds");
+        transaction
+            .put_activity(foreign.clone())
+            .expect("the stage succeeds");
+        transaction
+            .put_activity(first.clone())
+            .expect("the stage succeeds");
+        transaction.commit(1, 0).await.expect("the commit succeeds");
+
+        assert_eq!(
+            storage
+                .list_activities(ActivityFilter::in_execution(execution.clone()))
+                .await
+                .expect("the read succeeds"),
+            vec![first.clone(), second.clone()]
+        );
+
+        let staged = activity(&owner, "activity-4", 4);
+        let mut transaction = storage.begin_write().expect("the transaction opens");
+        transaction
+            .put_activity(staged.clone())
+            .expect("the stage succeeds");
+        assert_eq!(
+            transaction
+                .list_activities(ActivityFilter::in_execution(execution))
+                .await
+                .expect("the read succeeds"),
+            vec![first, second, staged],
+            "a staged row of the execution is visible to the filtered list"
         );
     }
 

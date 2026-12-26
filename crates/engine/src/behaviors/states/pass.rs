@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use spica_asl::CompiledPassState;
-use spica_protocol::{Activity, Fiber};
+use spica_protocol::Activity;
 use tracing::debug;
 
 use crate::error::ExecutionError;
@@ -20,7 +20,6 @@ impl StateReconciler for PassStateReconciler<'_> {
         &self,
         ctx: &mut ReconcileCtx<'_>,
         mut activity: Activity,
-        _fiber: &Fiber,
     ) -> Result<(), ExecutionError> {
         let pass = self.state;
         let continuation = to_continuation(&pass.transition);

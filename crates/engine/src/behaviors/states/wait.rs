@@ -4,7 +4,7 @@ use spica_asl::{
     CompiledWaitDelay, CompiledWaitSeconds, CompiledWaitState, CompiledWaitTimestamp,
     MAX_WAIT_SECONDS,
 };
-use spica_protocol::{Activity, ActivityState, Fiber};
+use spica_protocol::{Activity, ActivityState};
 use tracing::debug;
 
 use crate::error::ExecutionError;
@@ -40,7 +40,6 @@ impl StateReconciler for WaitStateReconciler<'_> {
         &self,
         ctx: &mut ReconcileCtx<'_>,
         mut activity: Activity,
-        _fiber: &Fiber,
     ) -> Result<(), ExecutionError> {
         let wait = self.state;
         let continuation = to_continuation(&wait.transition);
@@ -49,7 +48,7 @@ impl StateReconciler for WaitStateReconciler<'_> {
         }
         let now = ctx.now();
         let Some(until) = activity.status.wait_until else {
-            let until = match Self::resolve_wait_until(ctx.evaluator(), &activity, wait, now) {
+            let until = match self.resolve_wait_until(ctx.evaluator(), &activity, now) {
                 Ok(until) => until,
                 Err(error) => {
                     let (code, cause) = error.into_error();
@@ -111,13 +110,13 @@ impl StateReconciler for WaitStateReconciler<'_> {
 
 impl WaitStateReconciler<'_> {
     fn resolve_wait_until(
+        &self,
         evaluator: &Evaluator,
         activity: &Activity,
-        wait: &CompiledWaitState,
         now: i64,
     ) -> Result<i64, WaitUntilError> {
         let state = activity.spec.state.state_name();
-        match &wait.delay {
+        match &self.state.delay {
             CompiledWaitDelay::Seconds(CompiledWaitSeconds::Literal(seconds)) => {
                 now.checked_add(*seconds).ok_or_else(|| {
                     WaitUntilError::Runtime(format!(

@@ -265,36 +265,38 @@ impl Engine {
             .await
     }
 
-    /// Every Activity of one Execution, in address order.
+    /// Every Activity of one Execution, in address order. A name that names no run reads as empty.
     pub async fn list_activities(&self, execution: &str) -> Result<Vec<Activity>, ExecutionError> {
-        let Ok(execution) = PlainName::new(execution) else {
+        let Ok(name) = ObjectName::new(execution) else {
             return Ok(Vec::new());
         };
-        let activities = self
+        let Some(execution) = self
             .storage
-            .list_activities(ActivityFilter::all())
+            .get_execution(&ObjectKey::new(ObjectKind::Execution, name))
             .await?
-            .into_iter()
-            .filter(|activity| {
-                activity.meta.name.is_generated() && activity.meta.name.base() == &execution
-            })
-            .collect();
-        Ok(activities)
+        else {
+            return Ok(Vec::new());
+        };
+        self.storage
+            .list_activities(ActivityFilter::in_execution(execution.meta.reference()))
+            .await
     }
 
-    /// Every Job of one Execution, in address order.
+    /// Every Job of one Execution, in address order. A name that names no run reads as empty.
     pub async fn list_jobs(&self, execution: &str) -> Result<Vec<Job>, ExecutionError> {
-        let Ok(execution) = PlainName::new(execution) else {
+        let Ok(name) = ObjectName::new(execution) else {
             return Ok(Vec::new());
         };
-        let jobs = self
+        let Some(execution) = self
             .storage
-            .list_jobs(JobFilter::all())
+            .get_execution(&ObjectKey::new(ObjectKind::Execution, name))
             .await?
-            .into_iter()
-            .filter(|job| job.meta.name.is_generated() && job.meta.name.base() == &execution)
-            .collect();
-        Ok(jobs)
+        else {
+            return Ok(Vec::new());
+        };
+        self.storage
+            .list_jobs(JobFilter::in_execution(execution.meta.reference()))
+            .await
     }
 
     /// Read a Job's current row. A Job's name is derived rather than caller-chosen, so the row's own key is

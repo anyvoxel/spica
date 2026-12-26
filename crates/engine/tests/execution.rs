@@ -264,6 +264,33 @@ async fn a_created_execution_names_the_version_it_runs() {
 
     let executions = engine.list_executions().await.expect("the read succeeds");
     assert_eq!(executions, [completed]);
+
+    let activities = engine
+        .list_activities("run-1")
+        .await
+        .expect("the read succeeds");
+    assert_eq!(activities.len(), 1, "the run has one step");
+    assert_eq!(
+        activities[0].spec.execution,
+        created.meta.reference(),
+        "the step carries the run it belongs to"
+    );
+    assert!(
+        engine
+            .list_activities("ghost")
+            .await
+            .expect("the read succeeds")
+            .is_empty(),
+        "a name that names no run lists no step"
+    );
+    assert!(
+        engine
+            .list_activities("Not A Label")
+            .await
+            .expect("the read succeeds")
+            .is_empty(),
+        "a name that is no label lists no step"
+    );
 }
 
 /// An explicit version is the one pinned even after the flow moves on: a caller re-running history asks
@@ -733,7 +760,7 @@ async fn a_task_state_runs_through_a_job() {
         .await
         .expect("the request is accepted");
     flow_once_at(&engine, "orders", 1).await;
-    engine
+    let created = engine
         .create_execution("run-1", "orders", None, Some(json!({"order": "a"})))
         .await
         .expect("the request is accepted");
@@ -744,6 +771,11 @@ async fn a_task_state_runs_through_a_job() {
     .await;
     assert_eq!(job.spec.resource, "take-orders");
     assert_eq!(job.spec.arguments, json!({"order": "a"}));
+    assert_eq!(
+        job.spec.execution,
+        created.meta.reference(),
+        "the job carries the run its step belongs to"
+    );
 
     let claimed = engine
         .claim_job(job.meta.key(), "workers-a", 30)
@@ -1687,6 +1719,20 @@ async fn a_deleted_execution_name_can_be_reused() {
     assert_ne!(
         recreated.meta.uid, created.meta.uid,
         "the recreated run is a new incarnation"
+    );
+    execution_until(&engine, "run-1", |execution| {
+        matches!(execution.status.state, ExecutionState::Completed(_))
+    })
+    .await;
+    let activities = engine
+        .list_activities("run-1")
+        .await
+        .expect("the read succeeds");
+    assert_eq!(activities.len(), 1, "the recreated run has one step");
+    assert_eq!(
+        activities[0].spec.execution,
+        recreated.meta.reference(),
+        "the step lists under the recreated run, not the deleted one"
     );
 }
 

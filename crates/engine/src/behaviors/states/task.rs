@@ -2,8 +2,8 @@ use async_trait::async_trait;
 use serde_json::Value;
 use spica_asl::{CompiledTaskState, CompiledTaskTimeoutSeconds, MAX_TASK_SECONDS};
 use spica_protocol::{
-    Activity, ActivityState, Continuation, Fiber, Job, JobKind, JobSpec, JobState, JobStatus,
-    ObjectMeta, ObjectName, StopCause, Termination, TerminationCode,
+    Activity, ActivityState, Continuation, Job, JobKind, JobSpec, JobState, JobStatus, ObjectMeta,
+    ObjectName, StopCause, Termination, TerminationCode,
 };
 use spica_storage::JobFilter;
 use tracing::{debug, error, info, warn};
@@ -43,10 +43,8 @@ impl StateReconciler for TaskStateReconciler<'_> {
         &self,
         ctx: &mut ReconcileCtx<'_>,
         activity: Activity,
-        fiber: &Fiber,
     ) -> Result<(), ExecutionError> {
         let task = self.state;
-        let execution = fiber.spec.execution.name();
         let continuation = to_continuation(&task.transition);
         // A step under a stop settled before reaching here, and running the state would overwrite that.
         if activity.status.state != ActivityState::Running {
@@ -65,9 +63,9 @@ impl StateReconciler for TaskStateReconciler<'_> {
             return Ok(());
         }
         let Some(job) = jobs.pop() else {
-            return Self::start_job(ctx, activity, task, execution).await;
+            return self.start_job(ctx, activity).await;
         };
-        Self::sync_job_status(ctx, activity, task, job, continuation).await
+        self.sync_job_status(ctx, activity, job, continuation).await
     }
 
     /// A marked Task marks the job it created and stays until the job has removed itself.
@@ -167,11 +165,11 @@ impl TaskStateReconciler<'_> {
     /// Freeze the state's request into a Job and let a worker find it. The step records its timeout beside
     /// the job, so a job a worker never claims still ends the step.
     async fn start_job(
+        &self,
         ctx: &mut ReconcileCtx<'_>,
         mut activity: Activity,
-        task: &CompiledTaskState,
-        execution: &ObjectName,
     ) -> Result<(), ExecutionError> {
+        let task = self.state;
         let arguments = match &task.arguments {
             Some(arguments) => match ctx.evaluator().evaluate_field(
                 &activity,
@@ -194,7 +192,7 @@ impl TaskStateReconciler<'_> {
         };
         // TODO: revisit whether the Task timeout deadline belongs on the Activity or on the Job together
         // with the per-attempt heartbeat deadline.
-        let deadline = match Self::resolve_deadline(ctx.evaluator(), &activity, task, ctx.now()) {
+        let deadline = match self.resolve_deadline(ctx.evaluator(), &activity, ctx.now()) {
             Ok(deadline) => deadline,
             Err(error) => {
                 let (code, cause) = error.into_error();
@@ -211,7 +209,10 @@ impl TaskStateReconciler<'_> {
         // nothing extends it from the state's heartbeat interval.
         let job = Job {
             meta: ObjectMeta::<JobKind>::new(
-                ObjectName::generated_sequence(execution.base(), ctx.next_sequence()),
+                ObjectName::generated_sequence(
+                    activity.spec.execution.name().base(),
+                    ctx.next_sequence(),
+                ),
                 uid,
                 now,
                 activity.meta.reference(),
@@ -219,6 +220,7 @@ impl TaskStateReconciler<'_> {
             spec: JobSpec {
                 resource: task.resource.clone(),
                 arguments,
+                execution: activity.spec.execution.clone(),
                 stop: None,
             },
             status: JobStatus {
@@ -242,9 +244,9 @@ impl TaskStateReconciler<'_> {
     /// Read the job's outcome and act on it. A job still waiting or running keeps the step waiting, unless
     /// the step's deadline has passed; a settled one ends the step.
     async fn sync_job_status(
+        &self,
         ctx: &mut ReconcileCtx<'_>,
         activity: Activity,
-        task: &CompiledTaskState,
         job: Job,
         continuation: Continuation,
     ) -> Result<(), ExecutionError> {
@@ -266,7 +268,8 @@ impl TaskStateReconciler<'_> {
                 Self::fail_on_timeout(ctx, activity, job, deadline).await
             }
             JobState::Completed { output } => {
-                Self::complete_with_result(ctx, activity, task, output, continuation).await
+                self.complete_with_result(ctx, activity, output, continuation)
+                    .await
             }
             JobState::Failed { error, cause } => {
                 // TODO: Retry and Catch are not implemented; a failed job ends its step as a failure.
@@ -325,12 +328,13 @@ impl TaskStateReconciler<'_> {
     /// The state's data boundary: `Output` and `Assign` read the job's result as `$states.result`, and a
     /// state without an `Output` hands the result on.
     async fn complete_with_result(
+        &self,
         ctx: &mut ReconcileCtx<'_>,
         mut activity: Activity,
-        task: &CompiledTaskState,
         result: &Value,
         continuation: Continuation,
     ) -> Result<(), ExecutionError> {
+        let task = self.state;
         let description = format!("the Output of {:?}", activity.spec.state.state_name());
         let output = match ctx.evaluator().evaluate_output_with_result(
             &activity,
@@ -376,12 +380,12 @@ impl TaskStateReconciler<'_> {
     /// The instant the job must settle by, evaluated when the job is created so every look reads the same
     /// deadline.
     fn resolve_deadline(
+        &self,
         evaluator: &Evaluator,
         activity: &Activity,
-        task: &CompiledTaskState,
         now: i64,
     ) -> Result<Option<i64>, DeadlineError> {
-        let Some(timeout) = &task.timeout_seconds else {
+        let Some(timeout) = &self.state.timeout_seconds else {
             return Ok(None);
         };
         let description = format!(

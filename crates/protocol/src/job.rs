@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::activity::ActivityKind;
+use crate::execution::ExecutionKind;
 use crate::object::{ObjectKind, ObjectKindMarker, ObjectMeta, ObjectRef};
 use crate::stop::{StopCause, Termination};
 
@@ -36,6 +37,9 @@ pub struct JobSpec {
     /// The evaluated `Arguments`: the payload the worker receives. Frozen at creation so every claim
     /// reads the same request, however late it happens.
     pub arguments: Value,
+    /// The Execution whose step created this Job. Resolution is by uid, so a recreated run is not
+    /// followed.
+    pub execution: ObjectRef<ExecutionKind>,
     /// The stop the owning step asked for; the job's reconciler turns it into the terminal outcome.
     pub stop: Option<StopCause>,
 }
@@ -164,6 +168,7 @@ mod tests {
             spec: JobSpec {
                 resource: "arn:aws:states:::lambda:invoke".to_string(),
                 arguments: json!({"order": "a"}),
+                execution: ObjectRef::<ExecutionKind>::new(execution, ObjectUid::from(8u128)),
                 stop: None,
             },
             status: JobStatus {

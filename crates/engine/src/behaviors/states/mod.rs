@@ -14,7 +14,7 @@ pub(crate) mod wait;
 use async_trait::async_trait;
 use serde_json::Value;
 use spica_asl::{CompiledState, CompiledTransition};
-use spica_protocol::{Activity, ActivityState, Continuation, Ending, Fiber, StopCause};
+use spica_protocol::{Activity, ActivityState, Continuation, Ending, StopCause};
 use tracing::info;
 
 use crate::error::ExecutionError;
@@ -40,7 +40,6 @@ pub(crate) trait StateReconciler: Send + Sync {
         &self,
         ctx: &mut ReconcileCtx<'_>,
         activity: Activity,
-        fiber: &Fiber,
     ) -> Result<(), ExecutionError>;
 
     async fn reconcile_deletion(
@@ -79,10 +78,9 @@ impl StateMachine {
         &self,
         ctx: &mut ReconcileCtx<'_>,
         activity: Activity,
-        fiber: &Fiber,
     ) -> Result<(), ExecutionError> {
         reconciler(self.definition.as_ref())
-            .reconcile(ctx, activity, fiber)
+            .reconcile(ctx, activity)
             .await
     }
 
