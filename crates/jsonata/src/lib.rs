@@ -18,13 +18,14 @@ use jsonata_core::value::JValue;
 use serde_json::{Map, Value};
 
 /// The data a state's expressions can read: its input, the variables in scope when it entered, the context
-/// a field is evaluated under when it provides one, and — for the fields a `Task` state evaluates after its
-/// work settled — the result it settled with.
+/// a field is evaluated under when it provides one, and — for expressions evaluated after work settled —
+/// the result or caught error it settled with.
 #[derive(Clone, Copy)]
 pub struct EvaluationContext<'a> {
     pub input: &'a Value,
     pub variables: &'a Map<String, Value>,
     pub result: Option<&'a Value>,
+    pub error_output: Option<&'a Value>,
     pub context: Option<&'a Value>,
 }
 
@@ -105,6 +106,9 @@ fn evaluate_expression(
     if let Some(result) = context.result {
         states.insert("result".to_string(), result.clone());
     }
+    if let Some(error_output) = context.error_output {
+        states.insert("errorOutput".to_string(), error_output.clone());
+    }
     if let Some(context) = context.context {
         states.insert("context".to_string(), context.clone());
     }
@@ -139,6 +143,7 @@ mod tests {
                 input,
                 variables: &variables,
                 result: None,
+                error_output: None,
                 context: None,
             },
         )
@@ -218,6 +223,7 @@ mod tests {
                     input: &input,
                     variables: &variables,
                     result: None,
+                    error_output: None,
                     context: None,
                 },
             )
@@ -245,6 +251,7 @@ mod tests {
                     input: &input,
                     variables: &variables,
                     result: None,
+                    error_output: None,
                     context: Some(&json!({
                         "Map": {"Item": {"Index": 1, "Value": {"sku": "B"}}}
                     })),
@@ -252,6 +259,33 @@ mod tests {
             )
             .expect("the expression evaluates"),
             json!({"sku": "B", "matched": true, "label": "memo-a"})
+        );
+    }
+
+    /// A caught failure is exposed as `$states.errorOutput` for catcher output and assignment expressions.
+    #[test]
+    fn error_output_is_bound_as_states_error_output() {
+        let input = json!({"order": "a"});
+        let variables = Map::new();
+        let error_output = json!({"Error": "Boom", "Cause": "rejected"});
+
+        assert_eq!(
+            evaluate_value(
+                &json!({
+                    "error": "{% $states.errorOutput.Error %}",
+                    "cause": "{% $states.errorOutput.Cause %}",
+                    "order": "{% $states.input.order %}"
+                }),
+                EvaluationContext {
+                    input: &input,
+                    variables: &variables,
+                    result: None,
+                    error_output: Some(&error_output),
+                    context: None,
+                },
+            )
+            .expect("the expression evaluates"),
+            json!({"error": "Boom", "cause": "rejected", "order": "a"})
         );
     }
 
@@ -272,6 +306,7 @@ mod tests {
                     input: &input,
                     variables: &variables,
                     result: None,
+                    error_output: None,
                     context: None,
                 },
             )

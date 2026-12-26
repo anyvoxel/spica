@@ -130,8 +130,8 @@ mod tests {
         ChangeKind, Completion, Continuation, Ending, Execution, ExecutionKind, ExecutionSpec,
         ExecutionState, ExecutionStatus, Fiber, FiberKind, FiberOwner, FiberSpec, FiberStatus,
         FlowKind, FlowVersion, FlowVersionKind, GeneratedSuffix, Job, JobKind, JobSpec, JobState,
-        JobStatus, MapActivityProgress, NoOwner, ObjectMeta, ObjectName, ObjectRef, ObjectUid,
-        StopCause, Termination, TerminationCode,
+        JobStatus, MapActivityProgress, MapActivityRuntime, NoOwner, ObjectMeta, ObjectName,
+        ObjectRef, ObjectUid, StopCause, Termination, TerminationCode,
     };
 
     /// A Pass with a literal output, the only definition shape this stage can run.
@@ -381,6 +381,7 @@ mod tests {
                 variables: Map::new(),
                 index: Some(index),
                 start_at: child_start_at(activity, index),
+                attempt: 0,
                 stop: None,
             },
             status: FiberStatus {
@@ -414,6 +415,7 @@ mod tests {
                 variables: Map::new(),
                 index: Some(index),
                 start_at: child_start_at(activity, index),
+                attempt: 0,
                 stop: None,
             },
             status: FiberStatus {
@@ -454,6 +456,19 @@ mod tests {
     }
 
     /// A projection holding the version, the run, its frame and the Activity to advance.
+    async fn seeded_with_fibers_at(
+        version: &FlowVersion,
+        execution: &Execution,
+        frame: &Fiber,
+        activity: &Activity,
+        children: Vec<Fiber>,
+        now: i64,
+    ) -> (TestSeams, Arc<FixedClock>) {
+        let mut deps = seeded_with_fibers(version, execution, frame, activity, children).await;
+        let fixed = deps.use_fixed_clock(now);
+        (deps, fixed)
+    }
+
     async fn seeded(
         version: &FlowVersion,
         execution: &Execution,
@@ -1488,15 +1503,20 @@ mod tests {
         let Some(ActivityRuntime::Map(runtime)) = &planned.status.runtime else {
             panic!("the plan is the state's runtime");
         };
+        let plan = runtime
+            .plan
+            .as_ref()
+            .expect("the recorded Map runtime has a plan");
         assert_eq!(
-            runtime.plan.selected_items,
+            plan.selected_items,
             vec![json!({ "n": 0 }), json!({ "n": 1 })]
         );
-        assert_eq!(runtime.plan.max_concurrency, None);
-        assert_eq!(runtime.plan.tolerated_failures, 0);
+        assert_eq!(plan.max_concurrency, None);
+        assert_eq!(plan.tolerated_failures, 0);
         assert_eq!(
             runtime.progress,
             MapActivityProgress {
+                attempt: 0,
                 started: 2,
                 succeeded: 0,
                 failed: 0
@@ -1559,9 +1579,13 @@ mod tests {
         let Some(ActivityRuntime::Map(runtime)) = &planned.status.runtime else {
             panic!("the plan is the state's runtime");
         };
-        assert_eq!(runtime.plan.selected_items.len(), 2);
-        assert_eq!(runtime.plan.selected_items[0]["sku"], json!("A"));
-        assert_eq!(runtime.plan.selected_items[1]["sku"], json!("B"));
+        let plan = runtime
+            .plan
+            .as_ref()
+            .expect("the recorded Map runtime has a plan");
+        assert_eq!(plan.selected_items.len(), 2);
+        assert_eq!(plan.selected_items[0]["sku"], json!("A"));
+        assert_eq!(plan.selected_items[1]["sku"], json!("B"));
         for (index, event) in events[1..].iter().enumerate() {
             let Object::Fiber(child) = &event.object else {
                 panic!("the entry carries an item frame");
@@ -1629,6 +1653,58 @@ mod tests {
         assert_eq!(completed(activity).1, &Continuation::End(Ending::Succeed));
     }
 
+    /// A Map's `Output` reads the item results, in index order, as `$states.result`.
+    #[tokio::test]
+    async fn a_map_output_reads_the_item_results_as_states_result() {
+        let definition = r#"{"StartAt":"Each","States":{
+            "Each":{"Type":"Map",
+                "Items":["a","b"],
+                "Output":{"items":"{% $states.result %}"},
+                "ItemProcessor":{"StartAt":"Work","States":{"Work":{"Type":"Pass","End":true}}},
+                "End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, activity) = started(&version, json!({}), "Each");
+        let second = item(&run, &activity, 1, succeeded(json!("B")));
+        let first = item(&run, &activity, 0, succeeded(json!("A")));
+        let deps = seeded_with_fibers(&version, &run, &frame, &activity, vec![second, first]).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let Object::Activity(activity) = &batch.events()[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(completed(activity).0, &json!({"items": ["A", "B"]}));
+        assert_eq!(completed(activity).2, &None);
+    }
+
+    /// A Map's `Assign` reads the original item results as `$states.result`, independent of `Output`.
+    #[tokio::test]
+    async fn a_map_assign_reads_the_item_results_before_output() {
+        let definition = r#"{"StartAt":"Each","States":{
+            "Each":{"Type":"Map",
+                "Items":["a","b"],
+                "Output":{"wrapped":"{% $states.result %}"},
+                "Assign":{"seen":"{% $states.result %}"},
+                "ItemProcessor":{"StartAt":"Work","States":{"Work":{"Type":"Pass","End":true}}},
+                "End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, activity) = started(&version, json!({}), "Each");
+        let second = item(&run, &activity, 1, succeeded(json!("B")));
+        let first = item(&run, &activity, 0, succeeded(json!("A")));
+        let deps = seeded_with_fibers(&version, &run, &frame, &activity, vec![second, first]).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let Object::Activity(activity) = &batch.events()[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(completed(activity).0, &json!({"wrapped": ["A", "B"]}));
+        let assigned = completed(activity).2.as_ref().expect("the Assign recorded");
+        assert_eq!(assigned.get("seen"), Some(&json!(["A", "B"])));
+    }
+
     /// A Map over no items completes with the empty array, not with the input a Pass would hand on.
     #[tokio::test]
     async fn a_map_with_no_items_completes_with_the_empty_array() {
@@ -1668,14 +1744,19 @@ mod tests {
         let Some(ActivityRuntime::Map(runtime)) = &planned.status.runtime else {
             panic!("the plan is the state's runtime");
         };
+        let plan = runtime
+            .plan
+            .as_ref()
+            .expect("the recorded Map runtime has a plan");
         assert_eq!(
-            runtime.plan.selected_items,
+            plan.selected_items,
             vec![json!("a"), json!("b"), json!("c")]
         );
-        assert_eq!(runtime.plan.max_concurrency, Some(2));
+        assert_eq!(plan.max_concurrency, Some(2));
         assert_eq!(
             runtime.progress,
             MapActivityProgress {
+                attempt: 0,
                 started: 2,
                 succeeded: 0,
                 failed: 0
@@ -1706,6 +1787,7 @@ mod tests {
         assert_eq!(
             runtime.progress,
             MapActivityProgress {
+                attempt: 0,
                 started: 3,
                 succeeded: 1,
                 failed: 0
@@ -1752,7 +1834,14 @@ mod tests {
         let Some(ActivityRuntime::Map(runtime)) = &planned.status.runtime else {
             panic!("the plan is the state's runtime");
         };
-        assert_eq!(runtime.plan.max_concurrency, Some(2));
+        assert_eq!(
+            runtime
+                .plan
+                .as_ref()
+                .expect("the recorded Map runtime has a plan")
+                .max_concurrency,
+            Some(2)
+        );
 
         let mut changed = planned.clone();
         changed.spec.input = json!({"limit": 1});
@@ -1774,7 +1863,14 @@ mod tests {
         let Some(ActivityRuntime::Map(runtime)) = &advanced.status.runtime else {
             panic!("the plan survives the next look");
         };
-        assert_eq!(runtime.plan.max_concurrency, Some(2));
+        assert_eq!(
+            runtime
+                .plan
+                .as_ref()
+                .expect("the running Map has a plan")
+                .max_concurrency,
+            Some(2)
+        );
         let Object::Fiber(third) = &events[1].object else {
             panic!("the entry carries the next item frame");
         };
@@ -1846,7 +1942,14 @@ mod tests {
         let Some(ActivityRuntime::Map(runtime)) = &planned.status.runtime else {
             panic!("the plan is the state's runtime");
         };
-        assert_eq!(runtime.plan.max_concurrency, None);
+        assert_eq!(
+            runtime
+                .plan
+                .as_ref()
+                .expect("the recorded Map runtime has a plan")
+                .max_concurrency,
+            None
+        );
         assert_eq!(runtime.progress.started, 3);
         for (offset, event) in events[1..].iter().enumerate() {
             let Object::Fiber(child) = &event.object else {
@@ -1874,7 +1977,14 @@ mod tests {
         let Some(ActivityRuntime::Map(runtime)) = &planned.status.runtime else {
             panic!("the plan is the state's runtime");
         };
-        assert_eq!(runtime.plan.max_concurrency, Some(1));
+        assert_eq!(
+            runtime
+                .plan
+                .as_ref()
+                .expect("the recorded Map runtime has a plan")
+                .max_concurrency,
+            Some(1)
+        );
         assert_eq!(runtime.progress.started, 1);
         let Object::Fiber(first) = &events[1].object else {
             panic!("the entry carries the first item frame");
@@ -1907,6 +2017,7 @@ mod tests {
         assert_eq!(
             runtime.progress,
             MapActivityProgress {
+                attempt: 0,
                 started: 2,
                 succeeded: 1,
                 failed: 0
@@ -2460,7 +2571,12 @@ mod tests {
                 panic!("the plan is the state's runtime");
             };
             assert_eq!(
-                runtime.plan.tolerated_failures, expected,
+                runtime
+                    .plan
+                    .as_ref()
+                    .expect("the recorded Map runtime has a plan")
+                    .tolerated_failures,
+                expected,
                 "count={count:?} percentage={percentage:?}"
             );
         }
@@ -2559,7 +2675,11 @@ mod tests {
                 .runtime
                 .as_ref()
                 .map(|runtime| match runtime {
-                    ActivityRuntime::Map(map) => map.plan.tolerated_failures,
+                    ActivityRuntime::Map(map) =>
+                        map.plan
+                            .as_ref()
+                            .expect("the planned Map has a plan")
+                            .tolerated_failures,
                 }),
             Some(1)
         );
@@ -2586,6 +2706,7 @@ mod tests {
         assert_eq!(
             runtime.progress,
             MapActivityProgress {
+                attempt: 0,
                 started: 2,
                 succeeded: 0,
                 failed: 1
@@ -2809,6 +2930,706 @@ mod tests {
             panic!("the entry carries the child Fiber");
         };
         assert_eq!(child.spec.stop, Some(StopCause::Cancel));
+    }
+
+    /// A retry reruns the whole Map after its backoff: only frames of the new attempt count toward its
+    /// result, while the previous attempt's terminal frames stay untouched.
+    #[tokio::test]
+    async fn a_map_retry_relaunches_every_item_and_ignores_the_previous_attempt_results() {
+        let definition = r#"{"StartAt":"Each","States":{
+            "Each":{"Type":"Map",
+                "Items":["a","b"],
+                "Retry":[{
+                    "ErrorEquals":["States.ALL"],
+                    "IntervalSeconds":5,
+                    "MaxAttempts":1,
+                    "BackoffRate":2
+                }],
+                "ItemProcessor":{"StartAt":"Work","States":{"Work":{"Type":"Pass","End":true}}},
+                "End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, activity) = started(&version, json!({}), "Each");
+        let (deps, _clock) =
+            seeded_with_fibers_at(&version, &run, &frame, &activity, Vec::new(), 100).await;
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+        let Object::Activity(planned) = &batch.events()[0].object else {
+            panic!("the plan is recorded first");
+        };
+        let planned = planned.clone();
+        let old_first = item(&run, &planned, 0, succeeded(json!("old-0")));
+        let old_second = item(
+            &run,
+            &planned,
+            1,
+            ExecutionState::Completed(Completion::Failed {
+                error: Some("Boom".to_string()),
+                cause: Some("old attempt failed".to_string()),
+            }),
+        );
+
+        let (deps, _clock) = seeded_with_fibers_at(
+            &version,
+            &run,
+            &frame,
+            &planned,
+            vec![old_first.clone(), old_second.clone()],
+            100,
+        )
+        .await;
+        let batch = stage(&reconcile(planned.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "scheduling a retry is one Activity write");
+        let Object::Activity(waiting) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(waiting.status.state, ActivityState::Running);
+        let Some(ActivityRuntime::Map(runtime)) = &waiting.status.runtime else {
+            panic!("the retry keeps its Map runtime");
+        };
+        assert_eq!(runtime.attempt, 1);
+        assert_eq!(runtime.retrier_attempts, vec![1]);
+        assert_eq!(runtime.next_attempt_at, Some(105));
+        assert_eq!(runtime.progress.attempt, 0);
+        assert_eq!(runtime.progress.failed, 1);
+        let waiting = waiting.clone();
+
+        let (deps, _clock) = seeded_with_fibers_at(
+            &version,
+            &run,
+            &frame,
+            &waiting,
+            vec![old_first.clone(), old_second.clone()],
+            104,
+        )
+        .await;
+        let batch = stage(&reconcile(waiting.meta.key()), &deps).await;
+        assert!(
+            batch.events().is_empty(),
+            "the next attempt waits for the backoff to elapse"
+        );
+
+        let (deps, _clock) = seeded_with_fibers_at(
+            &version,
+            &run,
+            &frame,
+            &waiting,
+            vec![old_first.clone(), old_second.clone()],
+            105,
+        )
+        .await;
+        let batch = stage(&reconcile(waiting.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            3,
+            "the next attempt and both fresh item frames"
+        );
+        let Object::Activity(retrying) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(retrying.status.state, ActivityState::Running);
+        let Some(ActivityRuntime::Map(runtime)) = &retrying.status.runtime else {
+            panic!("the next attempt keeps its Map runtime");
+        };
+        assert_eq!(runtime.attempt, 1);
+        assert_eq!(runtime.retrier_attempts, vec![1]);
+        assert_eq!(runtime.next_attempt_at, None);
+        assert_eq!(runtime.progress.attempt, 1);
+        assert_eq!(runtime.progress.started, 2);
+        assert_eq!(runtime.progress.succeeded, 0);
+        assert_eq!(runtime.progress.failed, 0);
+        for (index, event) in events[1..].iter().enumerate() {
+            let Object::Fiber(child) = &event.object else {
+                panic!("the entry carries a fresh item frame");
+            };
+            assert_eq!(child.spec.attempt, 1);
+            assert_eq!(child.spec.index, Some(index as u64));
+        }
+        let retrying = retrying.clone();
+
+        let mut new_first = item(&run, &retrying, 0, succeeded(json!("new-0")));
+        new_first.spec.attempt = 1;
+        let mut new_second = item(&run, &retrying, 1, succeeded(json!("new-1")));
+        new_second.spec.attempt = 1;
+        let deps = seeded_with_fibers(
+            &version,
+            &run,
+            &frame,
+            &retrying,
+            vec![old_first, old_second, new_first, new_second],
+        )
+        .await;
+        let batch = stage(&reconcile(retrying.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "the successful attempt completes the Map");
+        let Object::Activity(done) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(completed(done).0, &json!(["new-0", "new-1"]));
+        assert_eq!(done.status.runtime, None);
+    }
+
+    /// While preparing a retry, unfinished old item frames are marked for cleanup without overwriting a
+    /// stop they already carry, and the next attempt waits until all of them are terminal.
+    #[tokio::test]
+    async fn a_map_retry_cleans_up_old_attempt_frames_before_relaunching() {
+        let definition = r#"{"StartAt":"Each","States":{
+            "Each":{"Type":"Map",
+                "Items":["a","b","c"],
+                "Retry":[{
+                    "ErrorEquals":["States.ALL"],
+                    "IntervalSeconds":5,
+                    "MaxAttempts":1
+                }],
+                "ItemProcessor":{"StartAt":"Work","States":{"Work":{"Type":"Pass","End":true}}},
+                "End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, activity) = started(&version, json!({}), "Each");
+        let (deps, _clock) =
+            seeded_with_fibers_at(&version, &run, &frame, &activity, Vec::new(), 100).await;
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+        let Object::Activity(planned) = &batch.events()[0].object else {
+            panic!("the plan is recorded first");
+        };
+        let planned = planned.clone();
+        let failed = item(
+            &run,
+            &planned,
+            0,
+            ExecutionState::Completed(Completion::Failed {
+                error: Some("Boom".to_string()),
+                cause: Some("a failed".to_string()),
+            }),
+        );
+        let running = item(&run, &planned, 1, ExecutionState::Running);
+
+        let (deps, _clock) = seeded_with_fibers_at(
+            &version,
+            &run,
+            &frame,
+            &planned,
+            vec![failed.clone(), running.clone()],
+            100,
+        )
+        .await;
+        let batch = stage(&reconcile(planned.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            2,
+            "the retry state and the sibling's cleanup mark"
+        );
+        let Object::Activity(waiting) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(waiting.status.state, ActivityState::Running);
+        let Some(ActivityRuntime::Map(runtime)) = &waiting.status.runtime else {
+            panic!("the retry keeps its Map runtime");
+        };
+        assert_eq!(runtime.attempt, 1);
+        assert_eq!(runtime.progress.attempt, 0);
+        let waiting = waiting.clone();
+        let Object::Fiber(marked) = &events[1].object else {
+            panic!("the entry carries the running sibling");
+        };
+        let Some(StopCause::Terminate(termination)) = &marked.spec.stop else {
+            panic!("the sibling is terminated: {:?}", marked.spec.stop);
+        };
+        assert_eq!(termination.code, TerminationCode::Cleanup);
+        let marked = marked.clone();
+
+        let (deps, _clock) = seeded_with_fibers_at(
+            &version,
+            &run,
+            &frame,
+            &waiting,
+            vec![failed.clone(), marked.clone()],
+            105,
+        )
+        .await;
+        let batch = stage(&reconcile(waiting.meta.key()), &deps).await;
+        assert!(
+            batch.events().is_empty(),
+            "the next attempt waits for the marked sibling to become terminal"
+        );
+
+        let mut settled = marked.clone();
+        settled.status.state = ExecutionState::Terminated {
+            termination: Termination::cleanup("the map attempt failed"),
+        };
+        let (deps, _clock) =
+            seeded_with_fibers_at(&version, &run, &frame, &waiting, vec![failed, settled], 105)
+                .await;
+        let batch = stage(&reconcile(waiting.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            4,
+            "the next attempt and all three fresh item frames"
+        );
+        let Object::Activity(retrying) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        let Some(ActivityRuntime::Map(runtime)) = &retrying.status.runtime else {
+            panic!("the next attempt keeps its Map runtime");
+        };
+        assert_eq!(runtime.attempt, 1);
+        assert_eq!(runtime.progress.attempt, 1);
+        assert_eq!(runtime.progress.started, 3);
+        for event in &events[1..] {
+            let Object::Fiber(child) = &event.object else {
+                panic!("the entry carries a fresh item frame");
+            };
+            assert_eq!(child.spec.attempt, 1);
+        }
+    }
+
+    /// A Map Retry wait writes nothing while its backoff is pending and registers the wakeup with the timer,
+    /// so the next attempt is looked at once the deadline arrives.
+    #[tokio::test]
+    async fn a_map_retry_wait_registers_its_backoff_wakeup_without_writing() {
+        let definition = r#"{"StartAt":"Each","States":{
+            "Each":{"Type":"Map",
+                "Items":["a"],
+                "Retry":[{
+                    "ErrorEquals":["States.ALL"],
+                    "IntervalSeconds":5,
+                    "MaxAttempts":1
+                }],
+                "ItemProcessor":{"StartAt":"Work","States":{"Work":{"Type":"Pass","End":true}}},
+                "End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, activity) = started(&version, json!({}), "Each");
+        let (deps, _clock) =
+            seeded_with_fibers_at(&version, &run, &frame, &activity, Vec::new(), 100).await;
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+        let Object::Activity(mut planned) = batch.events()[0].object.clone() else {
+            panic!("the plan is recorded first");
+        };
+        let Some(ActivityRuntime::Map(runtime)) = &mut planned.status.runtime else {
+            panic!("the plan is the Map runtime");
+        };
+        runtime.retrier_attempts = vec![1];
+        runtime.attempt = 1;
+        runtime.next_attempt_at = Some(105);
+        let child = item(
+            &run,
+            &planned,
+            0,
+            ExecutionState::Completed(Completion::Failed {
+                error: Some("Boom".to_string()),
+                cause: Some("a failed".to_string()),
+            }),
+        );
+        let (mut deps, clock) =
+            seeded_with_fibers_at(&version, &run, &frame, &planned, vec![child], 100).await;
+        let (sender, mut requests) = mpsc::unbounded_channel();
+        deps.request_sender = Some(sender);
+        let (stop, stopping) = watch::channel(false);
+        let timer = Arc::clone(&deps.timer);
+        let running = tokio::spawn(timer.run(stopping));
+
+        let (batch, side_effects) = stage_with_effects(&reconcile(planned.meta.key()), &deps).await;
+        assert!(batch.events().is_empty(), "a waiting retry writes nothing");
+        side_effects.flush();
+
+        clock.set(105);
+        let request = tokio::time::timeout(Duration::from_secs(1), requests.recv())
+            .await
+            .expect("the timer wakes in time")
+            .expect("the request channel stays open");
+        assert!(
+            matches!(request, Request::InternalWakeActivity { activity } if activity == planned.meta.key()),
+            "the due wake names the retrying activity"
+        );
+
+        let _ = stop.send(true);
+        running.await.expect("the timer loop stops cleanly");
+    }
+
+    /// A catcher receives the failure as `$states.errorOutput`, replaces the state's data boundary with the
+    /// catcher's Output and Assign, and routes to the catcher's `Next` once cleanup settles.
+    #[tokio::test]
+    async fn a_map_catch_uses_error_output_and_routes_to_its_next_state() {
+        let definition = r#"{"StartAt":"Each","States":{
+            "Each":{"Type":"Map",
+                "Items":["a","b"],
+                "Catch":[{
+                    "ErrorEquals":["Boom"],
+                    "Next":"Recovered",
+                    "Output":{
+                        "error":"{% $states.errorOutput.Error %}",
+                        "cause":"{% $states.errorOutput.Cause %}",
+                        "order":"{% $states.input.order %}"
+                    },
+                    "Assign":{"caught":"{% $states.errorOutput.Error %}"}
+                }],
+                "ItemProcessor":{"StartAt":"Work","States":{"Work":{"Type":"Pass","End":true}}},
+                "End":true},
+            "Recovered":{"Type":"Pass","End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, activity) = started(&version, json!({"order":"O-1"}), "Each");
+        let deps = seeded(&version, &run, &frame, &activity).await;
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+        let Object::Activity(planned) = &batch.events()[0].object else {
+            panic!("the plan is recorded first");
+        };
+        let planned = planned.clone();
+        let failed = item(
+            &run,
+            &planned,
+            0,
+            ExecutionState::Completed(Completion::Failed {
+                error: Some("Boom".to_string()),
+                cause: Some("rejected".to_string()),
+            }),
+        );
+        let succeeded = item(&run, &planned, 1, succeeded(json!("b")));
+        let deps = seeded_with_fibers(
+            &version,
+            &run,
+            &frame,
+            &planned,
+            vec![failed.clone(), succeeded.clone()],
+        )
+        .await;
+        let batch = stage(&reconcile(planned.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            1,
+            "entering Completing for the catcher is one entry"
+        );
+        let Object::Activity(completing) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(completing.status.runtime, None);
+        let ActivityState::Completing {
+            output,
+            continuation,
+            assigned,
+        } = &completing.status.state
+        else {
+            panic!(
+                "the caught state is completing: {:?}",
+                completing.status.state
+            );
+        };
+        assert_eq!(
+            *output,
+            json!({"error":"Boom","cause":"rejected","order":"O-1"})
+        );
+        assert_eq!(
+            *continuation,
+            Continuation::Next(spica_asl::StatePath::root().state("Recovered"))
+        );
+        assert_eq!(
+            *assigned,
+            Some(Map::from_iter([("caught".to_string(), json!("Boom"))]))
+        );
+        let completing = completing.clone();
+
+        let deps =
+            seeded_with_fibers(&version, &run, &frame, &completing, vec![failed, succeeded]).await;
+        let batch = stage(&reconcile(completing.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "the caught state completes");
+        let Object::Activity(done) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(
+            completed(done).0,
+            &json!({"error":"Boom","cause":"rejected","order":"O-1"})
+        );
+        assert_eq!(
+            completed(done).1,
+            &Continuation::Next(spica_asl::StatePath::root().state("Recovered"))
+        );
+        assert_eq!(
+            completed(done).2,
+            &Some(Map::from_iter([("caught".to_string(), json!("Boom"))]))
+        );
+    }
+
+    /// A matching retrier that has used all its attempts does not fall through to a later retrier; the
+    /// failure goes to the first matching catcher, whose absent Output defaults to the error object.
+    #[tokio::test]
+    async fn an_exhausted_map_retrier_does_not_fall_through_to_a_later_retrier() {
+        let definition = r#"{"StartAt":"Each","States":{
+            "Each":{"Type":"Map",
+                "Items":["a"],
+                "Retry":[
+                    {"ErrorEquals":["Boom"],"MaxAttempts":1},
+                    {"ErrorEquals":["States.ALL"],"MaxAttempts":3}
+                ],
+                "Catch":[{"ErrorEquals":["States.ALL"],"Next":"Recovered"}],
+                "ItemProcessor":{"StartAt":"Work","States":{"Work":{"Type":"Pass","End":true}}},
+                "End":true},
+            "Recovered":{"Type":"Pass","End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, activity) = started(&version, json!({}), "Each");
+        let deps = seeded(&version, &run, &frame, &activity).await;
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+        let Object::Activity(mut planned) = batch.events()[0].object.clone() else {
+            panic!("the plan is recorded first");
+        };
+        let Some(ActivityRuntime::Map(runtime)) = &mut planned.status.runtime else {
+            panic!("the plan is the Map runtime");
+        };
+        runtime.retrier_attempts = vec![1, 0];
+        let failed = item(
+            &run,
+            &planned,
+            0,
+            ExecutionState::Completed(Completion::Failed {
+                error: Some("Boom".to_string()),
+                cause: Some("bad".to_string()),
+            }),
+        );
+        let deps = seeded_with_fibers(&version, &run, &frame, &planned, vec![failed]).await;
+
+        let batch = stage(&reconcile(planned.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            1,
+            "the exhausted retrier goes straight to the catcher"
+        );
+        let Object::Activity(completing) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(completing.status.runtime, None);
+        let ActivityState::Completing {
+            output,
+            continuation,
+            assigned,
+        } = &completing.status.state
+        else {
+            panic!(
+                "the caught state is completing: {:?}",
+                completing.status.state
+            );
+        };
+        assert_eq!(*output, json!({"Error":"Boom","Cause":"bad"}));
+        assert_eq!(
+            *continuation,
+            Continuation::Next(spica_asl::StatePath::root().state("Recovered"))
+        );
+        assert_eq!(*assigned, None);
+    }
+
+    /// A Map whose plan query fails retries without a plan, advances its attempt when each retry is
+    /// scheduled, and hands the exhausted failure to its catcher.
+    #[tokio::test]
+    async fn a_map_plan_failure_retries_without_a_plan_and_then_reaches_its_catcher() {
+        let definition = r#"{"StartAt":"Each","States":{
+            "Each":{"Type":"Map",
+                "Items":"{% $missingFunction() %}",
+                "Retry":[{
+                    "ErrorEquals":["States.QueryEvaluationError"],
+                    "IntervalSeconds":5,
+                    "MaxAttempts":2,
+                    "BackoffRate":2
+                }],
+                "Catch":[{"ErrorEquals":["States.QueryEvaluationError"],"Next":"Recovered"}],
+                "ItemProcessor":{"StartAt":"Work","States":{"Work":{"Type":"Pass","End":true}}},
+                "End":true},
+            "Recovered":{"Type":"Pass","End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, activity) = started(&version, json!({}), "Each");
+        let (deps, _clock) =
+            seeded_with_fibers_at(&version, &run, &frame, &activity, Vec::new(), 100).await;
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            1,
+            "scheduling a plan retry is one Activity write"
+        );
+        let Object::Activity(waiting) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(waiting.status.state, ActivityState::Running);
+        let Some(ActivityRuntime::Map(runtime)) = &waiting.status.runtime else {
+            panic!("the retry keeps its Map runtime");
+        };
+        assert_eq!(runtime.plan, None);
+        assert_eq!(runtime.attempt, 1);
+        assert_eq!(runtime.progress.attempt, 0);
+        assert_eq!(runtime.retrier_attempts, vec![1]);
+        assert_eq!(runtime.next_attempt_at, Some(105));
+        assert_eq!(runtime.progress.started, 0);
+        let waiting = waiting.clone();
+
+        let (deps, _clock) =
+            seeded_with_fibers_at(&version, &run, &frame, &waiting, Vec::new(), 105).await;
+        let batch = stage(&reconcile(waiting.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            1,
+            "the next failed plan schedules another retry"
+        );
+        let Object::Activity(waiting) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        let Some(ActivityRuntime::Map(runtime)) = &waiting.status.runtime else {
+            panic!("the retry keeps its Map runtime");
+        };
+        assert_eq!(runtime.plan, None);
+        assert_eq!(runtime.attempt, 2);
+        assert_eq!(runtime.progress.attempt, 1);
+        assert_eq!(runtime.retrier_attempts, vec![2]);
+        assert_eq!(runtime.next_attempt_at, Some(115));
+        let waiting = waiting.clone();
+
+        let (deps, _clock) =
+            seeded_with_fibers_at(&version, &run, &frame, &waiting, Vec::new(), 115).await;
+        let batch = stage(&reconcile(waiting.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            1,
+            "the exhausted plan retry enters Completing for the catcher"
+        );
+        let Object::Activity(completing) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(completing.status.runtime, None);
+        let ActivityState::Completing {
+            output,
+            continuation,
+            assigned,
+        } = &completing.status.state
+        else {
+            panic!(
+                "the caught state is completing: {:?}",
+                completing.status.state
+            );
+        };
+        assert_eq!(output["Error"], json!("States.QueryEvaluationError"));
+        let cause = output["Cause"]
+            .as_str()
+            .expect("the caught error explains itself");
+        assert!(
+            cause.contains("$missingFunction"),
+            "the cause keeps the plan failure: {cause}"
+        );
+        assert_eq!(
+            *continuation,
+            Continuation::Next(spica_asl::StatePath::root().state("Recovered"))
+        );
+        assert_eq!(*assigned, None);
+    }
+
+    /// A retried Map attempt whose plan was never produced evaluates the plan again before opening frames,
+    /// preserves retry history, and launches the new attempt's item frames.
+    #[tokio::test]
+    async fn a_map_retry_rebuilds_a_missing_plan_when_the_next_attempt_starts() {
+        let definition = r#"{"StartAt":"Each","States":{
+            "Each":{"Type":"Map",
+                "Items":["a","b"],
+                "Retry":[{
+                    "ErrorEquals":["States.ALL"],
+                    "IntervalSeconds":5,
+                    "MaxAttempts":1
+                }],
+                "ItemProcessor":{"StartAt":"Work","States":{"Work":{"Type":"Pass","End":true}}},
+                "End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, mut activity) = started(&version, json!({}), "Each");
+        activity.status.runtime = Some(ActivityRuntime::Map(MapActivityRuntime {
+            plan: None,
+            progress: MapActivityProgress {
+                attempt: 1,
+                started: 0,
+                succeeded: 0,
+                failed: 0,
+            },
+            attempt: 2,
+            retrier_attempts: vec![1],
+            next_attempt_at: Some(100),
+        }));
+        let (deps, _clock) =
+            seeded_with_fibers_at(&version, &run, &frame, &activity, Vec::new(), 100).await;
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(events.len(), 3, "the rebuilt plan and one frame per item");
+        let Object::Activity(retrying) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        let Some(ActivityRuntime::Map(runtime)) = &retrying.status.runtime else {
+            panic!("the next attempt keeps its Map runtime");
+        };
+        assert_eq!(runtime.attempt, 2);
+        assert_eq!(runtime.retrier_attempts, vec![1]);
+        assert_eq!(runtime.next_attempt_at, None);
+        let plan = runtime
+            .plan
+            .as_ref()
+            .expect("the retried plan was evaluated");
+        assert_eq!(plan.selected_items, vec![json!("a"), json!("b")]);
+        assert_eq!(runtime.progress.attempt, 2);
+        assert_eq!(runtime.progress.started, 2);
+        for (index, event) in events[1..].iter().enumerate() {
+            let Object::Fiber(child) = &event.object else {
+                panic!("the entry carries a fresh item frame");
+            };
+            assert_eq!(child.spec.index, Some(index as u64));
+            assert_eq!(child.spec.attempt, 2);
+        }
+    }
+
+    /// An empty Map whose Output cannot be evaluated retries with its empty plan rather than failing with
+    /// nowhere to record the retry.
+    #[tokio::test]
+    async fn an_empty_map_output_failure_retries_with_its_plan() {
+        let definition = r#"{"StartAt":"Each","States":{
+            "Each":{"Type":"Map",
+                "Items":[],
+                "Output":"{% $missingFunction() %}",
+                "Retry":[{
+                    "ErrorEquals":["States.QueryEvaluationError"],
+                    "IntervalSeconds":5,
+                    "MaxAttempts":1
+                }],
+                "ItemProcessor":{"StartAt":"Work","States":{"Work":{"Type":"Pass","End":true}}},
+                "End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, activity) = started(&version, json!({}), "Each");
+        let (deps, _clock) =
+            seeded_with_fibers_at(&version, &run, &frame, &activity, Vec::new(), 100).await;
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            1,
+            "scheduling the retry is one Activity write"
+        );
+        let Object::Activity(waiting) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(waiting.status.state, ActivityState::Running);
+        let Some(ActivityRuntime::Map(runtime)) = &waiting.status.runtime else {
+            panic!("the retry keeps its Map runtime");
+        };
+        let plan = runtime
+            .plan
+            .as_ref()
+            .expect("the empty plan is kept for the retry");
+        assert!(plan.selected_items.is_empty());
+        assert_eq!(runtime.attempt, 1);
+        assert_eq!(runtime.progress.attempt, 0);
+        assert_eq!(runtime.retrier_attempts, vec![1]);
+        assert_eq!(runtime.next_attempt_at, Some(105));
     }
 
     /// A Parallel opens one frame per branch, each owned by the step and carrying its branch index and the

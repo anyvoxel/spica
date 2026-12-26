@@ -1563,6 +1563,7 @@ mod tests {
                 variables: Map::new(),
                 index: Some(0),
                 start_at: Some(path("Each").item_processor().state("Work")),
+                attempt: 0,
                 stop: None,
             },
             status: FiberStatus {
@@ -1721,6 +1722,7 @@ mod tests {
                 variables: Map::new(),
                 index: Some(index),
                 start_at,
+                attempt: 0,
                 stop: None,
             },
             status: FiberStatus {

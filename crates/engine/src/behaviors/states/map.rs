@@ -1,12 +1,13 @@
 use async_trait::async_trait;
 use serde_json::{Map, Value};
 use spica_asl::{
-    CompiledMapMaxConcurrency, CompiledMapState, IntOrExpr, MapItems, MapToleratedFailurePercentage,
+    CompiledCatcher, CompiledMapMaxConcurrency, CompiledMapState, CompiledRetrier, IntOrExpr,
+    MapItems, MapToleratedFailurePercentage,
 };
 use spica_protocol::{
     Activity, ActivityRuntime, ActivityState, Completion, Continuation, Ending, ExecutionState,
     Fiber, FiberOwner, FiberSpec, FiberStatus, MapActivityPlan, MapActivityProgress,
-    MapActivityRuntime, ObjectKey, ObjectKind, ObjectMeta, ObjectName, StopCause,
+    MapActivityRuntime, ObjectKey, ObjectKind, ObjectMeta, ObjectName, StopCause, Termination,
 };
 use spica_storage::FiberFilter;
 use tracing::{debug, error, info, warn};
@@ -27,6 +28,14 @@ pub(crate) struct MapStateReconciler<'a> {
     pub(super) state: &'a CompiledMapState,
 }
 
+/// The failure that ends one Map attempt, and the item frames that attempt leaves behind.
+struct MapAttemptFailure<'a> {
+    error: Option<String>,
+    cause: Option<String>,
+    children: &'a [Fiber],
+    cleanup_before_end: bool,
+}
+
 #[async_trait]
 impl StateReconciler for MapStateReconciler<'_> {
     async fn reconcile(
@@ -40,46 +49,76 @@ impl StateReconciler for MapStateReconciler<'_> {
         }
         let continuation = to_continuation(&map.transition);
 
-        let mut children = ctx
+        let mut all_children = ctx
             .txn()
             .list_fibers(FiberFilter::owned_by(FiberOwner::Activity(
                 activity.meta.reference(),
             )))
             .await?;
-        children.sort_by_key(|child| child.spec.index.unwrap_or(u64::MAX));
+        all_children.sort_by_key(|child| child.spec.index.unwrap_or(u64::MAX));
 
-        let (mut runtime, runtime_new) = match activity.status.runtime.take() {
-            Some(ActivityRuntime::Map(runtime)) => (runtime, false),
-            None if children.is_empty() => match self.build_runtime(ctx.evaluator(), &activity) {
-                Ok(Some(runtime)) => (runtime, true),
-                Ok(None) => {
-                    return self
-                        .complete_activity_as_succeed(ctx, activity, Vec::new(), continuation)
-                        .await;
-                }
-                Err(cause) => {
-                    return ctx
-                        .complete_activity_as_failure(
-                            activity,
-                            Some(QUERY_EVALUATION_ERROR.to_string()),
-                            Some(cause),
-                        )
-                        .await;
-                }
-            },
+        let (mut runtime, mut runtime_new) = match activity.status.runtime.take() {
+            Some(ActivityRuntime::Map(runtime)) => {
+                let Some(runtime) = self
+                    .advance_retry_wait(ctx, &activity, runtime, &all_children)
+                    .await?
+                else {
+                    return Ok(());
+                };
+                (runtime, false)
+            }
+            None if all_children.is_empty() => (Self::unplanned_runtime(), true),
             None => {
                 warn!(
                     activity = %activity.meta.key(),
-                    items = children.len(),
+                    items = all_children.len(),
                     "a running map had no runtime plan; restoring an unlimited plan from its item frames"
                 );
-                (Self::runtime_from_children(&children), true)
+                (Self::runtime_from_children(&all_children), true)
             }
         };
+        if runtime.plan.is_none() {
+            match self.evaluate_plan(ctx.evaluator(), &activity) {
+                Ok(plan) => {
+                    runtime.plan = Some(plan);
+                    runtime_new = true;
+                }
+                Err(cause) => {
+                    warn!(
+                        activity = %activity.meta.key(),
+                        attempt = runtime.attempt,
+                        cause = %cause,
+                        "a map plan evaluation failed"
+                    );
+                    return self
+                        .fail_map_attempt(
+                            ctx,
+                            activity,
+                            runtime,
+                            MapAttemptFailure {
+                                error: Some(QUERY_EVALUATION_ERROR.to_string()),
+                                cause: Some(cause),
+                                children: &all_children,
+                                cleanup_before_end: false,
+                            },
+                        )
+                        .await;
+                }
+            }
+        }
+        let plan = runtime
+            .plan
+            .as_ref()
+            .expect("a map runtime has an evaluated plan before use");
+        let children: Vec<Fiber> = all_children
+            .into_iter()
+            .filter(|child| child.spec.attempt == runtime.attempt)
+            .collect();
 
-        let total = runtime.plan.selected_items.len();
+        let total = plan.selected_items.len();
         let mut outputs = vec![None; total];
         let mut progress = MapActivityProgress {
+            attempt: runtime.attempt,
             started: children.len() as u64,
             succeeded: 0,
             failed: 0,
@@ -144,23 +183,24 @@ impl StateReconciler for MapStateReconciler<'_> {
                 }
             }
         }
-        if progress.failed > runtime.plan.tolerated_failures {
+        if progress.failed > plan.tolerated_failures {
             let Some((error, cause)) = first_failure else {
                 return Ok(());
             };
-            info!(
-                activity = %activity.meta.key(),
-                failed = progress.failed,
-                tolerated = runtime.plan.tolerated_failures,
-                "a map exceeded its tolerated failures and is completing"
-            );
-            activity.enter_completing(
-                Value::Null,
-                Continuation::End(Ending::Fail { error, cause }),
-                None,
-            );
-            ctx.txn().update_activity(activity).await;
-            return Ok(());
+            runtime.progress = progress;
+            return self
+                .fail_map_attempt(
+                    ctx,
+                    activity,
+                    runtime,
+                    MapAttemptFailure {
+                        error,
+                        cause,
+                        children: &children,
+                        cleanup_before_end: true,
+                    },
+                )
+                .await;
         }
         if unexpected_stop {
             return Ok(());
@@ -195,12 +235,12 @@ impl StateReconciler for MapStateReconciler<'_> {
             }
             let outputs = outputs.into_iter().flatten().collect();
             return self
-                .complete_activity_as_succeed(ctx, activity, outputs, continuation)
+                .complete_activity_as_succeed(ctx, activity, outputs, continuation, runtime)
                 .await;
         }
 
         let pending = total - runtime.progress.started as usize;
-        let free = match runtime.plan.max_concurrency {
+        let free = match plan.max_concurrency {
             Some(limit) => usize::try_from(limit.saturating_sub(active)).unwrap_or(usize::MAX),
             None => pending,
         };
@@ -221,14 +261,14 @@ impl StateReconciler for MapStateReconciler<'_> {
         }
 
         let first_index = runtime.progress.started as usize;
-        let launched: Vec<(u64, Value)> = runtime.plan.selected_items
-            [first_index..first_index + to_launch]
+        let launched: Vec<(u64, Value)> = plan.selected_items[first_index..first_index + to_launch]
             .iter()
             .cloned()
             .enumerate()
             .map(|(offset, item)| ((first_index + offset) as u64, item))
             .collect();
         runtime.progress.started += to_launch as u64;
+        let attempt = runtime.attempt;
         let activity_key = activity.meta.key();
         let execution = activity.spec.execution.clone();
         let owner = activity.meta.reference();
@@ -252,6 +292,7 @@ impl StateReconciler for MapStateReconciler<'_> {
                     variables: variables.clone(),
                     index: Some(index),
                     start_at: Some(map.item_processor.clone()),
+                    attempt,
                     stop: None,
                 },
                 status: FiberStatus {
@@ -363,33 +404,277 @@ impl StateReconciler for MapStateReconciler<'_> {
 }
 
 impl MapStateReconciler<'_> {
-    /// Evaluate the state's plan once, before any item frame exists. `None` means there are no items and
-    /// the state can complete immediately.
-    fn build_runtime(
+    /// Wait out a scheduled retry: item frames from earlier attempts are asked to stop in bounded
+    /// batches, and the prepared attempt starts only after every one is terminal and the backoff has
+    /// elapsed.
+    async fn advance_retry_wait(
+        &self,
+        ctx: &mut ReconcileCtx<'_>,
+        activity: &Activity,
+        mut runtime: MapActivityRuntime,
+        all_children: &[Fiber],
+    ) -> Result<Option<MapActivityRuntime>, ExecutionError> {
+        let Some(next_attempt_at) = runtime.next_attempt_at else {
+            return Ok(Some(runtime));
+        };
+        let now = ctx.now();
+        if now < next_attempt_at {
+            ctx.schedule_activity_wakeup(activity.meta.key(), next_attempt_at);
+        }
+        let unfinished: Vec<&Fiber> = all_children
+            .iter()
+            .filter(|child| {
+                child.spec.attempt < runtime.attempt && !child.status.state.is_terminal()
+            })
+            .collect();
+        if !unfinished.is_empty() {
+            let failed_attempt = runtime.attempt.saturating_sub(1);
+            let reason = format!(
+                "the Map state {:?} attempt {} is preparing attempt {} and no longer needs its item frames",
+                activity.spec.state.state_name(),
+                failed_attempt,
+                runtime.attempt
+            );
+            let marked =
+                mark_unfinished_children_for_cleanup(ctx, all_children, runtime.attempt, &reason)
+                    .await?;
+            if marked > 0 {
+                info!(
+                    activity = %activity.meta.key(),
+                    failed_attempt,
+                    attempt = runtime.attempt,
+                    next_attempt_at,
+                    unfinished = unfinished.len(),
+                    marked,
+                    "marked item frames from a failed map attempt for cleanup"
+                );
+            } else {
+                debug!(
+                    activity = %activity.meta.key(),
+                    failed_attempt,
+                    attempt = runtime.attempt,
+                    unfinished = unfinished.len(),
+                    "waiting for marked item frames to settle before retrying a map"
+                );
+            }
+            return Ok(None);
+        }
+        if now < next_attempt_at {
+            debug!(
+                activity = %activity.meta.key(),
+                attempt = runtime.attempt,
+                next_attempt_at,
+                "a map retry is waiting for its backoff"
+            );
+            return Ok(None);
+        }
+        runtime.progress = MapActivityProgress {
+            attempt: runtime.attempt,
+            started: 0,
+            succeeded: 0,
+            failed: 0,
+        };
+        runtime.next_attempt_at = None;
+        info!(
+            activity = %activity.meta.key(),
+            attempt = runtime.attempt,
+            "a map state started its next attempt"
+        );
+        Ok(Some(runtime))
+    }
+
+    /// Apply Map Retry and Catch to a failed attempt; without either, the step completes as a failure.
+    async fn fail_map_attempt(
+        &self,
+        ctx: &mut ReconcileCtx<'_>,
+        mut activity: Activity,
+        mut runtime: MapActivityRuntime,
+        failure: MapAttemptFailure<'_>,
+    ) -> Result<(), ExecutionError> {
+        let MapAttemptFailure {
+            error,
+            cause,
+            children,
+            cleanup_before_end,
+        } = failure;
+        if let Some(retrier) = self.matching_retrier(error.as_deref(), &runtime) {
+            let (index, retrier, used) = retrier;
+            if i64::from(used) < retrier.max_attempts {
+                let delay = retry_delay_seconds(retrier, used);
+                let next_attempt_at = ctx.now().saturating_add(delay);
+                let used_after = used.saturating_add(1);
+                let attempt = runtime.attempt;
+                let next_attempt = attempt.saturating_add(1);
+                if runtime.retrier_attempts.len() <= index {
+                    runtime.retrier_attempts.resize(index + 1, 0);
+                }
+                runtime.retrier_attempts[index] = used_after;
+                runtime.attempt = next_attempt;
+                runtime.next_attempt_at = Some(next_attempt_at);
+                let max_attempts = retrier.max_attempts;
+                let state_name = activity.spec.state.state_name().to_string();
+                let activity_key = activity.meta.key();
+                activity.status.runtime = Some(ActivityRuntime::Map(runtime));
+                ctx.txn().update_activity(activity).await;
+                let detail = failure_detail(&error, &cause);
+                let reason = format!(
+                    "the Map state {state_name:?} attempt {attempt} failed and is preparing attempt {next_attempt}: {detail}"
+                );
+                let marked =
+                    mark_unfinished_children_for_cleanup(ctx, children, next_attempt, &reason)
+                        .await?;
+                info!(
+                    activity = %activity_key,
+                    attempt,
+                    next_attempt,
+                    retrier = index,
+                    used = used_after,
+                    max_attempts,
+                    next_attempt_at,
+                    marked,
+                    "a map state scheduled a retry"
+                );
+                return Ok(());
+            }
+            info!(
+                activity = %activity.meta.key(),
+                retrier = index,
+                used,
+                max_attempts = retrier.max_attempts,
+                "a map retrier is exhausted; evaluating catch"
+            );
+        }
+
+        if let Some(catcher) = self.matching_catcher(error.as_deref()) {
+            let error_output = caught_error_output(error, cause);
+            let state_name = activity.spec.state.state_name();
+            let output = match ctx.evaluator().evaluate_catcher_output(
+                &activity,
+                &error_output,
+                &catcher.output,
+                format!("the Output of the Catch for {state_name:?}"),
+            ) {
+                Ok(output) => output,
+                Err(cause) => {
+                    return enter_failure_after_cleanup(
+                        ctx,
+                        activity,
+                        QUERY_EVALUATION_ERROR,
+                        cause,
+                    )
+                    .await;
+                }
+            };
+            let assigned = match ctx.evaluator().evaluate_catcher_assign(
+                &activity,
+                &error_output,
+                &catcher.assign,
+                format!("the Assign of the Catch for {state_name:?}"),
+            ) {
+                Ok(assigned) => assigned,
+                Err(cause) => {
+                    return enter_failure_after_cleanup(
+                        ctx,
+                        activity,
+                        QUERY_EVALUATION_ERROR,
+                        cause,
+                    )
+                    .await;
+                }
+            };
+            info!(
+                activity = %activity.meta.key(),
+                next = ?catcher.next,
+                "a map state matched a catcher"
+            );
+            activity.enter_completing(output, Continuation::Next(catcher.next.clone()), assigned);
+            ctx.txn().update_activity(activity).await;
+            return Ok(());
+        }
+
+        info!(
+            activity = %activity.meta.key(),
+            failed = runtime.progress.failed,
+            "a map attempt failed with no retry or catch left"
+        );
+        if cleanup_before_end {
+            activity.enter_completing(
+                Value::Null,
+                Continuation::End(Ending::Fail { error, cause }),
+                None,
+            );
+            ctx.txn().update_activity(activity).await;
+            Ok(())
+        } else {
+            ctx.complete_activity_as_failure(activity, error, cause)
+                .await
+        }
+    }
+
+    fn matching_retrier<'a>(
+        &'a self,
+        error: Option<&str>,
+        runtime: &MapActivityRuntime,
+    ) -> Option<(usize, &'a CompiledRetrier, u32)> {
+        self.state
+            .retry
+            .iter()
+            .enumerate()
+            .find(|(_, retrier)| error_matches(error, &retrier.error_equals))
+            .map(|(index, retrier)| {
+                (
+                    index,
+                    retrier,
+                    runtime.retrier_attempts.get(index).copied().unwrap_or(0),
+                )
+            })
+    }
+
+    fn matching_catcher(&self, error: Option<&str>) -> Option<&CompiledCatcher> {
+        self.state
+            .catch
+            .iter()
+            .find(|catcher| error_matches(error, &catcher.error_equals))
+    }
+
+    /// Evaluate the state's plan once for the Activity, before any item frame exists.
+    fn evaluate_plan(
         &self,
         evaluator: &Evaluator,
         activity: &Activity,
-    ) -> Result<Option<MapActivityRuntime>, String> {
+    ) -> Result<MapActivityPlan, String> {
         let items = self.evaluate_items(evaluator, activity)?;
         if items.is_empty() {
-            return Ok(None);
+            return Ok(MapActivityPlan {
+                selected_items: Vec::new(),
+                max_concurrency: None,
+                tolerated_failures: 0,
+            });
         }
         let selected_items = self.select_items(evaluator, activity, items)?;
         let max_concurrency = self.resolve_max_concurrency(evaluator, activity)?;
         let tolerated_failures =
             self.resolve_tolerated_failures(evaluator, activity, selected_items.len())?;
-        Ok(Some(MapActivityRuntime {
-            plan: MapActivityPlan {
-                selected_items,
-                max_concurrency,
-                tolerated_failures,
-            },
+        Ok(MapActivityPlan {
+            selected_items,
+            max_concurrency,
+            tolerated_failures,
+        })
+    }
+
+    fn unplanned_runtime() -> MapActivityRuntime {
+        MapActivityRuntime {
+            plan: None,
             progress: MapActivityProgress {
+                attempt: 0,
                 started: 0,
                 succeeded: 0,
                 failed: 0,
             },
-        }))
+            attempt: 0,
+            retrier_attempts: Vec::new(),
+            next_attempt_at: None,
+        }
     }
 
     /// A running Map from before runtime plans existed has already opened every item frame, so its plan is
@@ -406,16 +691,20 @@ impl MapStateReconciler<'_> {
             *slot = child.spec.input.clone().unwrap_or(Value::Null);
         }
         MapActivityRuntime {
-            plan: MapActivityPlan {
+            plan: Some(MapActivityPlan {
                 selected_items,
                 max_concurrency: None,
                 tolerated_failures: 0,
-            },
+            }),
             progress: MapActivityProgress {
+                attempt: 0,
                 started: children.len() as u64,
                 succeeded: 0,
                 failed: 0,
             },
+            attempt: 0,
+            retrier_attempts: Vec::new(),
+            next_attempt_at: None,
         }
     }
 
@@ -536,42 +825,53 @@ impl MapStateReconciler<'_> {
         mut activity: Activity,
         outputs: Vec<Value>,
         continuation: Continuation,
+        runtime: MapActivityRuntime,
     ) -> Result<(), ExecutionError> {
         let map = self.state;
         let count = outputs.len();
-        // TODO(map): `$states.result` is not in scope for this Output and Assign yet: a definition reading
-        // the item results there is not supported.
-        let output = match &map.output {
-            Some(value) => match ctx.evaluator().evaluate_field(
-                &activity,
-                format!("the Output of {:?}", activity.spec.state.state_name()),
-                value,
-            ) {
-                Ok(output) => output,
-                Err(cause) => {
-                    return ctx
-                        .complete_activity_as_failure(
-                            activity,
-                            Some(QUERY_EVALUATION_ERROR.to_string()),
-                            Some(cause),
-                        )
-                        .await;
-                }
-            },
-            None => Value::Array(outputs),
-        };
-        let assigned = match ctx.evaluator().evaluate_assign(
+        let result = Value::Array(outputs);
+        let output = match ctx.evaluator().evaluate_output_with_result(
             &activity,
+            &result,
+            &map.output,
+            format!("the Output of {:?}", activity.spec.state.state_name()),
+        ) {
+            Ok(output) => output,
+            Err(cause) => {
+                return self
+                    .fail_map_attempt(
+                        ctx,
+                        activity,
+                        runtime,
+                        MapAttemptFailure {
+                            error: Some(QUERY_EVALUATION_ERROR.to_string()),
+                            cause: Some(cause),
+                            children: &[],
+                            cleanup_before_end: false,
+                        },
+                    )
+                    .await;
+            }
+        };
+        let assigned = match ctx.evaluator().evaluate_assign_with_result(
+            &activity,
+            &result,
             &map.assign,
             format!("the Assign of {:?}", activity.spec.state.state_name()),
         ) {
             Ok(assigned) => assigned,
             Err(cause) => {
-                return ctx
-                    .complete_activity_as_failure(
+                return self
+                    .fail_map_attempt(
+                        ctx,
                         activity,
-                        Some(QUERY_EVALUATION_ERROR.to_string()),
-                        Some(cause),
+                        runtime,
+                        MapAttemptFailure {
+                            error: Some(QUERY_EVALUATION_ERROR.to_string()),
+                            cause: Some(cause),
+                            children: &[],
+                            cleanup_before_end: false,
+                        },
                     )
                     .await;
             }
@@ -644,6 +944,105 @@ impl MapStateReconciler<'_> {
     }
 }
 
+/// How many old item frames one look asks to stop while preparing a retry.
+const MAX_MAP_RETRY_CHILD_STOPS_PER_LOOK: usize = 100;
+
+fn error_matches(error: Option<&str>, error_equals: &[String]) -> bool {
+    error_equals
+        .iter()
+        .any(|candidate| match candidate.as_str() {
+            "States.ALL" => true,
+            "States.TaskFailed" => error != Some("States.Timeout"),
+            name => error == Some(name),
+        })
+}
+
+/// Delay before the retry that follows `used` prior retries, capped by `MaxDelaySeconds`.
+fn retry_delay_seconds(retrier: &CompiledRetrier, used: u32) -> i64 {
+    let interval = retrier.interval_seconds.max(0) as f64;
+    let rate = retrier
+        .backoff_rate
+        .as_f64()
+        .filter(|rate| rate.is_finite() && *rate >= 0.0)
+        .unwrap_or(1.0);
+    let mut delay = interval * rate.powi(used.min(i32::MAX as u32) as i32);
+    if let Some(max_delay) = retrier.max_delay_seconds.filter(|max| *max >= 0) {
+        delay = delay.min(max_delay as f64);
+    }
+    if !delay.is_finite() || delay <= 0.0 {
+        return 0;
+    }
+    delay.min(i64::MAX as f64) as i64
+}
+
+fn caught_error_output(error: Option<String>, cause: Option<String>) -> Value {
+    let mut output = Map::new();
+    if let Some(error) = error {
+        output.insert("Error".to_string(), Value::String(error));
+    }
+    if let Some(cause) = cause {
+        output.insert("Cause".to_string(), Value::String(cause));
+    }
+    Value::Object(output)
+}
+
+fn failure_detail(error: &Option<String>, cause: &Option<String>) -> String {
+    match (error, cause) {
+        (Some(error), Some(cause)) => format!("{error}: {cause}"),
+        (Some(error), None) => error.clone(),
+        (None, Some(cause)) => cause.clone(),
+        (None, None) => "the attempt failed".to_string(),
+    }
+}
+
+async fn mark_unfinished_children_for_cleanup(
+    ctx: &mut ReconcileCtx<'_>,
+    children: &[Fiber],
+    before_attempt: u32,
+    reason: &str,
+) -> Result<usize, ExecutionError> {
+    let cause = StopCause::Terminate(Termination::cleanup(reason.to_string()));
+    let unmarked: Vec<&Fiber> = children
+        .iter()
+        .filter(|child| {
+            child.spec.attempt < before_attempt
+                && !child.status.state.is_terminal()
+                && child.spec.stop.is_none()
+        })
+        .take(MAX_MAP_RETRY_CHILD_STOPS_PER_LOOK)
+        .collect();
+    let marked = unmarked.len();
+    for child in unmarked {
+        let mut child = child.clone();
+        child.spec.stop = Some(cause.clone());
+        ctx.txn().update_fiber(child).await;
+    }
+    Ok(marked)
+}
+
+async fn enter_failure_after_cleanup(
+    ctx: &mut ReconcileCtx<'_>,
+    mut activity: Activity,
+    error: &str,
+    cause: String,
+) -> Result<(), ExecutionError> {
+    info!(
+        activity = %activity.meta.key(),
+        error,
+        "a map catch expression could not be evaluated"
+    );
+    activity.enter_completing(
+        Value::Null,
+        Continuation::End(Ending::Fail {
+            error: Some(error.to_string()),
+            cause: Some(cause),
+        }),
+        None,
+    );
+    ctx.txn().update_activity(activity).await;
+    Ok(())
+}
+
 /// JSONata yields numbers as floats, so an integral float is accepted as a non-negative integer too.
 fn evaluated_non_negative_integer(value: &Value) -> Option<u64> {
     let Value::Number(number) = value else {
@@ -666,4 +1065,54 @@ fn evaluated_percentage(value: &Value) -> Option<f64> {
     };
     let percentage = number.as_f64()?;
     (percentage.is_finite() && (0.0..=100.0).contains(&percentage)).then_some(percentage)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn retrier(interval: i64, backoff: f64, max_delay: Option<i64>) -> CompiledRetrier {
+        CompiledRetrier {
+            error_equals: vec!["States.ALL".to_string()],
+            interval_seconds: interval,
+            max_attempts: 5,
+            backoff_rate: serde_json::Number::from_f64(backoff).expect("a finite rate"),
+            max_delay_seconds: max_delay,
+            jitter_strategy: None,
+        }
+    }
+
+    #[test]
+    fn retry_delay_applies_exponential_backoff_and_max_delay() {
+        let retrier = retrier(2, 3.0, Some(10));
+
+        assert_eq!(retry_delay_seconds(&retrier, 0), 2);
+        assert_eq!(retry_delay_seconds(&retrier, 1), 6);
+        assert_eq!(retry_delay_seconds(&retrier, 2), 10);
+        assert_eq!(retry_delay_seconds(&retrier, 30), 10);
+    }
+
+    #[test]
+    fn retry_delay_truncates_fractional_seconds_like_the_reference() {
+        let retrier = retrier(1, 1.5, None);
+
+        assert_eq!(retry_delay_seconds(&retrier, 0), 1);
+        assert_eq!(retry_delay_seconds(&retrier, 1), 1);
+        assert_eq!(retry_delay_seconds(&retrier, 2), 2);
+    }
+
+    #[test]
+    fn error_matching_honors_wildcards_and_exact_names() {
+        assert!(error_matches(Some("Boom"), &["States.ALL".to_string()]));
+        assert!(error_matches(
+            Some("Boom"),
+            &["States.TaskFailed".to_string()]
+        ));
+        assert!(!error_matches(
+            Some("States.Timeout"),
+            &["States.TaskFailed".to_string()]
+        ));
+        assert!(error_matches(Some("Boom"), &["Boom".to_string()]));
+        assert!(!error_matches(Some("Other"), &["Boom".to_string()]));
+    }
 }
