@@ -1260,6 +1260,7 @@ mod tests {
                 state,
                 definition: Box::new(definition),
                 input: json!({}),
+                execution: run.meta.reference(),
                 variables: Map::new(),
                 stop: None,
             },

@@ -30,7 +30,6 @@ impl StateReconciler for ParallelStateReconciler<'_> {
         &self,
         ctx: &mut ReconcileCtx<'_>,
         mut activity: Activity,
-        fiber: &Fiber,
     ) -> Result<(), ExecutionError> {
         let parallel = self.state;
         if activity.status.state != ActivityState::Running {
@@ -47,7 +46,7 @@ impl StateReconciler for ParallelStateReconciler<'_> {
             )))
             .await?;
         if children.is_empty() {
-            return Self::start_child_fibers(ctx, activity, parallel, fiber).await;
+            return self.start_child_fibers(ctx, activity).await;
         }
 
         // Each result sits at the index its frame carries, so the array order comes from the indices
@@ -300,11 +299,11 @@ impl ParallelStateReconciler<'_> {
     /// Open one child frame per branch. Each frame carries the branches' input and its branch index, so the
     /// frame runs the branch's machine like a run runs a definition and its result keeps its place.
     async fn start_child_fibers(
+        &self,
         ctx: &mut ReconcileCtx<'_>,
         activity: Activity,
-        parallel: &CompiledParallelState,
-        fiber: &Fiber,
     ) -> Result<(), ExecutionError> {
+        let parallel = self.state;
         let input = match &parallel.arguments {
             Some(value) => match ctx.evaluator().evaluate_field(
                 &activity,
@@ -328,7 +327,7 @@ impl ParallelStateReconciler<'_> {
         };
 
         let now = ctx.now();
-        let execution = fiber.spec.execution.clone();
+        let execution = activity.spec.execution.clone();
         let owner = activity.meta.reference();
         let count = parallel.branches.len();
         for (index, start_at) in parallel.branches.iter().enumerate() {

@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use serde_json::Value;
 use spica_asl::{CompiledChoiceCondition, CompiledChoiceState};
-use spica_protocol::{Activity, Continuation, Fiber};
+use spica_protocol::{Activity, Continuation};
 use tracing::debug;
 
 use crate::error::ExecutionError;
@@ -21,7 +21,6 @@ impl StateReconciler for ChoiceStateReconciler<'_> {
         &self,
         ctx: &mut ReconcileCtx<'_>,
         mut activity: Activity,
-        _fiber: &Fiber,
     ) -> Result<(), ExecutionError> {
         let choice = self.state;
         let mut selected = None;

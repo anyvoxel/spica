@@ -7,8 +7,8 @@
 use async_trait::async_trait;
 
 use spica_protocol::{
-    Activity, ActivityKind, Execution, ExecutionError, Fiber, FiberKind, FiberOwner, Flow,
-    FlowVersion, Job, ObjectKey, ObjectRef,
+    Activity, ActivityKind, Execution, ExecutionError, ExecutionKind, Fiber, FiberKind, FiberOwner,
+    Flow, FlowVersion, Job, ObjectKey, ObjectRef,
 };
 
 /// What a Fiber listing keeps. Every criterion that is set must match; no criteria means every row.
@@ -44,6 +44,7 @@ impl FiberFilter {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ActivityFilter {
     owner: Option<ObjectRef<FiberKind>>,
+    execution: Option<ObjectRef<ExecutionKind>>,
 }
 
 impl ActivityFilter {
@@ -54,11 +55,26 @@ impl ActivityFilter {
 
     /// Keep only Activities owned by one Fiber incarnation.
     pub fn owned_by(owner: ObjectRef<FiberKind>) -> Self {
-        Self { owner: Some(owner) }
+        Self {
+            owner: Some(owner),
+            ..Self::default()
+        }
+    }
+
+    /// Keep only Activities that belong to one Execution incarnation.
+    pub fn in_execution(execution: ObjectRef<ExecutionKind>) -> Self {
+        Self {
+            execution: Some(execution),
+            ..Self::default()
+        }
     }
 
     pub fn owner(&self) -> Option<&ObjectRef<FiberKind>> {
         self.owner.as_ref()
+    }
+
+    pub fn execution(&self) -> Option<&ObjectRef<ExecutionKind>> {
+        self.execution.as_ref()
     }
 
     /// Whether `activity` satisfies every criterion this filter sets.
@@ -66,6 +82,10 @@ impl ActivityFilter {
         self.owner
             .as_ref()
             .is_none_or(|owner| &activity.meta.owner == owner)
+            && self
+                .execution
+                .as_ref()
+                .is_none_or(|execution| &activity.spec.execution == execution)
     }
 }
 
@@ -73,6 +93,7 @@ impl ActivityFilter {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct JobFilter {
     owner: Option<ObjectRef<ActivityKind>>,
+    execution: Option<ObjectRef<ExecutionKind>>,
 }
 
 impl JobFilter {
@@ -83,11 +104,26 @@ impl JobFilter {
 
     /// Keep only Jobs owned by one Activity incarnation.
     pub fn owned_by(owner: ObjectRef<ActivityKind>) -> Self {
-        Self { owner: Some(owner) }
+        Self {
+            owner: Some(owner),
+            ..Self::default()
+        }
+    }
+
+    /// Keep only Jobs that belong to one Execution incarnation.
+    pub fn in_execution(execution: ObjectRef<ExecutionKind>) -> Self {
+        Self {
+            execution: Some(execution),
+            ..Self::default()
+        }
     }
 
     pub fn owner(&self) -> Option<&ObjectRef<ActivityKind>> {
         self.owner.as_ref()
+    }
+
+    pub fn execution(&self) -> Option<&ObjectRef<ExecutionKind>> {
+        self.execution.as_ref()
     }
 
     /// Whether `job` satisfies every criterion this filter sets.
@@ -95,6 +131,10 @@ impl JobFilter {
         self.owner
             .as_ref()
             .is_none_or(|owner| &job.meta.owner == owner)
+            && self
+                .execution
+                .as_ref()
+                .is_none_or(|execution| &job.spec.execution == execution)
     }
 }
 

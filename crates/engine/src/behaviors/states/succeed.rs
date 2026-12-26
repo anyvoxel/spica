@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use spica_asl::CompiledSucceedState;
-use spica_protocol::{Activity, Continuation, Ending, Fiber};
+use spica_protocol::{Activity, Continuation, Ending};
 use tracing::debug;
 
 use crate::error::ExecutionError;
@@ -20,7 +20,6 @@ impl StateReconciler for SucceedStateReconciler<'_> {
         &self,
         ctx: &mut ReconcileCtx<'_>,
         mut activity: Activity,
-        _fiber: &Fiber,
     ) -> Result<(), ExecutionError> {
         let succeed = self.state;
         let output = match ctx.evaluator().evaluate_output(

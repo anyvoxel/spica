@@ -30,7 +30,6 @@ impl StateReconciler for MapStateReconciler<'_> {
         &self,
         ctx: &mut ReconcileCtx<'_>,
         activity: Activity,
-        fiber: &Fiber,
     ) -> Result<(), ExecutionError> {
         let map = self.state;
         if activity.status.state != ActivityState::Running {
@@ -47,9 +46,7 @@ impl StateReconciler for MapStateReconciler<'_> {
             )))
             .await?;
         if children.is_empty() {
-            return self
-                .start_child_fibers(ctx, activity, fiber, continuation)
-                .await;
+            return self.start_child_fibers(ctx, activity, continuation).await;
         }
 
         // Each result sits at the index its frame carries, so the array order comes from the indices
@@ -135,7 +132,8 @@ impl StateReconciler for MapStateReconciler<'_> {
         }
 
         let outputs = outputs.into_iter().flatten().collect();
-        Self::complete_activity_as_succeed(ctx, activity, map, outputs, continuation).await
+        self.complete_activity_as_succeed(ctx, activity, outputs, continuation)
+            .await
     }
 
     /// A marked Map marks the item frames it owns and stays until each has removed itself.
@@ -267,7 +265,6 @@ impl MapStateReconciler<'_> {
         &self,
         ctx: &mut ReconcileCtx<'_>,
         activity: Activity,
-        fiber: &Fiber,
         continuation: Continuation,
     ) -> Result<(), ExecutionError> {
         let map = self.state;
@@ -284,18 +281,13 @@ impl MapStateReconciler<'_> {
             }
         };
         if items.is_empty() {
-            return Self::complete_activity_as_succeed(
-                ctx,
-                activity,
-                map,
-                Vec::new(),
-                continuation,
-            )
-            .await;
+            return self
+                .complete_activity_as_succeed(ctx, activity, Vec::new(), continuation)
+                .await;
         }
 
         let now = ctx.now();
-        let execution = fiber.spec.execution.clone();
+        let execution = activity.spec.execution.clone();
         let owner = activity.meta.reference();
         let count = items.len();
         for (index, item) in items.into_iter().enumerate() {
@@ -328,12 +320,13 @@ impl MapStateReconciler<'_> {
     /// Evaluate the state's data boundary over the item results — the declared `Output` or the results
     /// themselves, which is the empty array when there are no items — and record the step's completion.
     async fn complete_activity_as_succeed(
+        &self,
         ctx: &mut ReconcileCtx<'_>,
         mut activity: Activity,
-        map: &CompiledMapState,
         outputs: Vec<Value>,
         continuation: Continuation,
     ) -> Result<(), ExecutionError> {
+        let map = self.state;
         let count = outputs.len();
         // TODO(map): `$states.result` is not in scope for this Output and Assign yet: a definition reading
         // the item results there is not supported.

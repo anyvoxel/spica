@@ -1,5 +1,4 @@
 use async_trait::async_trait;
-use tracing::error;
 
 use spica_protocol::{ActivityState, ChangeKind, Event, FiberOwner, Object, ObjectKey};
 
@@ -101,19 +100,8 @@ impl Task for ActivityReconciler {
         if activity.status.state != ActivityState::Running {
             return Ok(());
         }
-        // The frame supplies the execution context child frames and jobs are named under. Its stop and
-        // deletion reach this step as writes to this row, so they are not read from the frame here.
-        let fiber_key = ObjectKey::from(&activity.meta.owner);
-        let Some(fiber) = ctx.txn().get_fiber(&fiber_key).await? else {
-            error!(
-                activity = %self.key,
-                fiber = %fiber_key,
-                "the fiber owning an activity no longer exists"
-            );
-            return Ok(());
-        };
         states::StateMachine::for_activity(&activity)
-            .reconcile(ctx, activity, &fiber)
+            .reconcile(ctx, activity)
             .await
     }
 }
@@ -284,6 +272,7 @@ mod tests {
                 state: path,
                 definition: Box::new(definition),
                 input: execution.spec.input.clone(),
+                execution: execution.meta.reference(),
                 variables: frame.variables(),
                 stop: None,
             },
@@ -440,6 +429,7 @@ mod tests {
             spec: JobSpec {
                 resource: "take-orders".to_string(),
                 arguments: json!({"order": "a"}),
+                execution: activity.spec.execution.clone(),
                 stop: None,
             },
             status: JobStatus { state },

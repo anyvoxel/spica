@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use spica_asl::{CompiledState, StatePath};
 
+use crate::execution::ExecutionKind;
 use crate::fiber::FiberKind;
 use crate::object::{ObjectKind, ObjectKindMarker, ObjectMeta, ObjectRef};
 use crate::stop::{StopCause, Termination};
@@ -38,12 +39,11 @@ pub struct ActivitySpec {
     pub definition: Box<CompiledState>,
     /// The input snapshot it was started with, taken from its Execution.
     pub input: Value,
-
-    // TODO：缺少一个关联到哪个 Execution 的字段
-
-    // TODO：这个注释是有问题的，不应该是 taken from its Execution, 其次，Activity 是否不需要保存这个 variables 对象，直接从 Fiber 对象获取就可以？
-    /// The variables in scope when it was activated, taken from its Execution. Together with `input` this
-    /// is everything the state's expressions can read, fixed at entry.
+    /// The Execution this Activity advances. Resolution is by uid, so a recreated run is not followed.
+    pub execution: ObjectRef<ExecutionKind>,
+    /// The variables in scope when it was activated, snapshotted from its owning frame. Together with
+    /// `input` this is everything the state's expressions can read, fixed at entry so the step never
+    /// follows variables a later step assigns.
     #[serde(default)]
     pub variables: Map<String, Value>,
     /// The stop this step is under: the owning frame asked for it, or the step itself decided to terminate.
@@ -215,6 +215,10 @@ mod tests {
                 state: path("Init"),
                 definition: Box::new(compiled_state()),
                 input: json!({"order": "a"}),
+                execution: ObjectRef::<ExecutionKind>::new(
+                    execution.clone(),
+                    ObjectUid::from(3u128),
+                ),
                 variables: Map::new(),
                 stop: None,
             },
@@ -310,14 +314,20 @@ mod tests {
     /// An Activity activated before variables existed reads with nothing in scope.
     #[test]
     fn an_activity_spec_without_variables_has_an_empty_scope() {
+        let execution = ObjectRef::<ExecutionKind>::new(
+            ObjectName::new("run-1").expect("the fixture name is valid"),
+            ObjectUid::from(3u128),
+        );
         let spec: ActivitySpec = serde_json::from_value(serde_json::json!({
             "state": "/States/Init",
             "definition": serde_json::to_value(compiled_state()).expect("the state encodes"),
             "input": {"order": "a"},
+            "execution": execution,
             "stop": null
         }))
         .expect("a row without variables reads");
 
+        assert_eq!(spec.execution, execution);
         assert!(spec.variables.is_empty());
         assert!(spec.stop.is_none());
     }

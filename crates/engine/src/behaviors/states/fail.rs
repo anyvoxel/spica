@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use serde_json::Value;
 use spica_asl::CompiledFailState;
-use spica_protocol::{Activity, Fiber};
+use spica_protocol::Activity;
 use tracing::debug;
 
 use crate::error::ExecutionError;
@@ -21,7 +21,6 @@ impl StateReconciler for FailStateReconciler<'_> {
         &self,
         ctx: &mut ReconcileCtx<'_>,
         activity: Activity,
-        _fiber: &Fiber,
     ) -> Result<(), ExecutionError> {
         let fail = self.state;
         // The declared error and cause are what the caller reads, so an expression that cannot be evaluated
