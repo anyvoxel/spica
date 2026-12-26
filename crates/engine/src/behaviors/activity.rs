@@ -1,10 +1,7 @@
 use async_trait::async_trait;
-use tracing::{error, info};
+use tracing::error;
 
-use spica_protocol::{
-    Activity, ActivityState, ChangeKind, Event, FiberOwner, Object, ObjectKey, StopCause,
-    Termination,
-};
+use spica_protocol::{ActivityState, ChangeKind, Event, FiberOwner, Object, ObjectKey};
 
 use super::states;
 use crate::error::ExecutionError;
@@ -121,24 +118,6 @@ impl Task for ActivityReconciler {
     }
 }
 
-/// Decide the step cannot go on and record the termination on its spec.
-///
-/// The next look carries the stop out through the reconciler for the step's state, stopping whatever work
-/// the step still has in flight and settling on the outcome the termination implies.
-pub(super) async fn terminate_activity(
-    ctx: &mut ReconcileCtx<'_>,
-    mut activity: Activity,
-    termination: Termination,
-) -> Result<(), ExecutionError> {
-    if activity.spec.stop.is_some() {
-        return Ok(());
-    }
-    info!(activity = %activity.meta.key(), code = ?termination.code, reason = %termination.reason, "an activity terminated itself");
-    activity.spec.stop = Some(StopCause::Terminate(termination));
-    ctx.txn().update_activity(activity).await;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -156,7 +135,8 @@ mod tests {
         Completion, Continuation, Ending, Execution, ExecutionKind, ExecutionSpec, ExecutionState,
         ExecutionStatus, Fiber, FiberKind, FiberOwner, FiberSpec, FiberStatus, FlowKind,
         FlowVersion, FlowVersionKind, GeneratedSuffix, Job, JobKind, JobSpec, JobState, JobStatus,
-        NoOwner, ObjectMeta, ObjectName, ObjectRef, ObjectUid, Termination, TerminationCode,
+        NoOwner, ObjectMeta, ObjectName, ObjectRef, ObjectUid, StopCause, Termination,
+        TerminationCode,
     };
 
     /// A Pass with a literal output, the only definition shape this stage can run.
@@ -304,7 +284,7 @@ mod tests {
                 state: path,
                 definition: Box::new(definition),
                 input: execution.spec.input.clone(),
-                variables: frame.status.variables.clone(),
+                variables: frame.variables(),
                 stop: None,
             },
             status: ActivityStatus {
@@ -323,31 +303,37 @@ mod tests {
         (run, frame, activity)
     }
 
-    fn child_start_at(activity: &Activity, slot: u64) -> Option<spica_asl::StatePath> {
+    fn child_start_at(activity: &Activity, index: u64) -> Option<spica_asl::StatePath> {
         match activity.spec.definition.as_ref() {
             spica_asl::CompiledState::Map(map) => Some(map.item_processor.clone()),
             spica_asl::CompiledState::Parallel(parallel) => {
-                parallel.branches.get(slot as usize).cloned()
+                parallel.branches.get(index as usize).cloned()
             }
             _ => None,
         }
     }
 
-    /// An item frame the step opened: owned by the step, carrying its slot and its item as input.
-    fn item(execution: &Execution, activity: &Activity, slot: u64, state: ExecutionState) -> Fiber {
-        let uid = ObjectUid::from(u128::from(100 + slot));
+    /// An item frame the step opened: owned by the step, carrying its index and its item as input.
+    fn item(
+        execution: &Execution,
+        activity: &Activity,
+        index: u64,
+        state: ExecutionState,
+    ) -> Fiber {
+        let uid = ObjectUid::from(u128::from(100 + index));
         Fiber {
             meta: ObjectMeta::<FiberKind>::new(
-                ObjectName::generated_sequence(execution.meta.name.base(), 100 + slot),
+                ObjectName::generated_sequence(execution.meta.name.base(), 100 + index),
                 uid,
                 100,
                 FiberOwner::Activity(activity.meta.reference()),
             ),
             spec: FiberSpec {
                 execution: execution.meta.reference(),
-                input: Some(json!({ "n": slot })),
-                slot: Some(slot),
-                start_at: child_start_at(activity, slot),
+                input: Some(json!({ "n": index })),
+                variables: Map::new(),
+                index: Some(index),
+                start_at: child_start_at(activity, index),
                 stop: None,
             },
             status: FiberStatus {
@@ -363,14 +349,14 @@ mod tests {
     fn branch(
         execution: &Execution,
         activity: &Activity,
-        slot: u64,
+        index: u64,
         input: Value,
         state: ExecutionState,
     ) -> Fiber {
-        let uid = ObjectUid::from(u128::from(200 + slot));
+        let uid = ObjectUid::from(u128::from(200 + index));
         Fiber {
             meta: ObjectMeta::<FiberKind>::new(
-                ObjectName::generated_sequence(execution.meta.name.base(), 200 + slot),
+                ObjectName::generated_sequence(execution.meta.name.base(), 200 + index),
                 uid,
                 100,
                 FiberOwner::Activity(activity.meta.reference()),
@@ -378,8 +364,9 @@ mod tests {
             spec: FiberSpec {
                 execution: execution.meta.reference(),
                 input: Some(input),
-                slot: Some(slot),
-                start_at: child_start_at(activity, slot),
+                variables: Map::new(),
+                index: Some(index),
+                start_at: child_start_at(activity, index),
                 stop: None,
             },
             status: FiberStatus {
@@ -521,37 +508,6 @@ mod tests {
             } => (error, cause),
             state => panic!("the activity ended as a failure: {state:?}"),
         }
-    }
-
-    /// The termination an Activity was ended by, panicking if it was not terminated.
-    fn terminated(activity: &Activity) -> &Termination {
-        let ActivityState::Terminated { termination } = &activity.status.state else {
-            panic!("the activity was terminated: {:?}", activity.status.state);
-        };
-        termination
-    }
-
-    /// Keep looking until the Activity records a terminal state, applying each look's entries first.
-    async fn reconcile_activity_until_terminal(activity: &Activity, deps: &TestSeams) -> Activity {
-        for _ in 0..10 {
-            let batch = stage(&reconcile(activity.meta.key()), deps).await;
-            let events = batch.events();
-            assert!(
-                !events.is_empty(),
-                "a stopping activity keeps moving until it settles"
-            );
-            crate::testing::apply_events(&deps.storage(), events).await;
-            let updated = events.iter().rev().find_map(|event| match &event.object {
-                Object::Activity(activity) => Some(activity.clone()),
-                _ => None,
-            });
-            if let Some(activity) = updated
-                && activity.status.state.is_terminal()
-            {
-                return activity;
-            }
-        }
-        panic!("the activity did not settle within ten looks");
     }
 
     /// A Pass's literal `Output` is the state's output; the input it was started with is not consulted.
@@ -986,7 +942,7 @@ mod tests {
         let run = execution(&version, json!({"order": "a"}));
         let mut frame = fiber(&run);
         frame
-            .status
+            .spec
             .variables
             .insert("memo".to_string(), json!("memo-a"));
         let activity = activity(&version, &run, &frame, "Init");
@@ -1464,7 +1420,7 @@ mod tests {
         );
     }
 
-    /// A Map opens one frame per item, each owned by the step and carrying its item and its slot: the step
+    /// A Map opens one frame per item, each owned by the step and carrying its item and its index: the step
     /// itself does no work.
     #[tokio::test]
     async fn a_map_opens_one_frame_per_item() {
@@ -1476,13 +1432,13 @@ mod tests {
 
         let events = batch.events();
         assert_eq!(events.len(), 2, "one frame per item");
-        for (slot, event) in events.iter().enumerate() {
+        for (index, event) in events.iter().enumerate() {
             assert_eq!(event.kind, ChangeKind::Created);
             let Object::Fiber(child) = &event.object else {
                 panic!("the entry carries an item frame");
             };
-            assert_eq!(child.spec.slot, Some(slot as u64));
-            assert_eq!(child.spec.input, Some(json!({ "n": slot })));
+            assert_eq!(child.spec.index, Some(index as u64));
+            assert_eq!(child.spec.input, Some(json!({ "n": index })));
             assert_eq!(
                 child.meta.owner,
                 FiberOwner::Activity(activity.meta.reference()),
@@ -1510,10 +1466,10 @@ mod tests {
         );
     }
 
-    /// Once every item settled, the step completes with their results in slot order — the slot, not the
+    /// Once every item settled, the step completes with their results in index order — the index, not the
     /// order the rows are read back in, is what keeps them in place.
     #[tokio::test]
-    async fn a_map_completes_with_its_item_results_in_slot_order() {
+    async fn a_map_completes_with_its_item_results_in_index_order() {
         let version = version("orders", MAP_ITEMS);
         let (run, frame, activity) = started(&version, json!({}), "Each");
         let second = item(&run, &activity, 1, succeeded(json!({ "n": 1 })));
@@ -1594,10 +1550,10 @@ mod tests {
         assert_eq!(cause.as_deref(), Some("b was rejected"));
     }
 
-    /// An item the engine had to terminate terminates the state with the same verdict once no other item is
-    /// still moving.
+    /// An item frame terminated without the map being stopped is an ownership violation, so the map leaves
+    /// the step alone instead of inventing an outcome.
     #[tokio::test]
-    async fn a_terminated_item_terminates_the_map() {
+    async fn a_terminated_item_under_a_running_map_writes_nothing() {
         let version = version("orders", MAP_ITEMS);
         let (run, frame, activity) = started(&version, json!({}), "Each");
         let first = item(
@@ -1611,11 +1567,28 @@ mod tests {
         let second = item(&run, &activity, 1, succeeded(json!({ "n": 1 })));
         let deps = seeded_with_fibers(&version, &run, &frame, &activity, vec![first, second]).await;
 
-        let activity = reconcile_activity_until_terminal(&activity, &deps).await;
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
 
-        assert_eq!(
-            terminated(&activity),
-            &Termination::inconsistent("the item could not run")
+        assert!(
+            batch.events().is_empty(),
+            "an item terminated outside the map's stop leaves the activity alone"
+        );
+    }
+
+    /// An item frame cancelled without the map being stopped is likewise left alone.
+    #[tokio::test]
+    async fn a_cancelled_item_under_a_running_map_writes_nothing() {
+        let version = version("orders", MAP_ITEMS);
+        let (run, frame, activity) = started(&version, json!({}), "Each");
+        let first = item(&run, &activity, 0, ExecutionState::Cancelled);
+        let second = item(&run, &activity, 1, succeeded(json!({ "n": 1 })));
+        let deps = seeded_with_fibers(&version, &run, &frame, &activity, vec![first, second]).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        assert!(
+            batch.events().is_empty(),
+            "an item cancelled outside the map's stop leaves the activity alone"
         );
     }
 
@@ -1646,8 +1619,9 @@ mod tests {
         );
     }
 
-    /// A stop on a Map reaches its item frames first and holds the step in `Cancelling` until they settle.
-    /// The step's cause wins over one an item frame chose itself.
+    /// A stop on a Map enters the step's stopping state first and asks its item frames to stop in the same
+    /// batch, holding the step in `Cancelling` until they settle. The step's cause wins over one an item
+    /// frame chose itself.
     #[tokio::test]
     async fn cancelling_a_map_asks_its_item_frames_to_stop_first() {
         let version = version("orders", MAP_ITEMS);
@@ -1666,18 +1640,18 @@ mod tests {
         assert_eq!(
             events.len(),
             3,
-            "both marks and the step's state, one batch"
+            "the step's stopping state and both marks, one batch"
         );
-        for event in &events[..2] {
+        let Object::Activity(cancelling) = &events[0].object else {
+            panic!("the step enters its stopping state first");
+        };
+        assert_eq!(cancelling.status.state, ActivityState::Cancelling);
+        for event in &events[1..] {
             let Object::Fiber(child) = &event.object else {
-                panic!("the marks come first");
+                panic!("the marks come after the step's state");
             };
             assert_eq!(child.spec.stop, Some(StopCause::Cancel));
         }
-        let Object::Activity(cancelling) = &events[2].object else {
-            panic!("the step's state follows");
-        };
-        assert_eq!(cancelling.status.state, ActivityState::Cancelling);
     }
 
     /// An item frame that already carries the cause holds the step back: its own settle is the wake-up.
@@ -1782,12 +1756,12 @@ mod tests {
 
         let events = batch.events();
         assert_eq!(events.len(), 2, "one frame per branch");
-        for (slot, event) in events.iter().enumerate() {
+        for (index, event) in events.iter().enumerate() {
             assert_eq!(event.kind, ChangeKind::Created);
             let Object::Fiber(child) = &event.object else {
                 panic!("the entry carries a branch frame");
             };
-            assert_eq!(child.spec.slot, Some(slot as u64));
+            assert_eq!(child.spec.index, Some(index as u64));
             assert_eq!(
                 child.spec.input,
                 Some(json!({"order": "state"})),
@@ -1851,10 +1825,10 @@ mod tests {
         );
     }
 
-    /// Once every branch settled, the step completes with their results in branch order — the slot, not
+    /// Once every branch settled, the step completes with their results in branch order — the index, not
     /// the order the rows are read back in, is what keeps them in place.
     #[tokio::test]
-    async fn a_parallel_completes_with_its_branch_results_in_slot_order() {
+    async fn a_parallel_completes_with_its_branch_results_in_index_order() {
         let version = version("orders", PARALLEL_BRANCHES);
         let (run, frame, activity) = started(&version, json!({"order": "a"}), "Fan");
         let input = json!({"order": "a"});
@@ -1950,9 +1924,10 @@ mod tests {
         assert_eq!(cause.as_deref(), Some("b was rejected"));
     }
 
-    /// A branch the engine had to terminate terminates the state with the same verdict.
+    /// A branch frame terminated without the parallel being stopped is an ownership violation, so the
+    /// parallel leaves the step alone instead of inventing an outcome.
     #[tokio::test]
-    async fn a_terminated_branch_terminates_the_parallel() {
+    async fn a_terminated_branch_under_a_running_parallel_writes_nothing() {
         let version = version("orders", PARALLEL_BRANCHES);
         let (run, frame, activity) = started(&version, json!({}), "Fan");
         let input = json!({});
@@ -1968,16 +1943,35 @@ mod tests {
         let second = branch(&run, &activity, 1, input, succeeded(json!("b")));
         let deps = seeded_with_fibers(&version, &run, &frame, &activity, vec![first, second]).await;
 
-        let activity = reconcile_activity_until_terminal(&activity, &deps).await;
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
 
-        assert_eq!(
-            terminated(&activity),
-            &Termination::inconsistent("the branch could not run")
+        assert!(
+            batch.events().is_empty(),
+            "a branch terminated outside the parallel's stop leaves the activity alone"
         );
     }
 
-    /// A stop on a Parallel reaches its branch frames first and holds the step in `Cancelling` until they
-    /// settle. The step's cause wins over one a branch frame chose itself.
+    /// A branch frame cancelled without the parallel being stopped is likewise left alone.
+    #[tokio::test]
+    async fn a_cancelled_branch_under_a_running_parallel_writes_nothing() {
+        let version = version("orders", PARALLEL_BRANCHES);
+        let (run, frame, activity) = started(&version, json!({}), "Fan");
+        let input = json!({});
+        let first = branch(&run, &activity, 0, input.clone(), ExecutionState::Cancelled);
+        let second = branch(&run, &activity, 1, input, succeeded(json!("b")));
+        let deps = seeded_with_fibers(&version, &run, &frame, &activity, vec![first, second]).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        assert!(
+            batch.events().is_empty(),
+            "a branch cancelled outside the parallel's stop leaves the activity alone"
+        );
+    }
+
+    /// A stop on a Parallel enters the step's stopping state first and asks its branch frames to stop in the
+    /// same batch, holding the step in `Cancelling` until they settle. The step's cause wins over one a
+    /// branch frame chose itself.
     #[tokio::test]
     async fn cancelling_a_parallel_asks_its_branch_frames_to_stop_first() {
         let version = version("orders", PARALLEL_BRANCHES);
@@ -1997,18 +1991,18 @@ mod tests {
         assert_eq!(
             events.len(),
             3,
-            "both marks and the step's state, one batch"
+            "the step's stopping state and both marks, one batch"
         );
-        for event in &events[..2] {
+        let Object::Activity(cancelling) = &events[0].object else {
+            panic!("the step enters its stopping state first");
+        };
+        assert_eq!(cancelling.status.state, ActivityState::Cancelling);
+        for event in &events[1..] {
             let Object::Fiber(child) = &event.object else {
-                panic!("the marks come first");
+                panic!("the marks come after the step's state");
             };
             assert_eq!(child.spec.stop, Some(StopCause::Cancel));
         }
-        let Object::Activity(cancelling) = &events[2].object else {
-            panic!("the step's state follows");
-        };
-        assert_eq!(cancelling.status.state, ActivityState::Cancelling);
     }
 
     /// A Task state freezes its request into a Job, owned by the step, that a worker can find.

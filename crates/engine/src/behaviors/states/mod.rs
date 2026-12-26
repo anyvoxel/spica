@@ -14,8 +14,7 @@ pub(crate) mod wait;
 use async_trait::async_trait;
 use serde_json::Value;
 use spica_asl::{CompiledState, CompiledTransition};
-use spica_protocol::{Activity, ActivityState, Continuation, Ending, Fiber, FiberOwner, StopCause};
-use spica_storage::FiberFilter;
+use spica_protocol::{Activity, ActivityState, Continuation, Ending, Fiber, StopCause};
 use tracing::info;
 
 use crate::error::ExecutionError;
@@ -161,16 +160,6 @@ pub(crate) async fn settle_stop(
     }
     ctx.txn().update_activity(activity).await;
     Ok(())
-}
-
-/// Every frame this step opened for its items, addressed by the step's own reference so a recreated step's
-/// children are not taken for this one's.
-pub(super) async fn child_fibers(
-    ctx: &mut ReconcileCtx<'_>,
-    activity: &Activity,
-) -> Result<Vec<Fiber>, ExecutionError> {
-    let owner = FiberOwner::Activity(activity.meta.reference());
-    ctx.txn().list_fibers(FiberFilter::owned_by(owner)).await
 }
 
 /// JSONata yields numbers as floats, so an integral float in `min..=max` is an integer here as well.

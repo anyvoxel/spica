@@ -59,12 +59,26 @@ impl<'de> Deserialize<'de> for FiberOwner {
 /// One control-flow frame of one Execution (§5.2).
 ///
 /// A run is not re-derived from its definition each time it wakes: the frame records which step it waits
-/// on (`current_activity`) and the scope that step reads (`variables`), so a wake-up reads only that step.
+/// on (`current_activity`) and the scope that step reads (`spec.variables` overlaid with
+/// `status.variables`), so a wake-up reads only that step.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fiber {
     pub meta: ObjectMeta<FiberKind>,
     pub spec: FiberSpec,
     pub status: FiberStatus,
+}
+
+impl Fiber {
+    /// The variables the frame's states read: the snapshot it was created with, overlaid with the values its
+    /// states updated since. The split keeps what the frame started with readable after `Assign` grows the
+    /// scope.
+    pub fn variables(&self) -> Map<String, Value> {
+        let mut variables = self.spec.variables.clone();
+        for (name, value) in &self.status.variables {
+            variables.insert(name.clone(), value.clone());
+        }
+        variables
+    }
 }
 
 /// What the frame is attached to and what it starts with.
@@ -76,12 +90,14 @@ pub struct FiberSpec {
     /// for a Map item overrides it with that item, so the same activation path serves a run and an item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<Value>,
-
-    // TODO：不应该叫做 slot，我觉得叫做 index 是可以的，另外，这个怎么没有 variables？
+    /// The variables in scope when the frame was created: what its states read before any `Assign` updates
+    /// them. Updates the states make live in `status.variables`.
+    #[serde(default)]
+    pub variables: Map<String, Value>,
     /// The position of this frame in the array its owner assembles. Recorded on the frame rather than
     /// derived from its name, so results stay ordered however the children are read back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub slot: Option<u64>,
+    pub index: Option<u64>,
 
     /// The compiled entry state of a child frame opened by a Map item or Parallel branch. A root frame
     /// leaves this unset and starts at the compiled machine's `start_at`.
@@ -99,7 +115,8 @@ impl FiberSpec {
         Self {
             execution,
             input: None,
-            slot: None,
+            variables: Map::new(),
+            index: None,
             start_at: None,
             stop: None,
         }
@@ -114,7 +131,7 @@ impl FiberSpec {
 /// not.
 pub type FiberState = ExecutionState;
 
-/// Where the frame stands: the state it reached, the step it points at, and the scope it holds.
+/// Where the frame stands: the state it reached, the step it points at, and what its states updated.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FiberStatus {
     /// Where the frame is: running, stopping, or at an end.
@@ -122,11 +139,9 @@ pub struct FiberStatus {
     /// The step the frame is waiting on, or `None` while it still has to activate its first one. It pins
     /// the Activity's uid, so a recreated Activity is caught instead of waited on.
     pub current_activity: Option<ObjectRef<ActivityKind>>,
-    /// The variables this frame's scope holds: what its states assigned so far.
-    ///
-    /// They live here rather than on the run so a nested frame can keep a scope of its own, and so a
-    /// restart resumes with them: an Activity is given a copy at activation and hands back what it assigned
-    /// on completion, which the frame merges here.
+    /// The variables the frame's states updated since it was created, merged over `spec.variables` when the
+    /// next step is activated. Each frame carries updates here, so a nested frame's assignments stay its own.
+    #[serde(default)]
     pub variables: Map<String, Value>,
 }
 
@@ -161,7 +176,42 @@ mod tests {
         let spec = FiberSpec::root(execution);
 
         assert_eq!(spec.execution.into_raw().kind, ObjectKind::Execution);
+        assert!(spec.variables.is_empty());
         assert!(spec.stop.is_none());
+    }
+
+    /// The frame's scope is its creation variables overlaid with the values its states updated: a later
+    /// update wins while variables never updated stay in scope.
+    #[test]
+    fn a_fiber_scope_overlays_updates_on_its_creation_variables() {
+        let execution = ObjectRef::<ExecutionKind>::new(
+            ObjectName::new("run-1").expect("the fixture name is valid"),
+            ObjectUid::from(1u128),
+        );
+        let mut spec = FiberSpec::root(execution.clone());
+        spec.variables.insert("memo".to_string(), json!("initial"));
+        spec.variables.insert("keep".to_string(), json!("kept"));
+        let mut updates = Map::new();
+        updates.insert("memo".to_string(), json!("updated"));
+        let fiber = Fiber {
+            meta: ObjectMeta::new(
+                ObjectName::new("run-1").expect("the fixture name is valid"),
+                ObjectUid::from(2u128),
+                100,
+                FiberOwner::Execution(execution),
+            ),
+            spec,
+            status: FiberStatus {
+                state: FiberState::Running,
+                current_activity: None,
+                variables: updates,
+            },
+        };
+
+        let variables = fiber.variables();
+
+        assert_eq!(variables.get("memo"), Some(&json!("updated")));
+        assert_eq!(variables.get("keep"), Some(&json!("kept")));
     }
 
     /// The frame's state is the run's own vocabulary, so a terminal frame records the same tag a run would —
