@@ -1,18 +1,18 @@
 use async_trait::async_trait;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use spica_asl::CompiledParallelState;
 use spica_protocol::{
     Activity, ActivityState, Completion, ExecutionState, Fiber, FiberOwner, FiberSpec, FiberStatus,
-    ObjectKey, ObjectKind, ObjectMeta, ObjectName, StopCause, Termination,
+    ObjectKey, ObjectKind, ObjectMeta, ObjectName, StopCause,
 };
-use tracing::{debug, info};
+use spica_storage::FiberFilter;
+use tracing::{debug, error, info, warn};
 
-use crate::behaviors::activity::terminate_activity;
 use crate::error::ExecutionError;
 use crate::evaluator::QUERY_EVALUATION_ERROR;
 use crate::runtime::ReconcileCtx;
 
-use super::{StateReconciler, child_fibers, settle_stop, to_continuation};
+use super::{StateReconciler, to_continuation};
 
 /// Runs a Parallel state: opens one child frame per branch, lets each run the branch's own state machine,
 /// and completes the step with the branches' results once all of them settled.
@@ -40,24 +40,20 @@ impl StateReconciler for ParallelStateReconciler<'_> {
 
         // Children exist once, all written by the look that opened them, so their presence is what tells a
         // later look it has work to aggregate rather than work to open.
-        let mut children = child_fibers(ctx, &activity).await?;
+        let children = ctx
+            .txn()
+            .list_fibers(FiberFilter::owned_by(FiberOwner::Activity(
+                activity.meta.reference(),
+            )))
+            .await?;
         if children.is_empty() {
-            return Self::open_branches(ctx, activity, parallel, fiber).await;
+            return Self::start_child_fibers(ctx, activity, parallel, fiber).await;
         }
-        children.sort_by_key(|child| child.spec.slot.unwrap_or(u64::MAX));
 
-        let mut outputs = Vec::with_capacity(children.len());
-        for (index, child) in children.iter().enumerate() {
-            // The slot is the branch position the result belongs at; a gap or a duplicate means the rows
-            // no longer describe the branches this state opened.
-            if child.spec.slot != Some(index as u64) {
-                let reason = format!(
-                    "the Parallel state {:?} opened a branch at slot {:?} where slot {index} belongs",
-                    activity.spec.state.state_name(),
-                    child.spec.slot
-                );
-                return terminate_activity(ctx, activity, Termination::inconsistent(reason)).await;
-            }
+        // Each result sits at the index its frame carries, so the array order comes from the indices
+        // rather than the order the rows are read back in.
+        let mut outputs = vec![None; children.len()];
+        for child in &children {
             match &child.status.state {
                 ExecutionState::Running
                 | ExecutionState::Cancelling
@@ -70,27 +66,72 @@ impl StateReconciler for ParallelStateReconciler<'_> {
                     return Ok(());
                 }
                 ExecutionState::Completed(Completion::Succeeded { output }) => {
-                    outputs.push(output.clone());
+                    let Some(index) = child.spec.index else {
+                        warn!(
+                            activity = %activity.meta.key(),
+                            fiber = %child.meta.key(),
+                            "a branch frame carries no index"
+                        );
+                        continue;
+                    };
+                    let Some(branch_result) = outputs.get_mut(index as usize) else {
+                        warn!(
+                            activity = %activity.meta.key(),
+                            fiber = %child.meta.key(),
+                            index,
+                            branches = children.len(),
+                            "a branch frame is indexed outside the branches the state opened"
+                        );
+                        continue;
+                    };
+                    if branch_result.replace(output.clone()).is_some() {
+                        warn!(
+                            activity = %activity.meta.key(),
+                            fiber = %child.meta.key(),
+                            index,
+                            "two branch frames share an index"
+                        );
+                    }
                 }
                 // ASL fails the Parallel on any branch failure, and the failing branch's verdict is the
                 // state's: the branches still running would spend work nobody will read.
                 ExecutionState::Completed(Completion::Failed { error, cause }) => {
-                    return Self::fail(ctx, activity, &children, error.clone(), cause.clone())
-                        .await;
+                    return Self::complete_activity_as_failure_and_stop_siblings(
+                        ctx,
+                        activity,
+                        &children,
+                        error.clone(),
+                        cause.clone(),
+                    )
+                    .await;
                 }
                 ExecutionState::Terminated { termination } => {
-                    return terminate_activity(ctx, activity, termination.clone()).await;
+                    error!(
+                        activity = %activity.meta.key(),
+                        fiber = %child.meta.key(),
+                        ?termination,
+                        "a branch frame was terminated without a stop of its parallel"
+                    );
+                    return Ok(());
                 }
                 ExecutionState::Cancelled => {
-                    let reason = format!(
-                        "the branch at slot {index} of the Parallel state {:?} was cancelled while the state was running",
-                        activity.spec.state.state_name()
+                    error!(
+                        activity = %activity.meta.key(),
+                        fiber = %child.meta.key(),
+                        "a branch frame was cancelled without a stop of its parallel"
                     );
-                    return terminate_activity(ctx, activity, Termination::inconsistent(reason))
-                        .await;
+                    return Ok(());
                 }
             }
         }
+        if outputs.iter().any(Option::is_none) {
+            warn!(
+                activity = %activity.meta.key(),
+                branches = children.len(),
+                "some branches the Parallel state opened have no result"
+            );
+        }
+        let outputs = outputs.into_iter().flatten().collect();
 
         // TODO(parallel): `$states.result` is not in scope for this Output and Assign yet: a definition
         // reading the branch results there is not supported.
@@ -141,7 +182,12 @@ impl StateReconciler for ParallelStateReconciler<'_> {
         ctx: &mut ReconcileCtx<'_>,
         activity: Activity,
     ) -> Result<(), ExecutionError> {
-        let children = child_fibers(ctx, &activity).await?;
+        let children = ctx
+            .txn()
+            .list_fibers(FiberFilter::owned_by(FiberOwner::Activity(
+                activity.meta.reference(),
+            )))
+            .await?;
         if children.is_empty() {
             info!(activity = %activity.meta.key(), "an activity was removed");
             ctx.txn().delete_activity(activity).await;
@@ -160,19 +206,43 @@ impl StateReconciler for ParallelStateReconciler<'_> {
         Ok(())
     }
 
-    /// A stop on a Parallel reaches its branch frames first and holds the step in its stopping state until
-    /// they settle; a removal wakes it to look again.
+    /// A stop enters the step's stopping state first, asks every unfinished branch frame to stop through
+    /// its spec, and settles the step once every branch frame is terminal.
     async fn reconcile_stop(
         &self,
         ctx: &mut ReconcileCtx<'_>,
-        activity: Activity,
+        mut activity: Activity,
         cause: StopCause,
     ) -> Result<(), ExecutionError> {
         if activity.status.state.is_terminal() {
             return Ok(());
         }
+        let stopping = matches!(
+            (&cause, &activity.status.state),
+            (StopCause::Cancel, ActivityState::Cancelling)
+                | (StopCause::Terminate(_), ActivityState::Terminating { .. })
+        );
+        if !stopping {
+            match &cause {
+                StopCause::Cancel => {
+                    info!(activity = %activity.meta.key(), "an activity is cancelling");
+                    activity.enter_cancelling();
+                }
+                StopCause::Terminate(termination) => {
+                    info!(activity = %activity.meta.key(), "an activity is terminating");
+                    activity.enter_terminating(termination.clone());
+                }
+            }
+            ctx.txn().update_activity(activity.clone()).await;
+        }
         let mut moving = false;
-        for mut child in child_fibers(ctx, &activity).await? {
+        for mut child in ctx
+            .txn()
+            .list_fibers(FiberFilter::owned_by(FiberOwner::Activity(
+                activity.meta.reference(),
+            )))
+            .await?
+        {
             if child.status.state.is_terminal() {
                 continue;
             }
@@ -182,16 +252,30 @@ impl StateReconciler for ParallelStateReconciler<'_> {
                 continue;
             }
             child.spec.stop = Some(cause.clone());
-            info!(activity = %activity.meta.key(), fiber = %child.meta.key(), "asked an item frame to stop");
+            info!(activity = %activity.meta.key(), fiber = %child.meta.key(), "asked a branch frame to stop");
             ctx.txn().update_fiber(child).await;
         }
-        settle_stop(ctx, activity, cause, moving).await
+        if moving {
+            return Ok(());
+        }
+        match &cause {
+            StopCause::Cancel => {
+                info!(activity = %activity.meta.key(), "an activity was cancelled");
+                activity.enter_cancelled();
+            }
+            StopCause::Terminate(termination) => {
+                info!(activity = %activity.meta.key(), reason = %termination.reason, "an activity was terminated");
+                activity.enter_terminated(termination.clone());
+            }
+        }
+        ctx.txn().update_activity(activity).await;
+        Ok(())
     }
 }
 
 impl ParallelStateReconciler<'_> {
     /// End the state as its branch's failure, and stop the branches still running.
-    async fn fail(
+    async fn complete_activity_as_failure_and_stop_siblings(
         ctx: &mut ReconcileCtx<'_>,
         activity: Activity,
         children: &[Fiber],
@@ -213,10 +297,9 @@ impl ParallelStateReconciler<'_> {
             .await
     }
 
-    /// Open one child frame per branch. Each frame carries the branches' input and its branch index as its
-    /// slot, so the frame runs the branch's machine like a run runs a definition and its result keeps its
-    /// place.
-    async fn open_branches(
+    /// Open one child frame per branch. Each frame carries the branches' input and its branch index, so the
+    /// frame runs the branch's machine like a run runs a definition and its result keeps its place.
+    async fn start_child_fibers(
         ctx: &mut ReconcileCtx<'_>,
         activity: Activity,
         parallel: &CompiledParallelState,
@@ -254,20 +337,20 @@ impl ParallelStateReconciler<'_> {
                 ObjectKind::Fiber,
                 ObjectName::generated_sequence(execution.name().base(), ctx.next_sequence()),
             );
-            let slot = index as u64;
             ctx.txn().create_fiber(Fiber {
                 meta: ObjectMeta::new(key.name, uid, now, FiberOwner::Activity(owner.clone())),
                 spec: FiberSpec {
                     execution: execution.clone(),
                     input: Some(input.clone()),
-                    slot: Some(slot),
+                    variables: activity.spec.variables.clone(),
+                    index: Some(index as u64),
                     start_at: Some(start_at.clone()),
                     stop: None,
                 },
                 status: FiberStatus {
                     state: ExecutionState::Running,
                     current_activity: None,
-                    variables: activity.spec.variables.clone(),
+                    variables: Map::new(),
                 },
             });
         }

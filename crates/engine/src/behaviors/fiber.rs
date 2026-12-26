@@ -211,7 +211,7 @@ impl FiberReconciler {
                 state: start_at,
                 definition: Box::new(definition),
                 input,
-                variables: fiber.status.variables.clone(),
+                variables: fiber.variables(),
                 stop: None,
             },
             status: ActivityStatus {
@@ -300,7 +300,7 @@ impl FiberReconciler {
                 state: next,
                 definition: Box::new(definition),
                 input: output,
-                variables: fiber.status.variables.clone(),
+                variables: fiber.variables(),
                 stop: None,
             },
             status: ActivityStatus {
@@ -555,7 +555,7 @@ mod tests {
                 state: path(state),
                 definition: Box::new(compiled_state(state)),
                 input: json!({}),
-                variables: frame.status.variables.clone(),
+                variables: frame.variables(),
                 stop: None,
             },
             status: ActivityStatus {
@@ -1494,7 +1494,8 @@ mod tests {
             spec: FiberSpec {
                 execution: run.meta.reference(),
                 input: Some(json!({"n": 0})),
-                slot: Some(0),
+                variables: Map::new(),
+                index: Some(0),
                 start_at: Some(path("Each").item_processor().state("Work")),
                 stop: None,
             },
@@ -1536,10 +1537,10 @@ mod tests {
         );
     }
 
-    /// A child frame opened by a Parallel runs the branch its slot names, starting from the input the
+    /// A child frame opened by a Parallel runs the branch its index names, starting from the input the
     /// state opened it with.
     #[tokio::test]
-    async fn a_child_frame_activates_the_parallel_branch_its_slot_names() {
+    async fn a_child_frame_activates_the_parallel_branch_its_index_names() {
         let definition = r#"{"StartAt":"Fan","States":{
             "Fan":{"Type":"Parallel","Branches":[
                 {"StartAt":"A","States":{"A":{"Type":"Pass","End":true}}},
@@ -1576,7 +1577,7 @@ mod tests {
         assert_eq!(
             activity.spec.state,
             path("Fan").branch(1).state("B"),
-            "the slot names the second branch's StartAt"
+            "the index names the second branch's StartAt"
         );
         assert_eq!(
             activity.spec.input,
@@ -1590,7 +1591,7 @@ mod tests {
         );
     }
 
-    /// A branch frame whose slot is past the Parallel's branches cannot be resolved, so the frame is
+    /// A branch frame whose index is past the Parallel's branches cannot be resolved, so the frame is
     /// terminated rather than run as some other branch.
     #[tokio::test]
     async fn a_child_frame_outside_the_parallel_branches_terminates_the_fiber() {
@@ -1632,18 +1633,18 @@ mod tests {
         );
     }
 
-    /// The frame a Map-or-Parallel step opened: owned by the step, carrying its slot.
+    /// The frame a Map-or-Parallel step opened: owned by the step, carrying its index.
     fn child_frame(
         run: &Execution,
         step: &Activity,
-        slot: u64,
+        index: u64,
         input: Value,
         start_at: Option<spica_asl::StatePath>,
     ) -> Fiber {
-        let uid = ObjectUid::from(u128::from(9 + slot));
+        let uid = ObjectUid::from(u128::from(9 + index));
         Fiber {
             meta: ObjectMeta::<FiberKind>::new(
-                ObjectName::generated_sequence(run.meta.name.base(), 9 + slot),
+                ObjectName::generated_sequence(run.meta.name.base(), 9 + index),
                 uid,
                 100,
                 FiberOwner::Activity(step.meta.reference()),
@@ -1651,7 +1652,8 @@ mod tests {
             spec: FiberSpec {
                 execution: run.meta.reference(),
                 input: Some(input),
-                slot: Some(slot),
+                variables: Map::new(),
+                index: Some(index),
                 start_at,
                 stop: None,
             },

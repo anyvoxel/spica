@@ -804,7 +804,7 @@ mod tests {
         );
         assert_eq!(fiber.status.state, ExecutionState::Running);
         assert_eq!(fiber.status.current_activity, None);
-        assert!(fiber.status.variables.is_empty());
+        assert!(fiber.spec.variables.is_empty());
     }
 
     /// A run whose frame is still moving has nothing of its own to write: the frame's change brings the task
