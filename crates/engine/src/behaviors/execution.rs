@@ -1271,6 +1271,7 @@ mod tests {
                     assigned: None,
                 },
                 wait_until: None,
+                runtime: None,
             },
         };
 

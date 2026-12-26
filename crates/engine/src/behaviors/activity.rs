@@ -97,12 +97,19 @@ impl Task for ActivityReconciler {
                 .reconcile_stop(ctx, activity, cause)
                 .await;
         }
-        if activity.status.state != ActivityState::Running {
-            return Ok(());
+        match activity.status.state {
+            ActivityState::Running => {
+                states::StateMachine::for_activity(&activity)
+                    .reconcile(ctx, activity)
+                    .await
+            }
+            ActivityState::Completing { .. } => states::settle_completing(ctx, activity).await,
+            ActivityState::Cancelling
+            | ActivityState::Terminating { .. }
+            | ActivityState::Completed { .. }
+            | ActivityState::Cancelled
+            | ActivityState::Terminated { .. } => Ok(()),
         }
-        states::StateMachine::for_activity(&activity)
-            .reconcile(ctx, activity)
-            .await
     }
 }
 
@@ -119,12 +126,12 @@ mod tests {
     use crate::request::Request;
     use crate::testing::{FixedClock, TestSeams, handed_out, queue, stage, stage_with_effects};
     use spica_protocol::{
-        Activity, ActivityKind, ActivitySpec, ActivityState, ActivityStatus, ChangeKind,
-        Completion, Continuation, Ending, Execution, ExecutionKind, ExecutionSpec, ExecutionState,
-        ExecutionStatus, Fiber, FiberKind, FiberOwner, FiberSpec, FiberStatus, FlowKind,
-        FlowVersion, FlowVersionKind, GeneratedSuffix, Job, JobKind, JobSpec, JobState, JobStatus,
-        NoOwner, ObjectMeta, ObjectName, ObjectRef, ObjectUid, StopCause, Termination,
-        TerminationCode,
+        Activity, ActivityKind, ActivityRuntime, ActivitySpec, ActivityState, ActivityStatus,
+        ChangeKind, Completion, Continuation, Ending, Execution, ExecutionKind, ExecutionSpec,
+        ExecutionState, ExecutionStatus, Fiber, FiberKind, FiberOwner, FiberSpec, FiberStatus,
+        FlowKind, FlowVersion, FlowVersionKind, GeneratedSuffix, Job, JobKind, JobSpec, JobState,
+        JobStatus, MapActivityProgress, NoOwner, ObjectMeta, ObjectName, ObjectRef, ObjectUid,
+        StopCause, Termination, TerminationCode,
     };
 
     /// A Pass with a literal output, the only definition shape this stage can run.
@@ -146,6 +153,56 @@ mod tests {
     const MAP_THREE_ITEMS: &str = r#"{"StartAt":"Each","States":{
         "Each":{"Type":"Map",
             "Items":["a","b","c"],
+            "ItemProcessor":{"StartAt":"Work","States":{"Work":{"Type":"Pass","End":true}}},
+            "End":true}
+    }}"#;
+
+    /// A Map whose ItemSelector combines the Map input, the item's context and a variable.
+    const MAP_ITEM_SELECTOR: &str = r#"{"StartAt":"Each","States":{
+        "Each":{"Type":"Map",
+            "Items":[{"sku":"A","price":10},{"sku":"B","price":20}],
+            "ItemSelector":{
+                "order":"{% $states.input.orderId %}",
+                "index":"{% $states.context.Map.Item.Index %}",
+                "sku":"{% $states.context.Map.Item.Value.sku %}",
+                "tax":"{% $taxRate %}"
+            },
+            "ItemProcessor":{"StartAt":"Work","States":{"Work":{"Type":"Pass","End":true}}},
+            "End":true}
+    }}"#;
+
+    /// A Map over three items with a literal concurrency limit of two.
+    const MAP_BOUNDED_ITEMS: &str = r#"{"StartAt":"Each","States":{
+        "Each":{"Type":"Map",
+            "Items":["a","b","c"],
+            "MaxConcurrency":2,
+            "ItemProcessor":{"StartAt":"Work","States":{"Work":{"Type":"Pass","End":true}}},
+            "End":true}
+    }}"#;
+
+    /// A Map over three items that may run just one item at a time.
+    const MAP_SERIAL_ITEMS: &str = r#"{"StartAt":"Each","States":{
+        "Each":{"Type":"Map",
+            "Items":["a","b","c"],
+            "MaxConcurrency":1,
+            "ItemProcessor":{"StartAt":"Work","States":{"Work":{"Type":"Pass","End":true}}},
+            "End":true}
+    }}"#;
+
+    /// A Map over three items with an explicit zero, which ASL defines as unlimited.
+    const MAP_ZERO_MAX_CONCURRENCY: &str = r#"{"StartAt":"Each","States":{
+        "Each":{"Type":"Map",
+            "Items":["a","b","c"],
+            "MaxConcurrency":0,
+            "ItemProcessor":{"StartAt":"Work","States":{"Work":{"Type":"Pass","End":true}}},
+            "End":true}
+    }}"#;
+
+    /// A Map whose concurrency limit is read from its input when the Map is planned.
+    const MAP_EXPRESSION_MAX_CONCURRENCY: &str = r#"{"StartAt":"Each","States":{
+        "Each":{"Type":"Map",
+            "Items":["a","b","c"],
+            "MaxConcurrency":"{% $states.input.limit %}",
             "ItemProcessor":{"StartAt":"Work","States":{"Work":{"Type":"Pass","End":true}}},
             "End":true}
     }}"#;
@@ -279,6 +336,7 @@ mod tests {
             status: ActivityStatus {
                 state: ActivityState::Running,
                 wait_until: None,
+                runtime: None,
             },
         }
     }
@@ -1122,6 +1180,7 @@ mod tests {
                 assigned: None,
             },
             wait_until: None,
+            runtime: None,
         };
         let deps = seeded(&version, &run, &frame, &activity).await;
 
@@ -1398,6 +1457,7 @@ mod tests {
                 assigned: None,
             },
             wait_until: None,
+            runtime: None,
         };
         activity.spec.stop = Some(StopCause::Cancel);
         let deps = seeded(&version, &run, &frame, &activity).await;
@@ -1421,8 +1481,29 @@ mod tests {
         let batch = stage(&reconcile(activity.meta.key()), &deps).await;
 
         let events = batch.events();
-        assert_eq!(events.len(), 2, "one frame per item");
-        for (index, event) in events.iter().enumerate() {
+        assert_eq!(events.len(), 3, "the plan and one frame per item");
+        let Object::Activity(planned) = &events[0].object else {
+            panic!("the plan is recorded first");
+        };
+        let Some(ActivityRuntime::Map(runtime)) = &planned.status.runtime else {
+            panic!("the plan is the state's runtime");
+        };
+        assert_eq!(
+            runtime.plan.selected_items,
+            vec![json!({ "n": 0 }), json!({ "n": 1 })]
+        );
+        assert_eq!(runtime.plan.max_concurrency, None);
+        assert_eq!(runtime.plan.tolerated_failures, 0);
+        assert_eq!(
+            runtime.progress,
+            MapActivityProgress {
+                started: 2,
+                succeeded: 0,
+                failed: 0
+            }
+        );
+        let frames = &events[1..];
+        for (index, event) in frames.iter().enumerate() {
             assert_eq!(event.kind, ChangeKind::Created);
             let Object::Fiber(child) = &event.object else {
                 panic!("the entry carries an item frame");
@@ -1440,7 +1521,7 @@ mod tests {
                 "the item frame is named from the generated-name sequence"
             );
         }
-        let mut names: Vec<_> = events
+        let mut names: Vec<_> = frames
             .iter()
             .filter_map(|event| match &event.object {
                 Object::Fiber(child) => Some(child.meta.name.to_string()),
@@ -1451,8 +1532,81 @@ mod tests {
         names.dedup();
         assert_eq!(
             names.len(),
-            events.len(),
+            frames.len(),
             "every item frame has its own name"
+        );
+    }
+
+    /// ItemSelector runs once per item before any frame exists: the resulting value becomes the child's
+    /// input, while the original index is retained and `$states.input` remains the Map state's input.
+    #[tokio::test]
+    async fn a_map_item_selector_shapes_each_item_before_opening_its_frame() {
+        let version = version("orders", MAP_ITEM_SELECTOR);
+        let (run, frame, mut activity) = started(&version, json!({"orderId": "O-100"}), "Each");
+        activity
+            .spec
+            .variables
+            .insert("taxRate".to_string(), json!(0.1));
+        let deps = seeded(&version, &run, &frame, &activity).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 3, "the plan and one frame per item");
+        let Object::Activity(planned) = &events[0].object else {
+            panic!("the plan is recorded first");
+        };
+        let Some(ActivityRuntime::Map(runtime)) = &planned.status.runtime else {
+            panic!("the plan is the state's runtime");
+        };
+        assert_eq!(runtime.plan.selected_items.len(), 2);
+        assert_eq!(runtime.plan.selected_items[0]["sku"], json!("A"));
+        assert_eq!(runtime.plan.selected_items[1]["sku"], json!("B"));
+        for (index, event) in events[1..].iter().enumerate() {
+            let Object::Fiber(child) = &event.object else {
+                panic!("the entry carries an item frame");
+            };
+            let sku = if index == 0 { "A" } else { "B" };
+            assert_eq!(
+                child.spec.input,
+                Some(json!({
+                    "order": "O-100",
+                    "index": index as f64,
+                    "sku": sku,
+                    "tax": 0.1,
+                }))
+            );
+            assert_eq!(child.spec.index, Some(index as u64));
+        }
+    }
+
+    /// A failing ItemSelector ends the step as a query evaluation error without opening any frame.
+    #[tokio::test]
+    async fn a_map_item_selector_failure_fails_the_step_without_opening_frames() {
+        let definition = r#"{"StartAt":"Each","States":{
+            "Each":{"Type":"Map",
+                "Items":["a","b"],
+                "ItemSelector":{"value":"{% $missingFunction() %}"},
+                "ItemProcessor":{"StartAt":"Work","States":{"Work":{"Type":"Pass","End":true}}},
+                "End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, activity) = started(&version, json!({}), "Each");
+        let deps = seeded(&version, &run, &frame, &activity).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "the failure is the only change");
+        let Object::Activity(activity) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        let (error, cause) = failing_end(activity);
+        assert_eq!(error.as_deref(), Some("States.QueryEvaluationError"));
+        let cause = cause.as_deref().expect("the failure explains itself");
+        assert!(
+            cause.contains("ItemSelector") && cause.contains("$missingFunction"),
+            "the cause names the selector expression: {cause}"
         );
     }
 
@@ -1495,10 +1649,494 @@ mod tests {
         assert_eq!(completed(activity).0, &json!([]));
     }
 
-    /// An item's failure fails the state with that item's verdict, and the siblings still running are asked
-    /// to stop: the work they would do can no longer be read.
+    /// A bounded Map opens only as many frames as its limit allows, then refills a free slot when an item
+    /// settles. The persisted progress records what the child frames have already done, and results keep
+    /// their original item order.
     #[tokio::test]
-    async fn a_failed_item_fails_the_map_and_stops_its_siblings() {
+    async fn a_bounded_map_launches_to_its_limit_and_refills_a_slot() {
+        let version = version("orders", MAP_BOUNDED_ITEMS);
+        let (run, frame, activity) = started(&version, json!({}), "Each");
+        let deps = seeded(&version, &run, &frame, &activity).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 3, "the plan and two item frames");
+        let Object::Activity(planned) = &events[0].object else {
+            panic!("the plan is recorded first");
+        };
+        let Some(ActivityRuntime::Map(runtime)) = &planned.status.runtime else {
+            panic!("the plan is the state's runtime");
+        };
+        assert_eq!(
+            runtime.plan.selected_items,
+            vec![json!("a"), json!("b"), json!("c")]
+        );
+        assert_eq!(runtime.plan.max_concurrency, Some(2));
+        assert_eq!(
+            runtime.progress,
+            MapActivityProgress {
+                started: 2,
+                succeeded: 0,
+                failed: 0
+            }
+        );
+        for (offset, event) in events[1..].iter().enumerate() {
+            let Object::Fiber(child) = &event.object else {
+                panic!("the entry carries an item frame");
+            };
+            assert_eq!(child.spec.index, Some(offset as u64));
+            assert_eq!(child.spec.input, Some(json!(["a", "b"][offset])));
+        }
+
+        let first = item(&run, planned, 0, succeeded(json!("A")));
+        let second = item(&run, planned, 1, ExecutionState::Running);
+        let deps = seeded_with_fibers(&version, &run, &frame, planned, vec![first, second]).await;
+
+        let batch = stage(&reconcile(planned.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 2, "the progress and the next item frame");
+        let Object::Activity(advanced) = &events[0].object else {
+            panic!("the progress is recorded first");
+        };
+        let Some(ActivityRuntime::Map(runtime)) = &advanced.status.runtime else {
+            panic!("the plan survives the next look");
+        };
+        assert_eq!(
+            runtime.progress,
+            MapActivityProgress {
+                started: 3,
+                succeeded: 1,
+                failed: 0
+            }
+        );
+        let Object::Fiber(third) = &events[1].object else {
+            panic!("the entry carries the next item frame");
+        };
+        assert_eq!(third.spec.index, Some(2));
+        assert_eq!(third.spec.input, Some(json!("c")));
+
+        let first = item(&run, advanced, 0, succeeded(json!("A")));
+        let third = item(&run, advanced, 2, succeeded(json!("C")));
+        let second = item(&run, advanced, 1, succeeded(json!("B")));
+        let deps =
+            seeded_with_fibers(&version, &run, &frame, advanced, vec![third, first, second]).await;
+
+        let batch = stage(&reconcile(advanced.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "completion is one entry");
+        let Object::Activity(done) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(done.status.runtime, None);
+        assert_eq!(completed(done).0, &json!(["A", "B", "C"]));
+    }
+
+    /// The limit expression is evaluated once while planning. Changing the state's input afterwards does
+    /// not change the plan the running Map is filling.
+    #[tokio::test]
+    async fn a_map_max_concurrency_expression_is_evaluated_once_when_planning() {
+        let version = version("orders", MAP_EXPRESSION_MAX_CONCURRENCY);
+        let (run, frame, activity) = started(&version, json!({"limit": 2}), "Each");
+        let deps = seeded(&version, &run, &frame, &activity).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 3, "the plan and two item frames");
+        let Object::Activity(planned) = &events[0].object else {
+            panic!("the plan is recorded first");
+        };
+        let Some(ActivityRuntime::Map(runtime)) = &planned.status.runtime else {
+            panic!("the plan is the state's runtime");
+        };
+        assert_eq!(runtime.plan.max_concurrency, Some(2));
+
+        let mut changed = planned.clone();
+        changed.spec.input = json!({"limit": 1});
+        let first = item(&run, &changed, 0, succeeded(json!("A")));
+        let second = item(&run, &changed, 1, ExecutionState::Running);
+        let deps = seeded_with_fibers(&version, &run, &frame, &changed, vec![first, second]).await;
+
+        let batch = stage(&reconcile(changed.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            2,
+            "the persisted limit of two leaves a slot open for the third item"
+        );
+        let Object::Activity(advanced) = &events[0].object else {
+            panic!("the progress is recorded first");
+        };
+        let Some(ActivityRuntime::Map(runtime)) = &advanced.status.runtime else {
+            panic!("the plan survives the next look");
+        };
+        assert_eq!(runtime.plan.max_concurrency, Some(2));
+        let Object::Fiber(third) = &events[1].object else {
+            panic!("the entry carries the next item frame");
+        };
+        assert_eq!(third.spec.index, Some(2));
+    }
+
+    /// A limit that cannot be evaluated, or does not evaluate to a non-negative integer, fails the Map
+    /// before any item frame exists.
+    #[tokio::test]
+    async fn a_map_with_an_invalid_max_concurrency_fails_before_opening_frames() {
+        let cases = [
+            (
+                r#"{"StartAt":"Each","States":{
+                    "Each":{"Type":"Map",
+                        "Items":["a","b"],
+                        "MaxConcurrency":"{% $missingFunction() %}",
+                        "ItemProcessor":{"StartAt":"Work","States":{"Work":{"Type":"Pass","End":true}}},
+                        "End":true}
+                }}"#,
+                "$missingFunction",
+            ),
+            (
+                r#"{"StartAt":"Each","States":{
+                    "Each":{"Type":"Map",
+                        "Items":["a","b"],
+                        "MaxConcurrency":"{% 'many' %}",
+                        "ItemProcessor":{"StartAt":"Work","States":{"Work":{"Type":"Pass","End":true}}},
+                        "End":true}
+                }}"#,
+                "not a non-negative integer",
+            ),
+        ];
+        for (definition, expected) in cases {
+            let version = version("orders", definition);
+            let (run, frame, activity) = started(&version, json!({}), "Each");
+            let deps = seeded(&version, &run, &frame, &activity).await;
+
+            let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+            let events = batch.events();
+            assert_eq!(events.len(), 1, "a failed plan opens no frames");
+            let Object::Activity(activity) = &events[0].object else {
+                panic!("the entry carries the Activity");
+            };
+            let (error, cause) = failing_end(activity);
+            assert_eq!(error.as_deref(), Some("States.QueryEvaluationError"));
+            let cause = cause.as_deref().expect("the failure explains itself");
+            assert!(
+                cause.contains("MaxConcurrency") && cause.contains(expected),
+                "the cause names the field and the problem: {cause}"
+            );
+        }
+    }
+
+    /// An explicit zero means unlimited: every item frame opens in the first look.
+    #[tokio::test]
+    async fn a_map_with_zero_max_concurrency_is_unlimited() {
+        let version = version("orders", MAP_ZERO_MAX_CONCURRENCY);
+        let (run, frame, activity) = started(&version, json!({}), "Each");
+        let deps = seeded(&version, &run, &frame, &activity).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 4, "the plan and all three item frames");
+        let Object::Activity(planned) = &events[0].object else {
+            panic!("the plan is recorded first");
+        };
+        let Some(ActivityRuntime::Map(runtime)) = &planned.status.runtime else {
+            panic!("the plan is the state's runtime");
+        };
+        assert_eq!(runtime.plan.max_concurrency, None);
+        assert_eq!(runtime.progress.started, 3);
+        for (offset, event) in events[1..].iter().enumerate() {
+            let Object::Fiber(child) = &event.object else {
+                panic!("the entry carries an item frame");
+            };
+            assert_eq!(child.spec.index, Some(offset as u64));
+        }
+    }
+
+    /// A limit of one runs the items serially: while the single slot is occupied a look writes nothing,
+    /// and the next item opens only once the running item settles.
+    #[tokio::test]
+    async fn a_serial_map_waits_for_its_slot_before_opening_the_next_item() {
+        let version = version("orders", MAP_SERIAL_ITEMS);
+        let (run, frame, activity) = started(&version, json!({}), "Each");
+        let deps = seeded(&version, &run, &frame, &activity).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 2, "the plan and the first item frame");
+        let Object::Activity(planned) = &events[0].object else {
+            panic!("the plan is recorded first");
+        };
+        let Some(ActivityRuntime::Map(runtime)) = &planned.status.runtime else {
+            panic!("the plan is the state's runtime");
+        };
+        assert_eq!(runtime.plan.max_concurrency, Some(1));
+        assert_eq!(runtime.progress.started, 1);
+        let Object::Fiber(first) = &events[1].object else {
+            panic!("the entry carries the first item frame");
+        };
+        assert_eq!(first.spec.index, Some(0));
+
+        let running = item(&run, planned, 0, ExecutionState::Running);
+        let deps = seeded_with_fibers(&version, &run, &frame, planned, vec![running]).await;
+
+        let batch = stage(&reconcile(planned.meta.key()), &deps).await;
+
+        assert!(
+            batch.events().is_empty(),
+            "a full slot writes no progress and opens no frame"
+        );
+
+        let settled = item(&run, planned, 0, succeeded(json!("A")));
+        let deps = seeded_with_fibers(&version, &run, &frame, planned, vec![settled]).await;
+
+        let batch = stage(&reconcile(planned.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 2, "the progress and the second item frame");
+        let Object::Activity(advanced) = &events[0].object else {
+            panic!("the progress is recorded first");
+        };
+        let Some(ActivityRuntime::Map(runtime)) = &advanced.status.runtime else {
+            panic!("the plan survives the next look");
+        };
+        assert_eq!(
+            runtime.progress,
+            MapActivityProgress {
+                started: 2,
+                succeeded: 1,
+                failed: 0
+            }
+        );
+        let Object::Fiber(second) = &events[1].object else {
+            panic!("the entry carries the second item frame");
+        };
+        assert_eq!(second.spec.index, Some(1));
+        assert_eq!(second.spec.input, Some(json!("b")));
+    }
+
+    /// A failure beyond the tolerated count moves a bounded Map into `Completing` without launching
+    /// pending items. The next look marks open siblings to terminate because their ancestor failed, the
+    /// look after that waits on the marked sibling, and the Map completes once every child is terminal.
+    #[tokio::test]
+    async fn a_failed_item_enters_completing_without_launching_pending_items() {
+        let version = version("orders", MAP_BOUNDED_ITEMS);
+        let (run, frame, activity) = started(&version, json!({}), "Each");
+        let deps = seeded(&version, &run, &frame, &activity).await;
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+        let Object::Activity(planned) = &batch.events()[0].object else {
+            panic!("the plan is recorded first");
+        };
+        let planned = planned.clone();
+
+        let first = item(
+            &run,
+            &planned,
+            0,
+            ExecutionState::Completed(Completion::Failed {
+                error: Some("Boom".to_string()),
+                cause: Some("a was rejected".to_string()),
+            }),
+        );
+        let second = item(&run, &planned, 1, ExecutionState::Running);
+        let deps = seeded_with_fibers(
+            &version,
+            &run,
+            &frame,
+            &planned,
+            vec![first.clone(), second.clone()],
+        )
+        .await;
+
+        let batch = stage(&reconcile(planned.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "entering Completing is one entry");
+        assert!(
+            events.iter().all(|event| event.kind != ChangeKind::Created),
+            "the pending third item is never launched"
+        );
+        let Object::Activity(completing) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        let completing = completing.clone();
+        assert_eq!(completing.status.runtime, None);
+        let ActivityState::Completing {
+            output,
+            continuation,
+            assigned,
+        } = &completing.status.state
+        else {
+            panic!("the state is completing: {:?}", completing.status.state);
+        };
+        assert_eq!(*output, Value::Null);
+        assert_eq!(*assigned, None);
+        let Continuation::End(Ending::Fail { error, cause }) = continuation else {
+            panic!("completing carries the failure continuation");
+        };
+        assert_eq!(error.as_deref(), Some("Boom"));
+        assert_eq!(cause.as_deref(), Some("a was rejected"));
+
+        let deps = seeded_with_fibers(
+            &version,
+            &run,
+            &frame,
+            &completing,
+            vec![first.clone(), second],
+        )
+        .await;
+        let batch = stage(&reconcile(completing.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "the open sibling is marked to terminate");
+        let Object::Fiber(marked) = &events[0].object else {
+            panic!("the entry carries the sibling Fiber");
+        };
+        let Some(StopCause::Terminate(termination)) = &marked.spec.stop else {
+            panic!("the sibling is terminated: {:?}", marked.spec.stop);
+        };
+        assert_eq!(termination.code, TerminationCode::Cleanup);
+        assert!(termination.reason.contains("Boom"), "{termination:?}");
+        assert!(
+            termination.reason.contains("a was rejected"),
+            "{termination:?}"
+        );
+        let mut marked = marked.clone();
+
+        let deps = seeded_with_fibers(
+            &version,
+            &run,
+            &frame,
+            &completing,
+            vec![first.clone(), marked.clone()],
+        )
+        .await;
+        let batch = stage(&reconcile(completing.meta.key()), &deps).await;
+        assert!(
+            batch.events().is_empty(),
+            "the Map waits for the marked sibling to settle"
+        );
+
+        marked.status.state = ExecutionState::Terminated {
+            termination: Termination::cleanup("the map failed"),
+        };
+        let deps =
+            seeded_with_fibers(&version, &run, &frame, &completing, vec![first, marked]).await;
+        let batch = stage(&reconcile(completing.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "completion is one entry");
+        let Object::Activity(completed) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(completed.status.runtime, None);
+        let (error, cause) = failing_end(completed);
+        assert_eq!(error.as_deref(), Some("Boom"));
+        assert_eq!(cause.as_deref(), Some("a was rejected"));
+    }
+
+    /// Stopping a bounded Map stops its running items and leaves the pending plan unopened.
+    #[tokio::test]
+    async fn stopping_a_bounded_map_does_not_launch_pending_items() {
+        let version = version("orders", MAP_SERIAL_ITEMS);
+        let (run, frame, activity) = started(&version, json!({}), "Each");
+        let deps = seeded(&version, &run, &frame, &activity).await;
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+        let Object::Activity(planned) = &batch.events()[0].object else {
+            panic!("the plan is recorded first");
+        };
+        let mut planned = planned.clone();
+        planned.spec.stop = Some(StopCause::Cancel);
+        let first = item(&run, &planned, 0, ExecutionState::Running);
+        let deps = seeded_with_fibers(&version, &run, &frame, &planned, vec![first]).await;
+
+        let batch = stage(&reconcile(planned.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 2, "the stopping state and the item's mark");
+        assert!(
+            events.iter().all(|event| event.kind != ChangeKind::Created),
+            "the pending items are never launched"
+        );
+        let Object::Activity(cancelling) = &events[0].object else {
+            panic!("the step enters its stopping state first");
+        };
+        assert_eq!(cancelling.status.state, ActivityState::Cancelling);
+        assert_eq!(cancelling.status.runtime, None);
+        let Object::Fiber(child) = &events[1].object else {
+            panic!("the mark comes after the step's state");
+        };
+        assert_eq!(child.spec.stop, Some(StopCause::Cancel));
+    }
+
+    /// Deleting a bounded Map marks its open item frames and opens none of the pending items.
+    #[tokio::test]
+    async fn deleting_a_bounded_map_does_not_launch_pending_items() {
+        let version = version("orders", MAP_SERIAL_ITEMS);
+        let (run, frame, activity) = started(&version, json!({}), "Each");
+        let deps = seeded(&version, &run, &frame, &activity).await;
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+        let Object::Activity(planned) = &batch.events()[0].object else {
+            panic!("the plan is recorded first");
+        };
+        let mut planned = planned.clone();
+        planned.meta.deletion_timestamp = Some(150);
+        let first = item(&run, &planned, 0, ExecutionState::Running);
+        let deps = seeded_with_fibers(&version, &run, &frame, &planned, vec![first]).await;
+
+        let batch = stage(&reconcile(planned.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "only the open item frame is marked");
+        let Object::Fiber(marked) = &events[0].object else {
+            panic!("the entry carries the Fiber");
+        };
+        assert!(marked.meta.deletion_timestamp.is_some());
+    }
+
+    /// A Map from before runtime plans existed already opened all its frames: the State restores its plan
+    /// from those frames without re-evaluating Items, ItemSelector or MaxConcurrency.
+    #[tokio::test]
+    async fn a_running_map_without_runtime_keeps_its_existing_frames() {
+        let definition = r#"{"StartAt":"Each","States":{
+            "Each":{"Type":"Map",
+                "Items":["a","b","c"],
+                "MaxConcurrency":"{% $missingFunction() %}",
+                "ItemProcessor":{"StartAt":"Work","States":{"Work":{"Type":"Pass","End":true}}},
+                "End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, activity) = started(&version, json!({"limit": 2}), "Each");
+        let first = item(&run, &activity, 0, succeeded(json!("A")));
+        let second = item(&run, &activity, 1, succeeded(json!("B")));
+        let third = item(&run, &activity, 2, succeeded(json!("C")));
+        let deps = seeded_with_fibers(
+            &version,
+            &run,
+            &frame,
+            &activity,
+            vec![second, third, first],
+        )
+        .await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "completion is one entry");
+        let Object::Activity(done) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(completed(done).0, &json!(["A", "B", "C"]));
+    }
+
+    /// A Map that fails does not replace a stop its child already recorded; it waits for that child to
+    /// settle under its own cause before completing as a failure.
+    #[tokio::test]
+    async fn a_failed_map_waits_for_a_child_that_was_already_stopping() {
         let version = version("orders", MAP_THREE_ITEMS);
         let (run, frame, activity) = started(&version, json!({}), "Each");
         let first = item(&run, &activity, 0, succeeded(json!("a")));
@@ -1520,20 +2158,51 @@ mod tests {
             &run,
             &frame,
             &activity,
-            vec![first, second, third],
+            vec![first.clone(), second.clone(), third.clone()],
         )
         .await;
 
         let batch = stage(&reconcile(activity.meta.key()), &deps).await;
 
         let events = batch.events();
-        assert_eq!(events.len(), 2, "the sibling's stop and the state's end");
-        let Object::Fiber(sibling) = &events[0].object else {
-            panic!("the running sibling comes first");
+        assert_eq!(events.len(), 1, "entering Completing is one entry");
+        let Object::Activity(completing) = &events[0].object else {
+            panic!("the entry carries the Activity");
         };
-        assert_eq!(sibling.spec.stop, Some(StopCause::Cancel));
-        let Object::Activity(activity) = &events[1].object else {
-            panic!("the state's end follows");
+        let completing = completing.clone();
+
+        let deps = seeded_with_fibers(
+            &version,
+            &run,
+            &frame,
+            &completing,
+            vec![first.clone(), second.clone(), third.clone()],
+        )
+        .await;
+        let batch = stage(&reconcile(completing.meta.key()), &deps).await;
+        assert!(
+            batch.events().is_empty(),
+            "the child already has a stop, so the Map waits instead of overwriting it"
+        );
+
+        let mut third = third;
+        third.status.state = ExecutionState::Terminated {
+            termination: Termination::inconsistent("the item decided to terminate"),
+        };
+        let deps = seeded_with_fibers(
+            &version,
+            &run,
+            &frame,
+            &completing,
+            vec![first, second, third],
+        )
+        .await;
+        let batch = stage(&reconcile(completing.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "completion is one entry");
+        let Object::Activity(activity) = &events[0].object else {
+            panic!("the entry carries the Activity");
         };
         let (error, cause) = failing_end(activity);
         assert_eq!(error.as_deref(), Some("Boom"));
@@ -1731,6 +2400,415 @@ mod tests {
         let (second, second_jobs, _seams) = queue();
         ActivityTaskDispatcher.changed(&Event::deleted(child, 100), &second);
         assert_eq!(handed_out(&second_jobs), Some(activity.meta.key()));
+    }
+
+    /// Literal and expression thresholds are normalized once against the planned item count; when both are
+    /// configured the stricter threshold wins, and the count is clamped to the number of planned items.
+    #[tokio::test]
+    async fn a_map_normalizes_tolerated_failure_thresholds_when_planning() {
+        let cases = [
+            ("\"ToleratedFailureCount\":2,", "", json!({}), 2),
+            ("", "\"ToleratedFailurePercentage\":50,", json!({}), 1),
+            (
+                "\"ToleratedFailureCount\":2,",
+                "\"ToleratedFailurePercentage\":50,",
+                json!({}),
+                1,
+            ),
+            ("\"ToleratedFailureCount\":10,", "", json!({}), 3),
+            ("", "\"ToleratedFailurePercentage\":100,", json!({}), 3),
+            (
+                "\"ToleratedFailureCount\":\"{% $states.input.count %}\",",
+                "",
+                json!({"count": 1}),
+                1,
+            ),
+            (
+                "",
+                "\"ToleratedFailurePercentage\":\"{% $states.input.percent %}\",",
+                json!({"percent": 60}),
+                1,
+            ),
+            (
+                "\"ToleratedFailureCount\":\"{% $states.input.count %}\",",
+                "\"ToleratedFailurePercentage\":\"{% $states.input.percent %}\",",
+                json!({"count": 2, "percent": 60}),
+                1,
+            ),
+        ];
+        for (count, percentage, input, expected) in cases {
+            let definition = format!(
+                r#"{{"StartAt":"Each","States":{{
+                    "Each":{{"Type":"Map",
+                        "Items":["a","b","c"],
+                        {count}
+                        {percentage}
+                        "ItemProcessor":{{"StartAt":"Work","States":{{"Work":{{"Type":"Pass","End":true}}}}}},
+                        "End":true}}
+                }}}}"#
+            );
+            let version = version("orders", &definition);
+            let (run, frame, activity) = started(&version, input, "Each");
+            let deps = seeded(&version, &run, &frame, &activity).await;
+
+            let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+            let Object::Activity(planned) = &batch.events()[0].object else {
+                panic!("the plan is recorded first");
+            };
+            let Some(ActivityRuntime::Map(runtime)) = &planned.status.runtime else {
+                panic!("the plan is the state's runtime");
+            };
+            assert_eq!(
+                runtime.plan.tolerated_failures, expected,
+                "count={count:?} percentage={percentage:?}"
+            );
+        }
+    }
+
+    /// A threshold expression that cannot be evaluated, or evaluates outside its field's domain, fails the
+    /// Map before any item frame exists.
+    #[tokio::test]
+    async fn a_map_with_an_invalid_tolerated_failure_threshold_fails_before_opening_frames() {
+        let cases = [
+            (
+                "\"ToleratedFailureCount\":\"{% $missingFunction() %}\",",
+                "ToleratedFailureCount",
+                "$missingFunction",
+            ),
+            (
+                "\"ToleratedFailureCount\":\"{% 'many' %}\",",
+                "ToleratedFailureCount",
+                "not a non-negative integer",
+            ),
+            (
+                "\"ToleratedFailureCount\":\"{% -1 %}\",",
+                "ToleratedFailureCount",
+                "not a non-negative integer",
+            ),
+            (
+                "\"ToleratedFailurePercentage\":\"{% $missingFunction() %}\",",
+                "ToleratedFailurePercentage",
+                "$missingFunction",
+            ),
+            (
+                "\"ToleratedFailurePercentage\":\"{% 101 %}\",",
+                "ToleratedFailurePercentage",
+                "not a number between 0 and 100",
+            ),
+            (
+                "\"ToleratedFailurePercentage\":\"{% 'half' %}\",",
+                "ToleratedFailurePercentage",
+                "not a number between 0 and 100",
+            ),
+        ];
+        for (threshold, field, expected) in cases {
+            let definition = format!(
+                r#"{{"StartAt":"Each","States":{{
+                    "Each":{{"Type":"Map",
+                        "Items":["a","b"],
+                        {threshold}
+                        "ItemProcessor":{{"StartAt":"Work","States":{{"Work":{{"Type":"Pass","End":true}}}}}},
+                        "End":true}}
+                }}}}"#
+            );
+            let version = version("orders", &definition);
+            let (run, frame, activity) = started(&version, json!({}), "Each");
+            let deps = seeded(&version, &run, &frame, &activity).await;
+
+            let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+            let events = batch.events();
+            assert_eq!(events.len(), 1, "a failed plan opens no frames");
+            let Object::Activity(activity) = &events[0].object else {
+                panic!("the entry carries the Activity");
+            };
+            let (error, cause) = failing_end(activity);
+            assert_eq!(error.as_deref(), Some("States.QueryEvaluationError"));
+            let cause = cause.as_deref().expect("the failure explains itself");
+            assert!(
+                cause.contains(field) && cause.contains(expected),
+                "the cause names the field and the problem: {cause}"
+            );
+        }
+    }
+
+    /// A failed item within the tolerated count leaves the Map running, refills its bounded slot, and the
+    /// final result drops failed items while keeping the successful ones in index order.
+    #[tokio::test]
+    async fn a_map_tolerates_failures_up_to_its_threshold_and_refills() {
+        let definition = r#"{"StartAt":"Each","States":{
+            "Each":{"Type":"Map",
+                "Items":["a","b","c"],
+                "MaxConcurrency":1,
+                "ToleratedFailureCount":1,
+                "ItemProcessor":{"StartAt":"Work","States":{"Work":{"Type":"Pass","End":true}}},
+                "End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, activity) = started(&version, json!({}), "Each");
+        let deps = seeded(&version, &run, &frame, &activity).await;
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+        let Object::Activity(planned) = &batch.events()[0].object else {
+            panic!("the plan is recorded first");
+        };
+        let planned = planned.clone();
+        assert_eq!(
+            planned
+                .status
+                .runtime
+                .as_ref()
+                .map(|runtime| match runtime {
+                    ActivityRuntime::Map(map) => map.plan.tolerated_failures,
+                }),
+            Some(1)
+        );
+
+        let first = item(
+            &run,
+            &planned,
+            0,
+            ExecutionState::Completed(Completion::Failed {
+                error: Some("Boom".to_string()),
+                cause: Some("a was rejected".to_string()),
+            }),
+        );
+        let deps = seeded_with_fibers(&version, &run, &frame, &planned, vec![first.clone()]).await;
+        let batch = stage(&reconcile(planned.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(events.len(), 2, "progress and the next item frame");
+        let Object::Activity(advanced) = &events[0].object else {
+            panic!("the progress is recorded first");
+        };
+        let Some(ActivityRuntime::Map(runtime)) = &advanced.status.runtime else {
+            panic!("the plan survives a tolerated failure");
+        };
+        assert_eq!(
+            runtime.progress,
+            MapActivityProgress {
+                started: 2,
+                succeeded: 0,
+                failed: 1
+            }
+        );
+        let Object::Fiber(second) = &events[1].object else {
+            panic!("the entry carries the next item frame");
+        };
+        assert_eq!(second.spec.index, Some(1));
+        let advanced = advanced.clone();
+
+        let second_settled = item(&run, &advanced, 1, succeeded(json!("B")));
+        let deps = seeded_with_fibers(
+            &version,
+            &run,
+            &frame,
+            &advanced,
+            vec![first.clone(), second_settled.clone()],
+        )
+        .await;
+        let batch = stage(&reconcile(advanced.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(events.len(), 2, "progress and the last item frame");
+        let Object::Fiber(third) = &events[1].object else {
+            panic!("the entry carries the last item frame");
+        };
+        assert_eq!(third.spec.index, Some(2));
+
+        let third_settled = item(&run, &advanced, 2, succeeded(json!("C")));
+        let deps = seeded_with_fibers(
+            &version,
+            &run,
+            &frame,
+            &advanced,
+            vec![first.clone(), second_settled.clone(), third_settled],
+        )
+        .await;
+        let batch = stage(&reconcile(advanced.meta.key()), &deps).await;
+
+        let Object::Activity(done) = &batch.events()[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(completed(done).0, &json!(["B", "C"]));
+    }
+
+    /// Once failures exceed the tolerated count, no pending item is launched and the Map enters
+    /// `Completing` with the first failure's verdict.
+    #[tokio::test]
+    async fn a_map_fails_once_failures_exceed_its_tolerated_threshold() {
+        let definition = r#"{"StartAt":"Each","States":{
+            "Each":{"Type":"Map",
+                "Items":["a","b","c"],
+                "ToleratedFailureCount":1,
+                "ItemProcessor":{"StartAt":"Work","States":{"Work":{"Type":"Pass","End":true}}},
+                "End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, activity) = started(&version, json!({}), "Each");
+        let first = item(
+            &run,
+            &activity,
+            0,
+            ExecutionState::Completed(Completion::Failed {
+                error: Some("ErrorA".to_string()),
+                cause: Some("a failed".to_string()),
+            }),
+        );
+        let second = item(
+            &run,
+            &activity,
+            1,
+            ExecutionState::Completed(Completion::Failed {
+                error: Some("ErrorB".to_string()),
+                cause: Some("b failed".to_string()),
+            }),
+        );
+        let third = item(&run, &activity, 2, succeeded(json!("c")));
+        let deps = seeded_with_fibers(
+            &version,
+            &run,
+            &frame,
+            &activity,
+            vec![third, second, first],
+        )
+        .await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "entering Completing is one entry");
+        let Object::Activity(completing) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(completing.status.runtime, None);
+        let ActivityState::Completing {
+            continuation:
+                Continuation::End(Ending::Fail {
+                    error: Some(error),
+                    cause: Some(cause),
+                }),
+            ..
+        } = &completing.status.state
+        else {
+            panic!(
+                "completing carries the first failure: {:?}",
+                completing.status.state
+            );
+        };
+        assert_eq!(error, "ErrorA");
+        assert_eq!(cause, "a failed");
+    }
+
+    /// A completing Activity marks at most one bounded batch of open children per look, then completes once
+    /// every child is terminal, preserving its output, continuation and assignment.
+    #[tokio::test]
+    async fn a_completing_activity_stops_its_children_in_bounded_batches_then_completes() {
+        let version = version("orders", MAP_ITEMS);
+        let (run, frame, mut activity) = started(&version, json!({}), "Each");
+        let assigned: Map<String, Value> = Map::from_iter([("memo".to_string(), json!("kept"))]);
+        activity.status = ActivityStatus {
+            state: ActivityState::Completing {
+                output: json!({"kept": true}),
+                continuation: Continuation::End(Ending::Fail {
+                    error: Some("Boom".to_string()),
+                    cause: Some("items failed".to_string()),
+                }),
+                assigned: Some(assigned.clone()),
+            },
+            wait_until: None,
+            runtime: None,
+        };
+        let mut children: Vec<Fiber> = (0..101)
+            .map(|index| item(&run, &activity, index, ExecutionState::Running))
+            .collect();
+        let deps = seeded_with_fibers(&version, &run, &frame, &activity, children.clone()).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(events.len(), 100, "one look marks a bounded batch");
+        for event in events {
+            let Object::Fiber(marked) = &event.object else {
+                panic!("the entry carries a Fiber");
+            };
+            let Some(StopCause::Terminate(termination)) = &marked.spec.stop else {
+                panic!("the child is terminated: {:?}", marked.spec.stop);
+            };
+            assert_eq!(termination.code, TerminationCode::Cleanup);
+            assert!(termination.reason.contains("Boom"), "{termination:?}");
+            assert!(
+                termination.reason.contains("items failed"),
+                "{termination:?}"
+            );
+            let index = marked.spec.index.expect("a child carries its index") as usize;
+            children[index].spec.stop = marked.spec.stop.clone();
+        }
+
+        let deps = seeded_with_fibers(&version, &run, &frame, &activity, children.clone()).await;
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "the next look marks the rest");
+        let Object::Fiber(marked) = &events[0].object else {
+            panic!("the entry carries the last Fiber");
+        };
+        assert_eq!(marked.spec.index, Some(100));
+        children[100].spec.stop = marked.spec.stop.clone();
+
+        for child in &mut children {
+            child.status.state = ExecutionState::Terminated {
+                termination: Termination::cleanup("the map failed"),
+            };
+        }
+        let deps = seeded_with_fibers(&version, &run, &frame, &activity, children).await;
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "completion is one entry");
+        let Object::Activity(done) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(done.status.runtime, None);
+        let (output, continuation, assigned_done) = completed(done);
+        assert_eq!(*output, json!({"kept": true}));
+        assert_eq!(
+            *continuation,
+            Continuation::End(Ending::Fail {
+                error: Some("Boom".to_string()),
+                cause: Some("items failed".to_string()),
+            })
+        );
+        assert_eq!(*assigned_done, Some(assigned));
+    }
+
+    /// A stop recorded while an Activity is completing wins over the failure cleanup: the Activity enters
+    /// its stopping state instead of marking any children.
+    #[tokio::test]
+    async fn a_stop_overrides_a_completing_activity() {
+        let version = version("orders", MAP_ITEMS);
+        let (run, frame, mut activity) = started(&version, json!({}), "Each");
+        activity.status.state = ActivityState::Completing {
+            output: Value::Null,
+            continuation: Continuation::End(Ending::Fail {
+                error: Some("Boom".to_string()),
+                cause: Some("items failed".to_string()),
+            }),
+            assigned: None,
+        };
+        activity.spec.stop = Some(StopCause::Cancel);
+        let child = item(&run, &activity, 0, ExecutionState::Running);
+        let deps = seeded_with_fibers(&version, &run, &frame, &activity, vec![child]).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 2, "the stopping state and its child's mark");
+        let Object::Activity(cancelling) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(cancelling.status.state, ActivityState::Cancelling);
+        assert_eq!(cancelling.status.runtime, None);
+        let Object::Fiber(child) = &events[1].object else {
+            panic!("the entry carries the child Fiber");
+        };
+        assert_eq!(child.spec.stop, Some(StopCause::Cancel));
     }
 
     /// A Parallel opens one frame per branch, each owned by the step and carrying its branch index and the

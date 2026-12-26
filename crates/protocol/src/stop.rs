@@ -35,6 +35,14 @@ impl Termination {
             reason: reason.into(),
         }
     }
+
+    /// An ancestor no longer needs this subtree and is cleaning it up.
+    pub fn cleanup(reason: impl Into<String>) -> Self {
+        Self {
+            code: TerminationCode::Cleanup,
+            reason: reason.into(),
+        }
+    }
 }
 
 /// The kinds of engine-decided stop the protocol can express.
@@ -45,6 +53,8 @@ pub enum TerminationCode {
     Timeout,
     /// The recorded state cannot be reconciled. See [`Termination::inconsistent`].
     Inconsistent,
+    /// An ancestor no longer needs this subtree and is cleaning it up. See [`Termination::cleanup`].
+    Cleanup,
 }
 
 #[cfg(test)]
@@ -81,6 +91,17 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<StopCause>(&encoded).expect("the cause decodes"),
             cause
+        );
+    }
+
+    #[test]
+    fn a_cleanup_termination_has_its_own_code() {
+        let termination = Termination::cleanup("the Map exceeded its tolerated failures");
+
+        assert_eq!(termination.code, TerminationCode::Cleanup);
+        assert_eq!(
+            termination.reason,
+            "the Map exceeded its tolerated failures"
         );
     }
 

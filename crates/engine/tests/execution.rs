@@ -9,6 +9,7 @@ use spica_engine::{
     ActivityState, ChangeKind, Completion, Continuation, Ending, EngineBuilder, ExecutionError,
     ExecutionState, JobState, LogStream, Object, ObjectUid,
 };
+use spica_protocol::{ActivityRuntime, TerminationCode};
 
 use spica_testing::{
     ActivityLookup, activity_until, engine, execution_gone, execution_until, flow_once_at,
@@ -141,6 +142,71 @@ const MAP_ITEM_FAILS: &str = r#"{"StartAt":"Each","States":{
         "ItemProcessor":{"StartAt":"Work","States":{"Work":{
             "Type":"Fail","Error":"Boom","Cause":"the item was rejected"
         }}},
+        "End":true}
+}}"#;
+
+/// A `Map` whose items and tolerated failure count come from its input; an item named `"bad"` fails.
+const MAP_TOLERATED_FAILURES: &str = r#"{"StartAt":"Each","States":{
+    "Each":{"Type":"Map",
+        "Items":"{% $states.input.items %}",
+        "ToleratedFailureCount":"{% $states.input.allowed %}",
+        "ItemProcessor":{"StartAt":"Work","States":{
+            "Work":{"Type":"Choice",
+                "Choices":[{"Condition":"{% $states.input = 'bad' %}","Next":"Bad"}],
+                "Default":"Ok"},
+            "Bad":{"Type":"Fail","Error":"Boom","Cause":"the item was rejected"},
+            "Ok":{"Type":"Pass","End":true}
+        }},
+        "End":true}
+}}"#;
+
+/// A bounded `Map` whose `"bad"` item takes a second to fail while the other item waits a minute; once
+/// the failure exceeds the zero tolerance, `Completing` must terminate the waiting item promptly.
+const MAP_TOLERATED_FAILURE_WAIT: &str = r#"{"StartAt":"Each","States":{
+    "Each":{"Type":"Map",
+        "Items":["bad","long"],
+        "MaxConcurrency":2,
+        "ToleratedFailureCount":0,
+        "ItemProcessor":{"StartAt":"Work","States":{
+            "Work":{"Type":"Choice",
+                "Choices":[{"Condition":"{% $states.input = 'bad' %}","Next":"BadWait"}],
+                "Default":"Wait"},
+            "BadWait":{"Type":"Wait","Seconds":1,"Next":"Bad"},
+            "Bad":{"Type":"Fail","Error":"Boom","Cause":"the item was rejected"},
+            "Wait":{"Type":"Wait","Seconds":60,"End":true}
+        }},
+        "End":true}
+}}"#;
+
+/// A `Map` whose ItemSelector builds each item's input from the Map input, item context and index.
+const MAP_ITEM_SELECTOR: &str = r#"{"StartAt":"Each","States":{
+    "Each":{"Type":"Map",
+        "Items":"{% $states.input.items %}",
+        "ItemSelector":{
+            "orderId":"{% $states.input.orderId %}",
+            "index":"{% $states.context.Map.Item.Index %}",
+            "sku":"{% $states.context.Map.Item.Value.sku %}"
+        },
+        "ItemProcessor":{"StartAt":"Work","States":{"Work":{"Type":"Pass","End":true}}},
+        "End":true}
+}}"#;
+
+/// A `Map` whose concurrency limit and items both come from its input.
+const MAP_MAX_CONCURRENCY: &str = r#"{"StartAt":"Each","States":{
+    "Each":{"Type":"Map",
+        "Items":"{% $states.input.items %}",
+        "MaxConcurrency":"{% $states.input.limit %}",
+        "ItemProcessor":{"StartAt":"Work","States":{"Work":{"Type":"Pass","End":true}}},
+        "End":true}
+}}"#;
+
+/// A bounded `Map` whose item processor waits long enough for a test to observe how many items run at
+/// once.
+const MAP_BOUNDED_WAIT: &str = r#"{"StartAt":"Each","States":{
+    "Each":{"Type":"Map",
+        "Items":["a","b","c"],
+        "MaxConcurrency":2,
+        "ItemProcessor":{"StartAt":"Work","States":{"Work":{"Type":"Wait","Seconds":60,"End":true}}},
         "End":true}
 }}"#;
 
@@ -1360,6 +1426,179 @@ async fn a_map_runs_its_item_processor_for_every_item_and_returns_the_results() 
     assert_eq!(*output, json!(["a", "b", "c"]));
 }
 
+/// A Map's ItemSelector shapes the input each item's processor receives, with the results kept in
+/// item order.
+#[tokio::test]
+async fn a_map_item_selector_shapes_the_input_of_every_item() {
+    let (engine, _, _dirs) = engine().await;
+    engine
+        .create_flow("orders", MAP_ITEM_SELECTOR)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+
+    engine
+        .create_execution(
+            "run-1",
+            "orders",
+            None,
+            Some(json!({
+                "orderId": "O-100",
+                "items": [{"sku": "A"}, {"sku": "B"}]
+            })),
+        )
+        .await
+        .expect("the request is accepted");
+
+    let done = execution_until(&engine, "run-1", |execution| {
+        execution.status.state.is_terminal()
+    })
+    .await;
+    let ExecutionState::Completed(Completion::Succeeded { output }) = &done.status.state else {
+        panic!("the run completed: {:?}", done.status.state);
+    };
+    assert_eq!(
+        *output,
+        json!([
+            {"orderId": "O-100", "index": 0.0, "sku": "A"},
+            {"orderId": "O-100", "index": 1.0, "sku": "B"}
+        ])
+    );
+}
+
+/// A bounded Map runs every item through limit-sized batches and the run ends with the results in item
+/// order.
+#[tokio::test]
+async fn a_map_with_max_concurrency_runs_every_item_and_returns_the_results() {
+    let (engine, _, _dirs) = engine().await;
+    engine
+        .create_flow("orders", MAP_MAX_CONCURRENCY)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+
+    engine
+        .create_execution(
+            "run-1",
+            "orders",
+            None,
+            Some(json!({"items": ["a", "b", "c", "d"], "limit": 2})),
+        )
+        .await
+        .expect("the request is accepted");
+
+    let done = execution_until(&engine, "run-1", |execution| {
+        execution.status.state.is_terminal()
+    })
+    .await;
+    let ExecutionState::Completed(Completion::Succeeded { output }) = &done.status.state else {
+        panic!("the run completed: {:?}", done.status.state);
+    };
+    assert_eq!(*output, json!(["a", "b", "c", "d"]));
+}
+
+/// A bounded Map runs at most its limit of items at once: with two slots and long-running items only two
+/// item Activities exist, and the third opens only after a slot frees.
+#[tokio::test]
+async fn a_bounded_map_runs_only_its_limit_of_items_at_once() {
+    let (engine, _, _dirs) = engine().await;
+    engine
+        .create_flow("orders", MAP_BOUNDED_WAIT)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+
+    engine
+        .create_execution("run-1", "orders", None, None)
+        .await
+        .expect("the request is accepted");
+
+    let mut observed = false;
+    for _ in 0..200 {
+        let activities = engine
+            .list_activities("run-1")
+            .await
+            .expect("the read succeeds");
+        let items = activities
+            .iter()
+            .filter(|activity| activity.spec.state.state_name() == "Work")
+            .count();
+        let planned = activities
+            .iter()
+            .find(|activity| activity.spec.state.state_name() == "Each")
+            .and_then(|activity| match &activity.status.runtime {
+                Some(ActivityRuntime::Map(runtime)) => Some(runtime.progress.started),
+                _ => None,
+            });
+        if items == 2 && planned == Some(2) {
+            observed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(observed, "the Map planned three items and opened two");
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let activities = engine
+        .list_activities("run-1")
+        .await
+        .expect("the read succeeds");
+    assert_eq!(
+        activities
+            .iter()
+            .filter(|activity| activity.spec.state.state_name() == "Work")
+            .count(),
+        2,
+        "the third item waits for a free slot"
+    );
+
+    engine
+        .cancel_execution("run-1")
+        .await
+        .expect("the request is accepted");
+    let cancelled = execution_until(&engine, "run-1", |execution| {
+        execution.status.state.is_terminal()
+    })
+    .await;
+    assert_eq!(cancelled.status.state, ExecutionState::Cancelled);
+}
+
+/// A `MaxConcurrency` expression that does not evaluate to a non-negative integer fails the run as ASL's
+/// query evaluation error before opening any item frame.
+#[tokio::test]
+async fn a_map_with_an_invalid_max_concurrency_expression_fails_the_run() {
+    let (engine, _, _dirs) = engine().await;
+    engine
+        .create_flow("orders", MAP_MAX_CONCURRENCY)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+
+    engine
+        .create_execution(
+            "run-1",
+            "orders",
+            None,
+            Some(json!({"items": ["a", "b"], "limit": "many"})),
+        )
+        .await
+        .expect("the request is accepted");
+
+    let done = execution_until(&engine, "run-1", |execution| {
+        execution.status.state.is_terminal()
+    })
+    .await;
+    let ExecutionState::Completed(Completion::Failed { error, cause }) = &done.status.state else {
+        panic!("the run failed: {:?}", done.status.state);
+    };
+    assert_eq!(error.as_deref(), Some("States.QueryEvaluationError"));
+    let cause = cause.as_deref().expect("the failure explains itself");
+    assert!(
+        cause.contains("MaxConcurrency"),
+        "the cause names the field: {cause}"
+    );
+}
+
 /// An item that fails without a tolerated-failure threshold fails the run with that item's error and
 /// cause.
 #[tokio::test]
@@ -1385,6 +1624,131 @@ async fn a_map_fails_the_run_when_an_item_fails() {
     };
     assert_eq!(error.as_deref(), Some("Boom"));
     assert_eq!(cause.as_deref(), Some("the item was rejected"));
+}
+
+/// A Map tolerates failed items up to its configured count: the run succeeds with only the successful
+/// items' outputs in item order.
+#[tokio::test]
+async fn a_map_tolerates_failures_up_to_its_threshold() {
+    let (engine, _, _dirs) = engine().await;
+    engine
+        .create_flow("orders", MAP_TOLERATED_FAILURES)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+
+    engine
+        .create_execution(
+            "run-1",
+            "orders",
+            None,
+            Some(json!({"items": ["a", "bad", "c"], "allowed": 1})),
+        )
+        .await
+        .expect("the request is accepted");
+
+    let done = execution_until(&engine, "run-1", |execution| {
+        execution.status.state.is_terminal()
+    })
+    .await;
+    let ExecutionState::Completed(Completion::Succeeded { output }) = &done.status.state else {
+        panic!("the run completed: {:?}", done.status.state);
+    };
+    assert_eq!(*output, json!(["a", "c"]));
+}
+
+/// A `ToleratedFailureCount` expression that does not evaluate to a non-negative integer fails the run as
+/// ASL's query evaluation error before opening any item frame.
+#[tokio::test]
+async fn a_map_with_an_invalid_tolerated_failure_expression_fails_the_run() {
+    let (engine, _, _dirs) = engine().await;
+    engine
+        .create_flow("orders", MAP_TOLERATED_FAILURES)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+
+    engine
+        .create_execution(
+            "run-1",
+            "orders",
+            None,
+            Some(json!({"items": ["a", "b"], "allowed": "many"})),
+        )
+        .await
+        .expect("the request is accepted");
+
+    let done = execution_until(&engine, "run-1", |execution| {
+        execution.status.state.is_terminal()
+    })
+    .await;
+    let ExecutionState::Completed(Completion::Failed { error, cause }) = &done.status.state else {
+        panic!("the run failed: {:?}", done.status.state);
+    };
+    assert_eq!(error.as_deref(), Some("States.QueryEvaluationError"));
+    let cause = cause.as_deref().expect("the failure explains itself");
+    assert!(
+        cause.contains("ToleratedFailureCount"),
+        "the cause names the field: {cause}"
+    );
+    let activities = engine
+        .list_activities("run-1")
+        .await
+        .expect("the read succeeds");
+    assert!(
+        activities
+            .iter()
+            .all(|activity| activity.spec.state.state_name() != "Work"),
+        "no item frame was opened"
+    );
+}
+
+/// Exceeding the tolerated failures enters `Completing`, which terminates the still-waiting item under
+/// `Cleanup` so the run fails promptly instead of waiting for its minute to pass.
+#[tokio::test]
+async fn a_map_terminates_waiting_items_when_tolerated_failures_are_exceeded() {
+    let (engine, _, _dirs) = engine().await;
+    engine
+        .create_flow("orders", MAP_TOLERATED_FAILURE_WAIT)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+
+    engine
+        .create_execution("run-1", "orders", None, None)
+        .await
+        .expect("the request is accepted");
+
+    let done = execution_until(&engine, "run-1", |execution| {
+        execution.status.state.is_terminal()
+    })
+    .await;
+    let ExecutionState::Completed(Completion::Failed { error, cause }) = &done.status.state else {
+        panic!("the run failed: {:?}", done.status.state);
+    };
+    assert_eq!(error.as_deref(), Some("Boom"));
+    assert_eq!(cause.as_deref(), Some("the item was rejected"));
+
+    let activities = engine
+        .list_activities("run-1")
+        .await
+        .expect("the read succeeds");
+    let waiting = activities
+        .iter()
+        .find(|activity| activity.spec.state.state_name() == "Wait")
+        .expect("the waiting item's Activity exists");
+    let ActivityState::Terminated { termination } = &waiting.status.state else {
+        panic!(
+            "the waiting item was terminated: {:?}",
+            waiting.status.state
+        );
+    };
+    assert_eq!(termination.code, TerminationCode::Cleanup);
+    assert!(
+        termination.reason.contains("failed"),
+        "the reason explains why: {}",
+        termination.reason
+    );
 }
 
 /// A `Parallel` runs every branch and the run ends with their results in branch order.

@@ -14,8 +14,11 @@ pub(crate) mod wait;
 use async_trait::async_trait;
 use serde_json::Value;
 use spica_asl::{CompiledState, CompiledTransition};
-use spica_protocol::{Activity, ActivityState, Continuation, Ending, StopCause};
-use tracing::info;
+use spica_protocol::{
+    Activity, ActivityState, Continuation, Ending, FiberOwner, StopCause, Termination,
+};
+use spica_storage::FiberFilter;
+use tracing::{debug, info};
 
 use crate::error::ExecutionError;
 use crate::runtime::ReconcileCtx;
@@ -157,6 +160,92 @@ pub(crate) async fn settle_stop(
         }
     }
     ctx.txn().update_activity(activity).await;
+    Ok(())
+}
+
+/// How many child frames one look asks to stop. A state can own arbitrarily many, so completion
+/// converges over several looks instead of writing one unbounded batch.
+const MAX_COMPLETING_CHILD_STOPS_PER_LOOK: usize = 100;
+
+/// Bring an activity in `Completing` to `Completed`: mark a bounded batch of unfinished children to stop,
+/// wait for those events, and complete once every child is terminal. Child frames are never written to a
+/// terminal state here; each settles its own stop and its event wakes this activity again.
+pub(crate) async fn settle_completing(
+    ctx: &mut ReconcileCtx<'_>,
+    mut activity: Activity,
+) -> Result<(), ExecutionError> {
+    let ActivityState::Completing {
+        output,
+        continuation,
+        assigned,
+    } = activity.status.state.clone()
+    else {
+        return Ok(());
+    };
+    let mut children = ctx
+        .txn()
+        .list_fibers(FiberFilter::owned_by(FiberOwner::Activity(
+            activity.meta.reference(),
+        )))
+        .await?;
+    children.sort_by_key(|child| child.spec.index.unwrap_or(u64::MAX));
+    let unfinished: Vec<_> = children
+        .into_iter()
+        .filter(|child| !child.status.state.is_terminal())
+        .collect();
+    if unfinished.is_empty() {
+        info!(activity = %activity.meta.key(), "a completing activity settled after its children ended");
+        activity.enter_completed(output, continuation, assigned);
+        ctx.txn().update_activity(activity).await;
+        return Ok(());
+    }
+    let unmarked: Vec<_> = unfinished
+        .iter()
+        .filter(|child| child.spec.stop.is_none())
+        .collect();
+    if unmarked.is_empty() {
+        debug!(
+            activity = %activity.meta.key(),
+            waiting = unfinished.len(),
+            "a completing activity is waiting for its marked children to settle"
+        );
+        return Ok(());
+    }
+    let reason = match &continuation {
+        Continuation::End(Ending::Fail { error, cause }) => {
+            let detail = match (error, cause) {
+                (Some(error), Some(cause)) => format!("{error}: {cause}"),
+                (Some(error), None) => error.clone(),
+                (None, Some(cause)) => cause.clone(),
+                (None, None) => "an item failed".to_string(),
+            };
+            format!(
+                "the ancestor state {:?} failed and no longer needs its child work: {detail}",
+                activity.spec.state.state_name()
+            )
+        }
+        _ => format!(
+            "the ancestor state {:?} is completing and no longer needs its child work",
+            activity.spec.state.state_name()
+        ),
+    };
+    let cause = StopCause::Terminate(Termination::cleanup(reason));
+    let mut marked = 0;
+    for child in unmarked
+        .into_iter()
+        .take(MAX_COMPLETING_CHILD_STOPS_PER_LOOK)
+    {
+        let mut child = child.clone();
+        child.spec.stop = Some(cause.clone());
+        ctx.txn().update_fiber(child).await;
+        marked += 1;
+    }
+    info!(
+        activity = %activity.meta.key(),
+        marked,
+        unfinished = unfinished.len(),
+        "marked child frames to stop before completing"
+    );
     Ok(())
 }
 
