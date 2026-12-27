@@ -3773,6 +3773,65 @@ mod tests {
         assert_eq!(assigned.get("memo"), Some(&json!("a-memo")));
     }
 
+    /// A Parallel's `Output` reads the branch results, in index order, as `$states.result`.
+    #[tokio::test]
+    async fn a_parallel_output_reads_the_branch_results_as_states_result() {
+        let definition = r#"{"StartAt":"Fan","States":{
+            "Fan":{"Type":"Parallel",
+                "Output":{"items":"{% $states.result %}"},
+                "Branches":[
+                    {"StartAt":"A","States":{"A":{"Type":"Pass","Output":"a","End":true}}},
+                    {"StartAt":"B","States":{"B":{"Type":"Pass","Output":"b","End":true}}}
+                ],
+                "End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, activity) = started(&version, json!({}), "Fan");
+        let input = json!({});
+        let second = branch(&run, &activity, 1, input.clone(), succeeded(json!("B")));
+        let first = branch(&run, &activity, 0, input, succeeded(json!("A")));
+        let deps = seeded_with_fibers(&version, &run, &frame, &activity, vec![second, first]).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let Object::Activity(activity) = &batch.events()[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(completed(activity).0, &json!({"items": ["A", "B"]}));
+        assert_eq!(completed(activity).2, &None);
+    }
+
+    /// A Parallel's `Assign` reads the original branch results as `$states.result`, independent of
+    /// `Output`.
+    #[tokio::test]
+    async fn a_parallel_assign_reads_the_branch_results_before_output() {
+        let definition = r#"{"StartAt":"Fan","States":{
+            "Fan":{"Type":"Parallel",
+                "Output":{"wrapped":"{% $states.result %}"},
+                "Assign":{"seen":"{% $states.result %}"},
+                "Branches":[
+                    {"StartAt":"A","States":{"A":{"Type":"Pass","Output":"a","End":true}}},
+                    {"StartAt":"B","States":{"B":{"Type":"Pass","Output":"b","End":true}}}
+                ],
+                "End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, activity) = started(&version, json!({}), "Fan");
+        let input = json!({});
+        let second = branch(&run, &activity, 1, input.clone(), succeeded(json!("B")));
+        let first = branch(&run, &activity, 0, input, succeeded(json!("A")));
+        let deps = seeded_with_fibers(&version, &run, &frame, &activity, vec![second, first]).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let Object::Activity(activity) = &batch.events()[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(completed(activity).0, &json!({"wrapped": ["A", "B"]}));
+        let assigned = completed(activity).2.as_ref().expect("the Assign recorded");
+        assert_eq!(assigned.get("seen"), Some(&json!(["A", "B"])));
+    }
+
     /// A branch's failure fails the state with that branch's verdict, and the branches still running are
     /// asked to stop: the work they would do can no longer be read.
     #[tokio::test]

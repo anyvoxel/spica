@@ -130,31 +130,27 @@ impl StateReconciler for ParallelStateReconciler<'_> {
                 "some branches the Parallel state opened have no result"
             );
         }
-        let outputs = outputs.into_iter().flatten().collect();
-
-        // TODO(parallel): `$states.result` is not in scope for this Output and Assign yet: a definition
-        // reading the branch results there is not supported.
-        let output = match &parallel.output {
-            Some(value) => match ctx.evaluator().evaluate_field(
-                &activity,
-                format!("the Output of {:?}", activity.spec.state.state_name()),
-                value,
-            ) {
-                Ok(output) => output,
-                Err(cause) => {
-                    return ctx
-                        .complete_activity_as_failure(
-                            activity,
-                            Some(QUERY_EVALUATION_ERROR.to_string()),
-                            Some(cause),
-                        )
-                        .await;
-                }
-            },
-            None => Value::Array(outputs),
-        };
-        let assigned = match ctx.evaluator().evaluate_assign(
+        let result = Value::Array(outputs.into_iter().flatten().collect());
+        let output = match ctx.evaluator().evaluate_output_with_result(
             &activity,
+            &result,
+            &parallel.output,
+            format!("the Output of {:?}", activity.spec.state.state_name()),
+        ) {
+            Ok(output) => output,
+            Err(cause) => {
+                return ctx
+                    .complete_activity_as_failure(
+                        activity,
+                        Some(QUERY_EVALUATION_ERROR.to_string()),
+                        Some(cause),
+                    )
+                    .await;
+            }
+        };
+        let assigned = match ctx.evaluator().evaluate_assign_with_result(
+            &activity,
+            &result,
             &parallel.assign,
             format!("the Assign of {:?}", activity.spec.state.state_name()),
         ) {
