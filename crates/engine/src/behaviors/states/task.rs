@@ -2,8 +2,9 @@ use async_trait::async_trait;
 use serde_json::Value;
 use spica_asl::{CompiledTaskState, CompiledTaskTimeoutSeconds, MAX_TASK_SECONDS};
 use spica_protocol::{
-    Activity, ActivityState, Continuation, Job, JobKind, JobSpec, JobState, JobStatus, ObjectMeta,
-    ObjectName, StopCause, Termination, TerminationCode,
+    Activity, ActivityRuntime, ActivityState, Continuation, Job, JobKind, JobSpec, JobState,
+    JobStatus, ObjectMeta, ObjectName, StopCause, TaskActivityRuntime, Termination,
+    TerminationCode,
 };
 use spica_storage::JobFilter;
 use tracing::{debug, error, info, warn};
@@ -235,7 +236,7 @@ impl TaskStateReconciler<'_> {
         );
         ctx.txn().create_job(job);
         if let Some(deadline) = deadline {
-            activity.enter_waiting(deadline);
+            activity.status.runtime = Some(ActivityRuntime::Task(TaskActivityRuntime { deadline }));
             ctx.txn().update_activity(activity).await;
         }
         Ok(())
@@ -252,8 +253,11 @@ impl TaskStateReconciler<'_> {
     ) -> Result<(), ExecutionError> {
         match &job.status.state {
             JobState::Pending | JobState::Running { .. } => {
-                // TODO：这里为什么要有一个 wait_until？
-                let Some(deadline) = activity.status.wait_until else {
+                let deadline = match &activity.status.runtime {
+                    Some(ActivityRuntime::Task(runtime)) => Some(runtime.deadline),
+                    _ => None,
+                };
+                let Some(deadline) = deadline else {
                     debug!(activity = %activity.meta.key(), job = %job.meta.key(), "a task waits for a worker");
                     return Ok(());
                 };

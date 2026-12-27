@@ -218,7 +218,6 @@ impl FiberReconciler {
             },
             status: ActivityStatus {
                 state: ActivityState::Running,
-                wait_until: None,
                 runtime: None,
             },
         });
@@ -309,7 +308,6 @@ impl FiberReconciler {
             },
             status: ActivityStatus {
                 state: ActivityState::Running,
-                wait_until: None,
                 runtime: None,
             },
         });
@@ -567,7 +565,6 @@ mod tests {
             },
             status: ActivityStatus {
                 state: status,
-                wait_until: None,
                 runtime: None,
             },
         }
