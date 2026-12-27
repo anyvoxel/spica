@@ -4,7 +4,7 @@ use spica_asl::{
     CompiledWaitDelay, CompiledWaitSeconds, CompiledWaitState, CompiledWaitTimestamp,
     MAX_WAIT_SECONDS,
 };
-use spica_protocol::{Activity, ActivityState};
+use spica_protocol::{Activity, ActivityRuntime, ActivityState, WaitActivityRuntime};
 use tracing::debug;
 
 use crate::error::ExecutionError;
@@ -47,20 +47,28 @@ impl StateReconciler for WaitStateReconciler<'_> {
             return Ok(());
         }
         let now = ctx.now();
-        let Some(until) = activity.status.wait_until else {
-            let until = match self.resolve_wait_until(ctx.evaluator(), &activity, now) {
-                Ok(until) => until,
-                Err(error) => {
-                    let (code, cause) = error.into_error();
-                    return ctx
-                        .complete_activity_as_failure(activity, Some(code.to_string()), Some(cause))
-                        .await;
-                }
-            };
-            debug!(activity = %activity.meta.key(), until, "an activity entered waiting");
-            activity.enter_waiting(until);
-            ctx.txn().update_activity(activity).await;
-            return Ok(());
+        let until = match &activity.status.runtime {
+            Some(ActivityRuntime::Wait(runtime)) => runtime.until,
+            _ => {
+                let until = match self.resolve_wait_until(ctx.evaluator(), &activity, now) {
+                    Ok(until) => until,
+                    Err(error) => {
+                        let (code, cause) = error.into_error();
+                        return ctx
+                            .complete_activity_as_failure(
+                                activity,
+                                Some(code.to_string()),
+                                Some(cause),
+                            )
+                            .await;
+                    }
+                };
+                debug!(activity = %activity.meta.key(), until, "an activity entered waiting");
+                activity.status.runtime =
+                    Some(ActivityRuntime::Wait(WaitActivityRuntime { until }));
+                ctx.txn().update_activity(activity).await;
+                return Ok(());
+            }
         };
         if now < until {
             // Registering on every look re-arms the in-memory timer after a restart, since the

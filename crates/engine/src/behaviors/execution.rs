@@ -1270,7 +1270,6 @@ mod tests {
                     continuation: Continuation::End(Ending::Succeed),
                     assigned: None,
                 },
-                wait_until: None,
                 runtime: None,
             },
         };

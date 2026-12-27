@@ -55,10 +55,6 @@ pub struct ActivitySpec {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivityStatus {
     pub state: ActivityState,
-    /// When a running Activity is waiting for the clock before it can continue, the Unix second at which
-    /// it can continue; `None` when it is not waiting.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wait_until: Option<i64>,
     /// State-specific runtime data that must survive across looks; cleared when the Activity leaves
     /// `Running`, because stopping and terminal outcomes only act on the work already opened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -72,7 +68,22 @@ pub struct ActivityStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ActivityRuntime {
+    Wait(WaitActivityRuntime),
+    Task(TaskActivityRuntime),
     Map(MapActivityRuntime),
+}
+
+/// What a running Wait needs across looks: the instant it can continue.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitActivityRuntime {
+    pub until: i64,
+}
+
+/// What a running Task needs across looks: the deadline its job must settle by, set when the state gave
+/// the task a timeout.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskActivityRuntime {
+    pub deadline: i64,
 }
 
 /// What a running Map needs across looks: its iteration plan, progress, and retry state.
@@ -195,12 +206,6 @@ pub enum Ending {
 }
 
 impl Activity {
-    /// Record that the running Activity is waiting for `until` before it can complete.
-    pub fn enter_waiting(&mut self, until: i64) {
-        self.status.state = ActivityState::Running;
-        self.status.wait_until = Some(until);
-    }
-
     /// Accept a caller's stop, with work still in flight to end.
     pub fn enter_cancelling(&mut self) {
         self.enter(ActivityState::Cancelling);
@@ -252,7 +257,6 @@ impl Activity {
     /// The one place a state moves, so a stale wake-up never survives a transition.
     fn enter(&mut self, state: ActivityState) {
         self.status.state = state;
-        self.status.wait_until = None;
         self.status.runtime = None;
     }
 }
@@ -305,7 +309,6 @@ mod tests {
             },
             status: ActivityStatus {
                 state: ActivityState::Running,
-                wait_until: None,
                 runtime: None,
             },
         }
@@ -321,7 +324,6 @@ mod tests {
                 continuation: Continuation::Next(path("After")),
                 assigned: None,
             },
-            wait_until: None,
             runtime: None,
         };
 
@@ -348,7 +350,6 @@ mod tests {
                 continuation: Continuation::End(Ending::Succeed),
                 assigned: None,
             },
-            wait_until: None,
             runtime: None,
         };
         let encoded = serde_json::to_value(&ended).expect("the status encodes");
@@ -372,7 +373,6 @@ mod tests {
                 }),
                 assigned: None,
             },
-            wait_until: None,
             runtime: None,
         };
 
@@ -440,25 +440,15 @@ mod tests {
         );
     }
 
-    /// A waiting Activity stays running with the instant it can continue.
+    /// A Wait runtime carries the deadline it can continue at, so a restart rebuilds the timer's schedule
+    /// from the row it replays.
     #[test]
-    fn entering_waiting_records_the_deadline() {
-        let mut activity = running_activity();
-
-        activity.enter_waiting(250);
-
-        assert_eq!(activity.status.state, ActivityState::Running);
-        assert_eq!(activity.status.wait_until, Some(250));
-    }
-
-    /// The deadline travels on the status, so a restart can rebuild the timer's schedule from the row it
-    /// replays.
-    #[test]
-    fn a_waiting_state_round_trips_with_its_deadline() {
+    fn a_wait_runtime_round_trips_with_its_deadline() {
         let status = ActivityStatus {
             state: ActivityState::Running,
-            wait_until: Some(1_700_000_000),
-            runtime: None,
+            runtime: Some(ActivityRuntime::Wait(WaitActivityRuntime {
+                until: 1_700_000_000,
+            })),
         };
 
         let encoded = serde_json::to_value(&status).expect("the status encodes");
@@ -466,7 +456,7 @@ mod tests {
             encoded,
             json!({
                 "state": {"state": "running"},
-                "wait_until": 1_700_000_000i64
+                "runtime": {"kind": "wait", "until": 1_700_000_000i64}
             })
         );
         assert_eq!(
@@ -475,11 +465,35 @@ mod tests {
         );
     }
 
-    /// Any transition out of waiting clears the deadline, so a completed step never carries a stale wake-up.
+    /// A Task runtime carries the timeout deadline its job must settle by.
     #[test]
-    fn leaving_waiting_clears_the_deadline() {
+    fn a_task_runtime_round_trips_with_its_deadline() {
+        let status = ActivityStatus {
+            state: ActivityState::Running,
+            runtime: Some(ActivityRuntime::Task(TaskActivityRuntime {
+                deadline: 1_700_000_000,
+            })),
+        };
+
+        let encoded = serde_json::to_value(&status).expect("the status encodes");
+        assert_eq!(
+            encoded,
+            json!({
+                "state": {"state": "running"},
+                "runtime": {"kind": "task", "deadline": 1_700_000_000i64}
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<ActivityStatus>(encoded).expect("the status decodes"),
+            status
+        );
+    }
+
+    /// Any transition out of waiting clears the runtime, so a completed step never carries a stale wake-up.
+    #[test]
+    fn leaving_waiting_clears_the_runtime() {
         let mut activity = running_activity();
-        activity.enter_waiting(250);
+        activity.status.runtime = Some(ActivityRuntime::Wait(WaitActivityRuntime { until: 250 }));
 
         activity.enter_completed(
             json!({"order": "a"}),
@@ -487,7 +501,7 @@ mod tests {
             None,
         );
 
-        assert_eq!(activity.status.wait_until, None);
+        assert_eq!(activity.status.runtime, None);
     }
 
     /// A Map runtime travels as a tagged variant, so replay restores its plan and progress instead of a

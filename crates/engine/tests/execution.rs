@@ -886,14 +886,14 @@ async fn a_wait_state_suspends_until_its_deadline_then_continues() {
         .await
         .expect("the request is accepted");
     let waiting = activity_until(&engine, "run-1", "Init", |activity| {
-        activity.status.wait_until.is_some()
+        matches!(activity.status.runtime, Some(ActivityRuntime::Wait(_)))
     })
     .await;
     assert_eq!(waiting.status.state, ActivityState::Running);
-    let until = waiting
-        .status
-        .wait_until
-        .expect("the wait recorded when it can continue");
+    let Some(ActivityRuntime::Wait(runtime)) = &waiting.status.runtime else {
+        panic!("the wait recorded when it can continue");
+    };
+    let until = runtime.until;
     assert!(
         (waiting.meta.updated_at..=waiting.meta.updated_at + 1).contains(&until),
         "the deadline is one second after the wait began"
@@ -1000,7 +1000,7 @@ async fn cancelling_an_execution_while_it_waits_cancels_its_activity() {
         .await
         .expect("the request is accepted");
     activity_until(&engine, "run-1", "Init", |activity| {
-        activity.status.wait_until.is_some()
+        matches!(activity.status.runtime, Some(ActivityRuntime::Wait(_)))
     })
     .await;
 
@@ -1048,14 +1048,14 @@ async fn a_restart_rearms_a_waiting_activity_from_its_deadline() {
         .await
         .expect("the request is accepted");
     let waiting = activity_until(&engine, "run-1", "Init", |activity| {
-        activity.status.wait_until.is_some()
+        matches!(activity.status.runtime, Some(ActivityRuntime::Wait(_)))
     })
     .await;
     assert_eq!(waiting.status.state, ActivityState::Running);
-    let until = waiting
-        .status
-        .wait_until
-        .expect("the wait recorded when it can continue");
+    let Some(ActivityRuntime::Wait(runtime)) = &waiting.status.runtime else {
+        panic!("the wait recorded when it can continue");
+    };
+    let until = runtime.until;
     assert!(
         (waiting.meta.updated_at..=waiting.meta.updated_at + 2).contains(&until),
         "the deadline is two seconds after the wait began"

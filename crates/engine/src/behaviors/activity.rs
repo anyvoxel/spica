@@ -131,7 +131,8 @@ mod tests {
         ExecutionState, ExecutionStatus, Fiber, FiberKind, FiberOwner, FiberSpec, FiberStatus,
         FlowKind, FlowVersion, FlowVersionKind, GeneratedSuffix, Job, JobKind, JobSpec, JobState,
         JobStatus, MapActivityProgress, MapActivityRuntime, NoOwner, ObjectMeta, ObjectName,
-        ObjectRef, ObjectUid, StopCause, Termination, TerminationCode,
+        ObjectRef, ObjectUid, StopCause, TaskActivityRuntime, Termination, TerminationCode,
+        WaitActivityRuntime,
     };
 
     /// A Pass with a literal output, the only definition shape this stage can run.
@@ -335,7 +336,6 @@ mod tests {
             },
             status: ActivityStatus {
                 state: ActivityState::Running,
-                wait_until: None,
                 runtime: None,
             },
         }
@@ -628,7 +628,10 @@ mod tests {
             panic!("the entry carries the Activity");
         };
         assert_eq!(activity.status.state, ActivityState::Running);
-        assert_eq!(activity.status.wait_until, Some(110));
+        assert_eq!(
+            activity.status.runtime,
+            Some(ActivityRuntime::Wait(WaitActivityRuntime { until: 110 }))
+        );
         assert_eq!(activity.meta.updated_at, 100);
     }
 
@@ -652,7 +655,11 @@ mod tests {
                 panic!("the entry carries the Activity");
             };
             assert_eq!(activity.status.state, ActivityState::Running);
-            assert_eq!(activity.status.wait_until, Some(100), "{definition}");
+            assert_eq!(
+                activity.status.runtime,
+                Some(ActivityRuntime::Wait(WaitActivityRuntime { until: 100 })),
+                "{definition}"
+            );
             assert_eq!(activity.meta.updated_at, 100);
 
             crate::testing::apply_events(&deps.storage(), events).await;
@@ -687,7 +694,7 @@ mod tests {
         }}"#;
         let version = version("orders", definition);
         let (run, frame, mut activity) = started(&version, json!({}), "Init");
-        activity.status.wait_until = Some(110);
+        activity.status.runtime = Some(ActivityRuntime::Wait(WaitActivityRuntime { until: 110 }));
         let (mut deps, clock) = seeded_at(&version, &run, &frame, &activity, 100).await;
         let (sender, mut requests) = mpsc::unbounded_channel();
         deps.request_sender = Some(sender);
@@ -732,7 +739,7 @@ mod tests {
         }}"#;
         let version = version("orders", definition);
         let (run, frame, mut activity) = started(&version, json!({"order": "a"}), "Init");
-        activity.status.wait_until = Some(110);
+        activity.status.runtime = Some(ActivityRuntime::Wait(WaitActivityRuntime { until: 110 }));
         let (deps, _clock) = seeded_at(&version, &run, &frame, &activity, 110).await;
 
         let batch = stage(&reconcile(activity.meta.key()), &deps).await;
@@ -747,7 +754,7 @@ mod tests {
         );
         let assigned = completed(activity).2.as_ref().expect("the state assigned");
         assert_eq!(assigned.get("memo"), Some(&json!("a-memo")));
-        assert_eq!(activity.status.wait_until, None);
+        assert_eq!(activity.status.runtime, None);
         assert_eq!(activity.meta.updated_at, 110);
     }
 
@@ -770,7 +777,10 @@ mod tests {
             panic!("the entry carries the Activity");
         };
         assert_eq!(activity.status.state, ActivityState::Running);
-        assert_eq!(activity.status.wait_until, Some(105));
+        assert_eq!(
+            activity.status.runtime,
+            Some(ActivityRuntime::Wait(WaitActivityRuntime { until: 105 }))
+        );
     }
 
     /// A Seconds expression that yields something other than an integer in range ends the step as ASL's
@@ -850,7 +860,10 @@ mod tests {
             panic!("the entry carries the Activity");
         };
         assert_eq!(activity.status.state, ActivityState::Running);
-        assert_eq!(activity.status.wait_until, Some(200));
+        assert_eq!(
+            activity.status.runtime,
+            Some(ActivityRuntime::Wait(WaitActivityRuntime { until: 200 }))
+        );
     }
 
     /// A Timestamp expression is evaluated against the input, and its string result is parsed as the
@@ -873,7 +886,10 @@ mod tests {
             panic!("the entry carries the Activity");
         };
         assert_eq!(activity.status.state, ActivityState::Running);
-        assert_eq!(activity.status.wait_until, Some(200));
+        assert_eq!(
+            activity.status.runtime,
+            Some(ActivityRuntime::Wait(WaitActivityRuntime { until: 200 }))
+        );
     }
 
     /// A Timestamp expression whose result is not an RFC3339 string ends the step as ASL's query
@@ -921,7 +937,7 @@ mod tests {
         }}}"#;
         let version = version("orders", definition);
         let (run, frame, mut activity) = started(&version, json!({}), "Init");
-        activity.status.wait_until = Some(110);
+        activity.status.runtime = Some(ActivityRuntime::Wait(WaitActivityRuntime { until: 110 }));
         let (deps, _clock) = seeded_at(&version, &run, &frame, &activity, 110).await;
 
         let batch = stage(&reconcile(activity.meta.key()), &deps).await;
@@ -1194,7 +1210,6 @@ mod tests {
                 continuation: Continuation::End(Ending::Succeed),
                 assigned: None,
             },
-            wait_until: None,
             runtime: None,
         };
         let deps = seeded(&version, &run, &frame, &activity).await;
@@ -1471,7 +1486,6 @@ mod tests {
                 continuation: Continuation::End(Ending::Succeed),
                 assigned: None,
             },
-            wait_until: None,
             runtime: None,
         };
         activity.spec.stop = Some(StopCause::Cancel);
@@ -2680,6 +2694,7 @@ mod tests {
                             .as_ref()
                             .expect("the planned Map has a plan")
                             .tolerated_failures,
+                    runtime => panic!("the planned Map has a Map runtime: {runtime:?}"),
                 }),
             Some(1)
         );
@@ -2835,7 +2850,6 @@ mod tests {
                 }),
                 assigned: Some(assigned.clone()),
             },
-            wait_until: None,
             runtime: None,
         };
         let mut children: Vec<Fiber> = (0..101)
@@ -3953,7 +3967,10 @@ mod tests {
         let Object::Activity(activity) = &events[1].object else {
             panic!("the entry carries the Activity");
         };
-        assert_eq!(activity.status.wait_until, Some(130));
+        assert_eq!(
+            activity.status.runtime,
+            Some(ActivityRuntime::Task(TaskActivityRuntime { deadline: 130 }))
+        );
         assert_eq!(activity.status.state, ActivityState::Running);
     }
 
@@ -4023,7 +4040,8 @@ mod tests {
     async fn a_task_waits_for_its_job() {
         let version = version("orders", TASK_TIMEOUT);
         let (run, frame, mut activity) = started(&version, json!({}), "Work");
-        activity.status.wait_until = Some(130);
+        activity.status.runtime =
+            Some(ActivityRuntime::Task(TaskActivityRuntime { deadline: 130 }));
         let job = job(&activity, 6, JobState::Pending);
         let (mut deps, clock) =
             seeded_with_jobs_at(&version, &run, &frame, &activity, vec![job], 100).await;
@@ -4167,7 +4185,8 @@ mod tests {
     async fn a_task_that_ran_past_its_deadline_times_out() {
         let version = version("orders", TASK_TIMEOUT);
         let (run, frame, mut activity) = started(&version, json!({}), "Work");
-        activity.status.wait_until = Some(100);
+        activity.status.runtime =
+            Some(ActivityRuntime::Task(TaskActivityRuntime { deadline: 100 }));
         let job = job(&activity, 6, JobState::Pending);
         let (deps, _clock) =
             seeded_with_jobs_at(&version, &run, &frame, &activity, vec![job.clone()], 100).await;

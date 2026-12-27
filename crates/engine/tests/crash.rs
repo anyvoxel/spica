@@ -1093,7 +1093,7 @@ fn a_deletion_of_a_running_run_finishes_after_a_restart() {
             .await
             .expect("the run is created");
         activity_until(&server.engine, "run-1", "Init", |activity| {
-            activity.status.wait_until.is_some()
+            activity.status.runtime.is_some()
         })
         .await;
         assert_eq!(server.entries().await, 7);
@@ -1378,7 +1378,7 @@ fn a_cancel_whose_mark_was_applied_before_the_crash_ends_the_run_after_a_restart
             .await
             .expect("the run is created");
         activity_until(&server.engine, "run-1", "Init", |activity| {
-            activity.status.wait_until.is_some()
+            activity.status.runtime.is_some()
         })
         .await;
         assert_eq!(server.entries().await, 7);
@@ -1459,7 +1459,7 @@ fn a_cancel_whose_mark_was_never_appended_is_lost_with_the_crash() {
             .await
             .expect("the run is created");
         activity_until(&server.engine, "run-1", "Init", |activity| {
-            activity.status.wait_until.is_some()
+            activity.status.runtime.is_some()
         })
         .await;
         assert_eq!(server.entries().await, 7);
@@ -1537,7 +1537,7 @@ fn a_cancel_whose_mark_was_appended_but_never_applied_ends_the_run_after_a_resta
             .await
             .expect("the run is created");
         activity_until(&server.engine, "run-1", "Init", |activity| {
-            activity.status.wait_until.is_some()
+            activity.status.runtime.is_some()
         })
         .await;
         assert_eq!(server.entries().await, 7);
@@ -1624,7 +1624,7 @@ fn a_cancel_whose_mark_reached_its_activity_before_the_crash_ends_the_run_after_
             .await
             .expect("the run is created");
         activity_until(&server.engine, "run-1", "Init", |activity| {
-            activity.status.wait_until.is_some()
+            activity.status.runtime.is_some()
         })
         .await;
         assert_eq!(server.entries().await, 7);

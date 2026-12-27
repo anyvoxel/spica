@@ -68,6 +68,14 @@ impl StateReconciler for MapStateReconciler<'_> {
                 (runtime, false)
             }
             None if all_children.is_empty() => (Self::unplanned_runtime(), true),
+            Some(other) => {
+                warn!(
+                    activity = %activity.meta.key(),
+                    ?other,
+                    "a running map carried another state's runtime; restoring an unlimited plan from its item frames"
+                );
+                (Self::runtime_from_children(&all_children), true)
+            }
             None => {
                 warn!(
                     activity = %activity.meta.key(),
