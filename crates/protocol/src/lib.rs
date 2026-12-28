@@ -20,7 +20,7 @@ pub mod types;
 pub use self::activity::{
     Activity, ActivityKind, ActivityRuntime, ActivitySpec, ActivityState, ActivityStatus,
     Continuation, Ending, MapActivityPlan, MapActivityProgress, MapActivityRuntime,
-    TaskActivityRuntime, WaitActivityRuntime,
+    ParallelActivityProgress, ParallelActivityRuntime, TaskActivityRuntime, WaitActivityRuntime,
 };
 pub use self::error::ExecutionError;
 pub use self::execution::{

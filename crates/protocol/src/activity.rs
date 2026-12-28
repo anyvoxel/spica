@@ -71,6 +71,7 @@ pub enum ActivityRuntime {
     Wait(WaitActivityRuntime),
     Task(TaskActivityRuntime),
     Map(MapActivityRuntime),
+    Parallel(ParallelActivityRuntime),
 }
 
 /// What a running Wait needs across looks: the instant it can continue.
@@ -123,6 +124,34 @@ pub struct MapActivityPlan {
 /// How far one Map attempt has progressed, kept as a durable snapshot of its item frames.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MapActivityProgress {
+    /// The attempt these counters belong to.
+    #[serde(default)]
+    pub attempt: u32,
+    pub started: u64,
+    pub succeeded: u64,
+    pub failed: u64,
+}
+
+/// What a running Parallel needs across looks: its attempt progress and retry state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParallelActivityRuntime {
+    /// The counters for the attempt recorded in `progress.attempt`.
+    pub progress: ParallelActivityProgress,
+    /// The Parallel attempt being prepared or executed; branch frames of earlier attempts have smaller values.
+    #[serde(default)]
+    pub attempt: u32,
+    /// How many retries each `Retry` entry on the state has already used, indexed by entry position.
+    #[serde(default)]
+    pub retrier_attempts: Vec<u32>,
+    /// While set, the last attempt failed and old branch frames are being cleaned up; the next attempt may
+    /// start once they are terminal and this Unix second has arrived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_attempt_at: Option<i64>,
+}
+
+/// How far one Parallel attempt has progressed, kept as a durable snapshot of its branch frames.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParallelActivityProgress {
     /// The attempt these counters belong to.
     #[serde(default)]
     pub attempt: u32,
@@ -545,6 +574,65 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<ActivityStatus>(encoded).expect("the status decodes"),
             activity.status
+        );
+    }
+
+    /// A Parallel runtime travels as a tagged variant, so replay restores its attempt progress and retry
+    /// state instead of a generic field shared by every state.
+    #[test]
+    fn a_parallel_runtime_round_trips_as_a_tagged_variant() {
+        let mut activity = running_activity();
+        activity.status.runtime = Some(ActivityRuntime::Parallel(ParallelActivityRuntime {
+            progress: ParallelActivityProgress {
+                attempt: 1,
+                started: 2,
+                succeeded: 1,
+                failed: 0,
+            },
+            attempt: 1,
+            retrier_attempts: vec![2],
+            next_attempt_at: Some(1_700_000_100),
+        }));
+
+        let encoded = serde_json::to_value(&activity.status).expect("the status encodes");
+        assert_eq!(
+            encoded["runtime"],
+            json!({
+                "kind": "parallel",
+                "progress": {"attempt": 1, "started": 2, "succeeded": 1, "failed": 0},
+                "attempt": 1,
+                "retrier_attempts": [2],
+                "next_attempt_at": 1_700_000_100i64
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<ActivityStatus>(encoded).expect("the status decodes"),
+            activity.status
+        );
+    }
+
+    /// Parallel runtime rows written before retry state existed read as the initial attempt with no history.
+    #[test]
+    fn a_parallel_runtime_without_retry_state_reads_its_defaults() {
+        let runtime: ActivityRuntime = serde_json::from_value(json!({
+            "kind": "parallel",
+            "progress": {"started": 2, "succeeded": 1, "failed": 0}
+        }))
+        .expect("an older runtime reads");
+
+        assert_eq!(
+            runtime,
+            ActivityRuntime::Parallel(ParallelActivityRuntime {
+                progress: ParallelActivityProgress {
+                    attempt: 0,
+                    started: 2,
+                    succeeded: 1,
+                    failed: 0,
+                },
+                attempt: 0,
+                retrier_attempts: Vec::new(),
+                next_attempt_at: None,
+            })
         );
     }
 
