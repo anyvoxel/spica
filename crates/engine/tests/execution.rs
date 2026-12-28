@@ -31,6 +31,14 @@ const JSONATA: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","Outp
 const TASK_STATE: &str =
     r#"{"StartAt":"Init","States":{"Init":{"Type":"Task","Resource":"take-orders","End":true}}}"#;
 
+/// A Task that retries once after one second through the same Job row.
+const TASK_RETRY: &str = r#"{"StartAt":"Init","States":{"Init":{
+    "Type":"Task",
+    "Resource":"take-orders",
+    "Retry":[{"ErrorEquals":["States.ALL"],"IntervalSeconds":1,"MaxAttempts":1}],
+    "End":true
+}}}"#;
+
 /// A Wait that suspends for one second before continuing to an After state that reads both its output and
 /// the variable it assigned.
 const WAIT_WITH_NEXT: &str = r#"{"StartAt":"Init","States":{
@@ -867,6 +875,81 @@ async fn a_task_state_runs_through_a_job() {
             output: json!({"total": 3})
         }),
         "the worker's result is the run's output"
+    );
+}
+
+/// A Task retry reuses the same Job row — name, uid and owner stay put — and once the job resets to the
+/// next attempt a new worker can claim it while the earlier worker's settlement is refused.
+#[tokio::test]
+async fn a_task_retry_reuses_the_same_job_and_fences_the_old_worker() {
+    let (engine, _, _dirs) = engine().await;
+    engine
+        .create_flow("orders", TASK_RETRY)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+    engine
+        .create_execution("run-1", "orders", None, Some(json!({"order": "a"})))
+        .await
+        .expect("the request is accepted");
+
+    let first = job_until(&engine, "run-1", |job| {
+        job.status.state == JobState::Pending && job.spec.attempt == 1
+    })
+    .await;
+    let key = first.meta.key();
+    let name = first.meta.name.clone();
+    let uid = first.meta.uid;
+    let claimed = engine
+        .claim_job(key.clone(), "workers-a", 30)
+        .await
+        .expect("the first attempt is claimed");
+    engine
+        .fail_job(
+            claimed.meta.key(),
+            "workers-a",
+            "States.TaskFailed",
+            Some("rejected".to_string()),
+        )
+        .await
+        .expect("the first attempt fails");
+
+    let retried = job_until(&engine, "run-1", |job| {
+        job.meta.key() == key
+            && job.spec.attempt == 2
+            && job.status.attempt == 2
+            && job.status.state == JobState::Pending
+    })
+    .await;
+    assert_eq!(retried.meta.name, name);
+    assert_eq!(retried.meta.uid, uid);
+    assert_eq!(retried.meta.owner, first.meta.owner);
+
+    let reclaimed = engine
+        .claim_job(key.clone(), "workers-b", 30)
+        .await
+        .expect("the second attempt is claimed");
+    assert!(
+        engine
+            .complete_job(key.clone(), "workers-a", json!({"total": 1}))
+            .await
+            .is_err(),
+        "the earlier worker cannot settle the new attempt"
+    );
+    engine
+        .complete_job(reclaimed.meta.key(), "workers-b", json!({"total": 4}))
+        .await
+        .expect("the second attempt completes");
+
+    let completed = execution_until(&engine, "run-1", |execution| {
+        matches!(execution.status.state, ExecutionState::Completed(_))
+    })
+    .await;
+    assert_eq!(
+        completed.status.state,
+        ExecutionState::Completed(Completion::Succeeded {
+            output: json!({"total": 4})
+        }),
     );
 }
 

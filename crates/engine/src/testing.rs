@@ -225,8 +225,10 @@ pub(crate) fn generated_job(sequence: u64) -> Job {
             arguments: json!({}),
             execution,
             stop: None,
+            attempt: 1,
         },
         status: JobStatus {
+            attempt: 1,
             state: JobState::Pending,
         },
     }

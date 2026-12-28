@@ -17,8 +17,8 @@ impl ObjectKindMarker for JobKind {
 
 /// One unit of work a Task state handed to an external worker.
 ///
-/// The row is the state's outbox: `spec` is the request, frozen when the state evaluated it, and `status`
-/// is what the worker and the engine have done with it. The owning step records a stop on `spec` and marks
+/// The row is the state's outbox: `spec` is the request for the attempt it names, and `status` is what the
+/// worker and the engine have done with that attempt. The owning step records a stop on `spec` and marks
 /// the job for deletion while workers claim and settle by key; the committer serializes those writes on
 /// the job's key, and the job's own reconciler carries out the stop or removes it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,19 +34,24 @@ pub struct JobSpec {
     /// The resource workers poll for — the ASL `Resource`, taken literally. It is part of the request,
     /// not of the job's identity: a worker serves a pool of jobs, and any of them may claim this one.
     pub resource: String,
-    /// The evaluated `Arguments`: the payload the worker receives. Frozen at creation so every claim
-    /// reads the same request, however late it happens.
+    /// The evaluated `Arguments` for the current attempt: the payload a worker receives. Re-evaluated
+    /// when the owning Task starts the next attempt, so every claim of one attempt reads the same request.
     pub arguments: Value,
     /// The Execution whose step created this Job. Resolution is by uid, so a recreated run is not
     /// followed.
     pub execution: ObjectRef<ExecutionKind>,
     /// The stop the owning step asked for; the job's reconciler turns it into the terminal outcome.
     pub stop: Option<StopCause>,
+    /// The attempt the owning Task currently wants this job to run.
+    pub attempt: u32,
 }
 
 /// Where the job has got to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobStatus {
+    /// The attempt this status belongs to. A different value from `spec.attempt` marks the status as an
+    /// earlier attempt's residue that the job must reset before anyone reads or settles it.
+    pub attempt: u32,
     pub state: JobState,
 }
 
@@ -104,8 +109,8 @@ impl Job {
         self.enter(JobState::Running { claim });
     }
 
-    /// The job is claimable again: its lease ran out unsettled, or — once retry exists — a failed
-    /// attempt is re-armed on the same row.
+    /// The job is claimable again: its lease ran out unsettled, or a failed attempt is re-armed on the
+    /// same row.
     pub fn enter_pending(&mut self) {
         self.enter(JobState::Pending);
     }
@@ -170,8 +175,10 @@ mod tests {
                 arguments: json!({"order": "a"}),
                 execution: ObjectRef::<ExecutionKind>::new(execution, ObjectUid::from(8u128)),
                 stop: None,
+                attempt: 1,
             },
             status: JobStatus {
+                attempt: 1,
                 state: JobState::Pending,
             },
         }
@@ -181,6 +188,7 @@ mod tests {
     #[test]
     fn a_running_job_round_trips_with_its_claim() {
         let status = JobStatus {
+            attempt: 1,
             state: JobState::Running {
                 claim: JobClaim {
                     worker: "workers-a".to_string(),
@@ -193,6 +201,7 @@ mod tests {
         assert_eq!(
             encoded,
             json!({
+                "attempt": 1,
                 "state": {
                     "state": "running",
                     "claim": {"worker": "workers-a", "lease_until": 160},
@@ -209,6 +218,7 @@ mod tests {
     #[test]
     fn a_failed_job_round_trips_with_its_cause() {
         let status = JobStatus {
+            attempt: 2,
             state: JobState::Failed {
                 error: "States.TaskFailed".to_string(),
                 cause: Some("the lambda timed out".to_string()),
@@ -219,6 +229,7 @@ mod tests {
         assert_eq!(
             encoded,
             json!({
+                "attempt": 2,
                 "state": {
                     "state": "failed",
                     "error": "States.TaskFailed",

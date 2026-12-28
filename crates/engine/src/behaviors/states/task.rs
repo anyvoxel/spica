@@ -1,9 +1,12 @@
 use async_trait::async_trait;
-use serde_json::Value;
-use spica_asl::{CompiledTaskState, CompiledTaskTimeoutSeconds, MAX_TASK_SECONDS};
+use serde_json::{Map, Value};
+use spica_asl::{
+    CompiledCatcher, CompiledRetrier, CompiledTaskState, CompiledTaskTimeoutSeconds,
+    MAX_TASK_SECONDS,
+};
 use spica_protocol::{
-    Activity, ActivityRuntime, ActivityState, Continuation, Job, JobKind, JobSpec, JobState,
-    JobStatus, ObjectMeta, ObjectName, StopCause, TaskActivityRuntime, Termination,
+    Activity, ActivityRuntime, ActivityState, Continuation, Ending, Job, JobKind, JobSpec,
+    JobState, JobStatus, ObjectMeta, ObjectName, StopCause, TaskActivityRuntime, Termination,
     TerminationCode,
 };
 use spica_storage::JobFilter;
@@ -63,10 +66,49 @@ impl StateReconciler for TaskStateReconciler {
             );
             return Ok(());
         }
-        let Some(job) = jobs.pop() else {
-            return self.start_job(ctx, activity).await;
+        let job = jobs.pop();
+        if let Some(job) = &job
+            && job.spec.attempt != job.status.attempt
+        {
+            debug!(
+                activity = %activity.meta.key(),
+                job = %job.meta.key(),
+                attempt = job.spec.attempt,
+                status_attempt = job.status.attempt,
+                "a task waits for its job to reset to the next attempt"
+            );
+            return Ok(());
+        }
+        let runtime = match &activity.status.runtime {
+            Some(ActivityRuntime::Task(runtime)) => runtime.clone(),
+            _ => TaskActivityRuntime {
+                deadline: None,
+                attempt: job.as_ref().map_or(1, |job| job.spec.attempt),
+                retrier_attempts: Vec::new(),
+                next_attempt_at: None,
+            },
         };
-        self.sync_job_status(ctx, activity, job, continuation).await
+        if let Some(next_attempt_at) = runtime.next_attempt_at {
+            let now = ctx.now();
+            if now < next_attempt_at {
+                ctx.schedule_activity_wakeup(activity.meta.key(), next_attempt_at);
+                debug!(
+                    activity = %activity.meta.key(),
+                    attempt = runtime.attempt,
+                    next_attempt_at,
+                    "a task retry is waiting for its backoff"
+                );
+                return Ok(());
+            }
+            return self.start_attempt(ctx, activity, runtime, job).await;
+        }
+        match job {
+            None => self.start_attempt(ctx, activity, runtime, None).await,
+            Some(job) => {
+                self.sync_job_status(ctx, activity, job, continuation, runtime)
+                    .await
+            }
+        }
     }
 
     /// A marked Task marks the job it created and stays until the job has removed itself.
@@ -163,12 +205,14 @@ impl StateReconciler for TaskStateReconciler {
 }
 
 impl TaskStateReconciler {
-    /// Freeze the state's request into a Job and let a worker find it. The step records its timeout beside
-    /// the job, so a job a worker never claims still ends the step.
-    async fn start_job(
+    /// Evaluate this attempt's request and timeout, then create or re-arm the task's one Job. A failed
+    /// evaluation goes through retry/catch like any other attempt failure.
+    async fn start_attempt(
         &self,
         ctx: &mut ReconcileCtx<'_>,
         mut activity: Activity,
+        mut runtime: TaskActivityRuntime,
+        job: Option<Job>,
     ) -> Result<(), ExecutionError> {
         let task = &self.state;
         let arguments = match &task.arguments {
@@ -179,9 +223,17 @@ impl TaskStateReconciler {
             ) {
                 Ok(arguments) => arguments,
                 Err(cause) => {
-                    return ctx
-                        .complete_activity_as_failure(
+                    warn!(
+                        activity = %activity.meta.key(),
+                        attempt = runtime.attempt,
+                        cause = %cause,
+                        "a task Arguments evaluation failed"
+                    );
+                    return self
+                        .process_failed_attempt(
+                            ctx,
                             activity,
+                            runtime,
                             Some(QUERY_EVALUATION_ERROR.to_string()),
                             Some(cause),
                         )
@@ -191,73 +243,99 @@ impl TaskStateReconciler {
             // ASL hands the effective input to the task when the state gives no Arguments.
             None => activity.spec.input.clone(),
         };
-        // TODO: revisit whether the Task timeout deadline belongs on the Activity or on the Job together
-        // with the per-attempt heartbeat deadline.
-        let deadline = match self.resolve_deadline(ctx.evaluator(), &activity, ctx.now()) {
+        let now = ctx.now();
+        let deadline = match self.resolve_deadline(ctx.evaluator(), &activity, now) {
             Ok(deadline) => deadline,
             Err(error) => {
                 let (code, cause) = error.into_error();
-                return ctx
-                    .complete_activity_as_failure(activity, Some(code.to_string()), Some(cause))
+                warn!(
+                    activity = %activity.meta.key(),
+                    attempt = runtime.attempt,
+                    cause = %cause,
+                    "a task timeout evaluation failed"
+                );
+                return self
+                    .process_failed_attempt(
+                        ctx,
+                        activity,
+                        runtime,
+                        Some(code.to_string()),
+                        Some(cause),
+                    )
                     .await;
             }
         };
-        let now = ctx.now();
-        let uid = ctx.next_uid();
-        // TODO: a Resource written as a JSONata expression is not evaluated yet: the pool name is taken
-        // literally.
-        // TODO: `HeartbeatSeconds` is not implemented: a claim runs under the lease the worker chose, and
-        // nothing extends it from the state's heartbeat interval.
-        let job = Job {
-            meta: ObjectMeta::<JobKind>::new(
-                ObjectName::generated_sequence(
-                    activity.spec.execution.name().base(),
-                    ctx.next_sequence(),
-                ),
-                uid,
-                now,
-                activity.meta.reference(),
-            ),
-            spec: JobSpec {
-                resource: task.resource.clone(),
-                arguments,
-                execution: activity.spec.execution.clone(),
-                stop: None,
-            },
-            status: JobStatus {
-                state: JobState::Pending,
-            },
-        };
-        info!(
-            activity = %activity.meta.key(),
-            job = %job.meta.key(),
-            resource = %job.spec.resource,
-            "a task handed work to a job"
-        );
-        ctx.txn().create_job(job);
-        if let Some(deadline) = deadline {
-            activity.status.runtime = Some(ActivityRuntime::Task(TaskActivityRuntime { deadline }));
-            ctx.txn().update_activity(activity).await;
+        runtime.deadline = deadline;
+        runtime.next_attempt_at = None;
+        let attempt = runtime.attempt;
+        let activity_key = activity.meta.key();
+        let execution = activity.spec.execution.clone();
+        match job {
+            Some(mut job) => {
+                job.spec.arguments = arguments;
+                job.spec.attempt = attempt;
+                job.spec.stop = None;
+                let job_key = job.meta.key();
+                ctx.txn().update_job(job).await;
+                info!(
+                    activity = %activity_key,
+                    job = %job_key,
+                    attempt,
+                    "a task re-armed its job for another attempt"
+                );
+            }
+            None => {
+                let uid = ctx.next_uid();
+                let job = Job {
+                    meta: ObjectMeta::<JobKind>::new(
+                        ObjectName::generated_sequence(
+                            execution.name().base(),
+                            ctx.next_sequence(),
+                        ),
+                        uid,
+                        now,
+                        activity.meta.reference(),
+                    ),
+                    spec: JobSpec {
+                        resource: task.resource.clone(),
+                        arguments,
+                        execution,
+                        stop: None,
+                        attempt,
+                    },
+                    status: JobStatus {
+                        attempt,
+                        state: JobState::Pending,
+                    },
+                };
+                info!(
+                    activity = %activity_key,
+                    job = %job.meta.key(),
+                    resource = %job.spec.resource,
+                    attempt,
+                    "a task handed work to a job"
+                );
+                ctx.txn().create_job(job);
+            }
         }
+        activity.status.runtime = Some(ActivityRuntime::Task(runtime));
+        ctx.txn().update_activity(activity).await;
         Ok(())
     }
 
     /// Read the job's outcome and act on it. A job still waiting or running keeps the step waiting, unless
-    /// the step's deadline has passed; a settled one ends the step.
+    /// the step's deadline has passed; a settled one ends or retries the step.
     async fn sync_job_status(
         &self,
         ctx: &mut ReconcileCtx<'_>,
         activity: Activity,
         job: Job,
         continuation: Continuation,
+        runtime: TaskActivityRuntime,
     ) -> Result<(), ExecutionError> {
-        match &job.status.state {
+        match job.status.state.clone() {
             JobState::Pending | JobState::Running { .. } => {
-                let deadline = match &activity.status.runtime {
-                    Some(ActivityRuntime::Task(runtime)) => Some(runtime.deadline),
-                    _ => None,
-                };
-                let Some(deadline) = deadline else {
+                let Some(deadline) = runtime.deadline else {
                     debug!(activity = %activity.meta.key(), job = %job.meta.key(), "a task waits for a worker");
                     return Ok(());
                 };
@@ -269,15 +347,15 @@ impl TaskStateReconciler {
                     debug!(activity = %activity.meta.key(), job = %job.meta.key(), deadline, "a task waits for a worker");
                     return Ok(());
                 }
-                Self::fail_on_timeout(ctx, activity, job, deadline).await
+                self.fail_on_timeout(ctx, activity, job, runtime, deadline)
+                    .await
             }
             JobState::Completed { output } => {
-                self.complete_with_result(ctx, activity, output, continuation)
+                self.complete_with_result(ctx, activity, &output, continuation, runtime)
                     .await
             }
             JobState::Failed { error, cause } => {
-                // TODO: Retry and Catch are not implemented; a failed job ends its step as a failure.
-                ctx.complete_activity_as_failure(activity, Some(error.clone()), cause.clone())
+                self.process_failed_attempt(ctx, activity, runtime, Some(error), cause)
                     .await
             }
             JobState::Terminated { termination } => {
@@ -300,18 +378,21 @@ impl TaskStateReconciler {
         }
     }
 
-    /// End the step as `States.Timeout` and stop the job in the same batch: a worker may still be running
-    /// it, and the job must not stay claimed by a step that is gone.
+    /// End or retry the attempt as `States.Timeout` and stop the job in the same batch: a worker may still
+    /// be running it, and the job must not stay claimed once the attempt is gone.
     async fn fail_on_timeout(
+        &self,
         ctx: &mut ReconcileCtx<'_>,
         activity: Activity,
         mut job: Job,
+        runtime: TaskActivityRuntime,
         deadline: i64,
     ) -> Result<(), ExecutionError> {
         info!(
             activity = %activity.meta.key(),
             job = %job.meta.key(),
             deadline,
+            attempt = runtime.attempt,
             "a task ran past its timeout"
         );
         let termination = Termination {
@@ -321,10 +402,16 @@ impl TaskStateReconciler {
                 activity.spec.state.state_name()
             ),
         };
-        let reason = termination.reason.clone();
-        ctx.complete_activity_as_failure(activity, Some(TIMEOUT_ERROR.to_string()), Some(reason))
-            .await?;
+        let cause = termination.reason.clone();
         job.spec.stop = Some(StopCause::Terminate(termination));
+        self.process_failed_attempt(
+            ctx,
+            activity,
+            runtime,
+            Some(TIMEOUT_ERROR.to_string()),
+            Some(cause),
+        )
+        .await?;
         ctx.txn().update_job(job).await;
         Ok(())
     }
@@ -337,6 +424,7 @@ impl TaskStateReconciler {
         mut activity: Activity,
         result: &Value,
         continuation: Continuation,
+        runtime: TaskActivityRuntime,
     ) -> Result<(), ExecutionError> {
         let task = &self.state;
         let description = format!("the Output of {:?}", activity.spec.state.state_name());
@@ -348,9 +436,11 @@ impl TaskStateReconciler {
         ) {
             Ok(output) => output,
             Err(cause) => {
-                return ctx
-                    .complete_activity_as_failure(
+                return self
+                    .process_failed_attempt(
+                        ctx,
                         activity,
+                        runtime,
                         Some(QUERY_EVALUATION_ERROR.to_string()),
                         Some(cause),
                     )
@@ -366,9 +456,11 @@ impl TaskStateReconciler {
         ) {
             Ok(assigned) => assigned,
             Err(cause) => {
-                return ctx
-                    .complete_activity_as_failure(
+                return self
+                    .process_failed_attempt(
+                        ctx,
                         activity,
+                        runtime,
                         Some(QUERY_EVALUATION_ERROR.to_string()),
                         Some(cause),
                     )
@@ -381,8 +473,146 @@ impl TaskStateReconciler {
         Ok(())
     }
 
-    /// The instant the job must settle by, evaluated when the job is created so every look reads the same
-    /// deadline.
+    /// Process a failed attempt through Task Retry, then Catch; without either, the step enters
+    /// `Completing` to fail. Scheduling a retry moves `attempt` forward and records the backoff; the next
+    /// attempt re-arms the same Job once `next_attempt_at` arrives.
+    async fn process_failed_attempt(
+        &self,
+        ctx: &mut ReconcileCtx<'_>,
+        mut activity: Activity,
+        mut runtime: TaskActivityRuntime,
+        error: Option<String>,
+        cause: Option<String>,
+    ) -> Result<(), ExecutionError> {
+        if let Some(retrier) = self.matching_retrier(error.as_deref(), &runtime) {
+            let (index, retrier, used) = retrier;
+            if i64::from(used) < retrier.max_attempts {
+                let delay = retry_delay_seconds(retrier, used);
+                let next_attempt_at = ctx.now().saturating_add(delay);
+                let used_after = used.saturating_add(1);
+                let attempt = runtime.attempt;
+                let next_attempt = attempt.saturating_add(1);
+                if runtime.retrier_attempts.len() <= index {
+                    runtime.retrier_attempts.resize(index + 1, 0);
+                }
+                runtime.retrier_attempts[index] = used_after;
+                runtime.attempt = next_attempt;
+                runtime.next_attempt_at = Some(next_attempt_at);
+                let max_attempts = retrier.max_attempts;
+                let activity_key = activity.meta.key();
+                activity.status.runtime = Some(ActivityRuntime::Task(runtime));
+                ctx.txn().update_activity(activity).await;
+                info!(
+                    activity = %activity_key,
+                    attempt,
+                    next_attempt,
+                    retrier = index,
+                    used = used_after,
+                    max_attempts,
+                    next_attempt_at,
+                    failure = %failure_detail(&error, &cause),
+                    "a task state scheduled a retry"
+                );
+                return Ok(());
+            }
+            info!(
+                activity = %activity.meta.key(),
+                retrier = index,
+                used,
+                max_attempts = retrier.max_attempts,
+                "a task retrier is exhausted; evaluating catch"
+            );
+        }
+
+        if let Some(catcher) = self.matching_catcher(error.as_deref()) {
+            let error_output = caught_error_output(error, cause);
+            let state_name = activity.spec.state.state_name();
+            let output = match ctx.evaluator().evaluate_catcher_output(
+                &activity,
+                &error_output,
+                &catcher.output,
+                format!("the Output of the Catch for {state_name:?}"),
+            ) {
+                Ok(output) => output,
+                Err(cause) => {
+                    return enter_failure_after_cleanup(
+                        ctx,
+                        activity,
+                        QUERY_EVALUATION_ERROR,
+                        cause,
+                    )
+                    .await;
+                }
+            };
+            let assigned = match ctx.evaluator().evaluate_catcher_assign(
+                &activity,
+                &error_output,
+                &catcher.assign,
+                format!("the Assign of the Catch for {state_name:?}"),
+            ) {
+                Ok(assigned) => assigned,
+                Err(cause) => {
+                    return enter_failure_after_cleanup(
+                        ctx,
+                        activity,
+                        QUERY_EVALUATION_ERROR,
+                        cause,
+                    )
+                    .await;
+                }
+            };
+            info!(
+                activity = %activity.meta.key(),
+                next = ?catcher.next,
+                "a task state matched a catcher"
+            );
+            activity.enter_completing(output, Continuation::Next(catcher.next.clone()), assigned);
+            ctx.txn().update_activity(activity).await;
+            return Ok(());
+        }
+
+        info!(
+            activity = %activity.meta.key(),
+            attempt = runtime.attempt,
+            "a task attempt failed with no retry or catch left"
+        );
+        activity.enter_completing(
+            Value::Null,
+            Continuation::End(Ending::Fail { error, cause }),
+            None,
+        );
+        ctx.txn().update_activity(activity).await;
+        Ok(())
+    }
+
+    fn matching_retrier<'a>(
+        &'a self,
+        error: Option<&str>,
+        runtime: &TaskActivityRuntime,
+    ) -> Option<(usize, &'a CompiledRetrier, u32)> {
+        self.state
+            .retry
+            .iter()
+            .enumerate()
+            .find(|(_, retrier)| error_matches(error, &retrier.error_equals))
+            .map(|(index, retrier)| {
+                (
+                    index,
+                    retrier,
+                    runtime.retrier_attempts.get(index).copied().unwrap_or(0),
+                )
+            })
+    }
+
+    fn matching_catcher(&self, error: Option<&str>) -> Option<&CompiledCatcher> {
+        self.state
+            .catch
+            .iter()
+            .find(|catcher| error_matches(error, &catcher.error_equals))
+    }
+
+    /// The instant the job must settle by, evaluated when each attempt starts so every look reads the same
+    /// deadline for that attempt.
     fn resolve_deadline(
         &self,
         evaluator: &Evaluator,
@@ -423,5 +653,117 @@ impl TaskStateReconciler {
                 "{description} moves the deadline beyond the supported range"
             ))
         })
+    }
+}
+
+fn error_matches(error: Option<&str>, error_equals: &[String]) -> bool {
+    error_equals
+        .iter()
+        .any(|candidate| match candidate.as_str() {
+            "States.ALL" => true,
+            "States.TaskFailed" => error != Some("States.Timeout"),
+            name => error == Some(name),
+        })
+}
+
+/// Delay before the retry that follows `used` prior retries, capped by `MaxDelaySeconds`.
+fn retry_delay_seconds(retrier: &CompiledRetrier, used: u32) -> i64 {
+    let interval = retrier.interval_seconds.max(0) as f64;
+    let rate = retrier
+        .backoff_rate
+        .as_f64()
+        .filter(|rate| rate.is_finite() && *rate >= 0.0)
+        .unwrap_or(1.0);
+    let mut delay = interval * rate.powi(used.min(i32::MAX as u32) as i32);
+    if let Some(max_delay) = retrier.max_delay_seconds.filter(|max| *max >= 0) {
+        delay = delay.min(max_delay as f64);
+    }
+    if !delay.is_finite() || delay <= 0.0 {
+        return 0;
+    }
+    delay.min(i64::MAX as f64) as i64
+}
+
+fn caught_error_output(error: Option<String>, cause: Option<String>) -> Value {
+    let mut output = Map::new();
+    if let Some(error) = error {
+        output.insert("Error".to_string(), Value::String(error));
+    }
+    if let Some(cause) = cause {
+        output.insert("Cause".to_string(), Value::String(cause));
+    }
+    Value::Object(output)
+}
+
+fn failure_detail(error: &Option<String>, cause: &Option<String>) -> String {
+    match (error, cause) {
+        (Some(error), Some(cause)) => format!("{error}: {cause}"),
+        (Some(error), None) => error.clone(),
+        (None, Some(cause)) => cause.clone(),
+        (None, None) => "the attempt failed".to_string(),
+    }
+}
+
+async fn enter_failure_after_cleanup(
+    ctx: &mut ReconcileCtx<'_>,
+    mut activity: Activity,
+    error: &str,
+    cause: String,
+) -> Result<(), ExecutionError> {
+    info!(
+        activity = %activity.meta.key(),
+        error,
+        "a task catch expression could not be evaluated"
+    );
+    activity.enter_completing(
+        Value::Null,
+        Continuation::End(Ending::Fail {
+            error: Some(error.to_string()),
+            cause: Some(cause),
+        }),
+        None,
+    );
+    ctx.txn().update_activity(activity).await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn retrier(interval: i64, backoff: f64, max_delay: Option<i64>) -> CompiledRetrier {
+        CompiledRetrier {
+            error_equals: vec!["States.ALL".to_string()],
+            interval_seconds: interval,
+            max_attempts: 5,
+            backoff_rate: serde_json::Number::from_f64(backoff).expect("a finite rate"),
+            max_delay_seconds: max_delay,
+            jitter_strategy: None,
+        }
+    }
+
+    #[test]
+    fn retry_delay_applies_exponential_backoff_and_max_delay() {
+        let retrier = retrier(2, 3.0, Some(10));
+
+        assert_eq!(retry_delay_seconds(&retrier, 0), 2);
+        assert_eq!(retry_delay_seconds(&retrier, 1), 6);
+        assert_eq!(retry_delay_seconds(&retrier, 2), 10);
+        assert_eq!(retry_delay_seconds(&retrier, 30), 10);
+    }
+
+    #[test]
+    fn error_matching_honors_wildcards_and_exact_names() {
+        assert!(error_matches(Some("Boom"), &["States.ALL".to_string()]));
+        assert!(error_matches(
+            Some("Boom"),
+            &["States.TaskFailed".to_string()]
+        ));
+        assert!(!error_matches(
+            Some("States.Timeout"),
+            &["States.TaskFailed".to_string()]
+        ));
+        assert!(error_matches(Some("Boom"), &["Boom".to_string()]));
+        assert!(!error_matches(Some("Other"), &["Boom".to_string()]));
     }
 }

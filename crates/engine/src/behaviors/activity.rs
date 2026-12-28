@@ -133,11 +133,11 @@ mod tests {
         Activity, ActivityKind, ActivityRuntime, ActivitySpec, ActivityState, ActivityStatus,
         Batch, ChangeKind, Completion, Continuation, Ending, Execution, ExecutionKind,
         ExecutionSpec, ExecutionState, ExecutionStatus, Fiber, FiberKind, FiberOwner, FiberSpec,
-        FiberStatus, FlowKind, FlowVersion, FlowVersionKind, GeneratedSuffix, Job, JobKind,
-        JobSpec, JobState, JobStatus, MapActivityPlan, MapActivityProgress, MapActivityRuntime,
-        NoOwner, ObjectMeta, ObjectName, ObjectRef, ObjectUid, ParallelActivityProgress,
-        ParallelActivityRuntime, StopCause, TaskActivityRuntime, Termination, TerminationCode,
-        WaitActivityRuntime,
+        FiberStatus, FlowKind, FlowVersion, FlowVersionKind, GeneratedSuffix, Job, JobClaim,
+        JobKind, JobSpec, JobState, JobStatus, MapActivityPlan, MapActivityProgress,
+        MapActivityRuntime, NoOwner, ObjectMeta, ObjectName, ObjectRef, ObjectUid,
+        ParallelActivityProgress, ParallelActivityRuntime, StopCause, TaskActivityRuntime,
+        Termination, TerminationCode, WaitActivityRuntime,
     };
 
     /// A Pass with a literal output, the only definition shape this stage can run.
@@ -547,8 +547,9 @@ mod tests {
                 arguments: json!({"order": "a"}),
                 execution: activity.spec.execution.clone(),
                 stop: None,
+                attempt: 1,
             },
-            status: JobStatus { state },
+            status: JobStatus { attempt: 1, state },
         }
     }
 
@@ -5449,7 +5450,7 @@ mod tests {
         let batch = stage(&reconcile(activity.meta.key()), &deps).await;
 
         let events = batch.events();
-        assert_eq!(events.len(), 1, "creating the job is one entry");
+        assert_eq!(events.len(), 2, "the job and the task runtime, one batch");
         assert_eq!(events[0].kind, ChangeKind::Created);
         let Object::Job(job) = &events[0].object else {
             panic!("the entry carries the Job");
@@ -5457,7 +5458,21 @@ mod tests {
         assert_eq!(job.status.state, JobState::Pending);
         assert_eq!(job.spec.resource, "take-orders");
         assert_eq!(job.spec.arguments, json!({"order": "a"}));
+        assert_eq!(job.spec.attempt, 1);
+        assert_eq!(job.status.attempt, 1);
         assert_eq!(job.meta.owner, activity.meta.reference());
+        let Object::Activity(stored) = &events[1].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(
+            stored.status.runtime,
+            Some(ActivityRuntime::Task(TaskActivityRuntime {
+                deadline: None,
+                attempt: 1,
+                retrier_attempts: Vec::new(),
+                next_attempt_at: None,
+            }))
+        );
     }
 
     /// `Arguments` are evaluated when the job is created, so a worker receives the request already shaped.
@@ -5500,7 +5515,12 @@ mod tests {
         };
         assert_eq!(
             activity.status.runtime,
-            Some(ActivityRuntime::Task(TaskActivityRuntime { deadline: 130 }))
+            Some(ActivityRuntime::Task(TaskActivityRuntime {
+                deadline: Some(130),
+                attempt: 1,
+                retrier_attempts: Vec::new(),
+                next_attempt_at: None,
+            }))
         );
         assert_eq!(activity.status.state, ActivityState::Running);
     }
@@ -5529,7 +5549,7 @@ mod tests {
             let Object::Activity(activity) = &batch.events()[0].object else {
                 panic!("the entry carries the Activity");
             };
-            let (error, cause) = failing_end(activity);
+            let (error, cause) = failing_completing(activity);
             assert_eq!(
                 error.as_deref(),
                 Some("States.QueryEvaluationError"),
@@ -5557,7 +5577,7 @@ mod tests {
         let Object::Activity(activity) = &events[0].object else {
             panic!("the entry carries the Activity");
         };
-        let (error, cause) = failing_end(activity);
+        let (error, cause) = failing_completing(activity);
         assert_eq!(error.as_deref(), Some("States.Runtime"));
         let cause = cause.as_deref().expect("the failure explains itself");
         assert!(
@@ -5571,8 +5591,12 @@ mod tests {
     async fn a_task_waits_for_its_job() {
         let version = version("orders", TASK_TIMEOUT);
         let (run, frame, mut activity) = started(&version, json!({}), "Work");
-        activity.status.runtime =
-            Some(ActivityRuntime::Task(TaskActivityRuntime { deadline: 130 }));
+        activity.status.runtime = Some(ActivityRuntime::Task(TaskActivityRuntime {
+            deadline: Some(130),
+            attempt: 1,
+            retrier_attempts: Vec::new(),
+            next_attempt_at: None,
+        }));
         let job = job(&activity, 6, JobState::Pending);
         let (mut deps, clock) =
             seeded_with_jobs_at(&version, &run, &frame, &activity, vec![job], 100).await;
@@ -5705,7 +5729,7 @@ mod tests {
         let Object::Activity(activity) = &batch.events()[0].object else {
             panic!("the entry carries the Activity");
         };
-        let (error, cause) = failing_end(activity);
+        let (error, cause) = failing_completing(activity);
         assert_eq!(error.as_deref(), Some("States.TaskFailed"));
         assert_eq!(cause.as_deref(), Some("the order was rejected"));
     }
@@ -5716,8 +5740,12 @@ mod tests {
     async fn a_task_that_ran_past_its_deadline_times_out() {
         let version = version("orders", TASK_TIMEOUT);
         let (run, frame, mut activity) = started(&version, json!({}), "Work");
-        activity.status.runtime =
-            Some(ActivityRuntime::Task(TaskActivityRuntime { deadline: 100 }));
+        activity.status.runtime = Some(ActivityRuntime::Task(TaskActivityRuntime {
+            deadline: Some(100),
+            attempt: 1,
+            retrier_attempts: Vec::new(),
+            next_attempt_at: None,
+        }));
         let job = job(&activity, 6, JobState::Pending);
         let (deps, _clock) =
             seeded_with_jobs_at(&version, &run, &frame, &activity, vec![job.clone()], 100).await;
@@ -5733,7 +5761,7 @@ mod tests {
         let Object::Activity(activity) = &events[0].object else {
             panic!("the entry carries the Activity");
         };
-        let (error, cause) = failing_end(activity);
+        let (error, cause) = failing_completing(activity);
         assert_eq!(error.as_deref(), Some("States.Timeout"));
         assert!(
             cause.as_deref().is_some_and(|cause| cause.contains("100")),
@@ -5887,6 +5915,780 @@ mod tests {
             marked.meta.deletion_timestamp,
             Some(100),
             "the job is marked for its own reconciler to remove"
+        );
+    }
+
+    /// A failed job's first retry advances the Task's attempt and, once the backoff is due, re-arms the
+    /// same job row for the next attempt while re-evaluating its Arguments.
+    #[tokio::test]
+    async fn a_task_retry_rearms_the_same_job_for_its_next_attempt() {
+        let definition = r#"{"StartAt":"Work","States":{"Work":{"Type":"Task",
+            "Resource":"take-orders",
+            "Arguments":{"order":"{% $states.input.order & \"-attempt\" %}"},
+            "Retry":[{
+                "ErrorEquals":["States.ALL"],
+                "IntervalSeconds":5,
+                "MaxAttempts":1,
+                "BackoffRate":2
+            }],
+            "End":true}}}"#;
+        let version = version("orders", definition);
+        let (run, frame, mut activity) = started(&version, json!({"order":"a"}), "Work");
+        activity.status.runtime = Some(ActivityRuntime::Task(TaskActivityRuntime {
+            deadline: None,
+            attempt: 1,
+            retrier_attempts: Vec::new(),
+            next_attempt_at: None,
+        }));
+        let failed_job = job(
+            &activity,
+            6,
+            JobState::Failed {
+                error: "States.TaskFailed".to_string(),
+                cause: Some("rejected".to_string()),
+            },
+        );
+        let (deps, _clock) = seeded_with_jobs_at(
+            &version,
+            &run,
+            &frame,
+            &activity,
+            vec![failed_job.clone()],
+            100,
+        )
+        .await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "scheduling a retry is one Activity write");
+        let Object::Activity(waiting) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(waiting.status.state, ActivityState::Running);
+        let Some(ActivityRuntime::Task(runtime)) = &waiting.status.runtime else {
+            panic!("the retry keeps its Task runtime");
+        };
+        assert_eq!(runtime.attempt, 2);
+        assert_eq!(runtime.retrier_attempts, vec![1]);
+        assert_eq!(runtime.next_attempt_at, Some(105));
+        let waiting = waiting.clone();
+
+        let (deps, _clock) = seeded_with_jobs_at(
+            &version,
+            &run,
+            &frame,
+            &waiting,
+            vec![failed_job.clone()],
+            105,
+        )
+        .await;
+        let batch = stage(&reconcile(waiting.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            2,
+            "the re-armed job and the cleared backoff, one batch"
+        );
+        let Object::Job(rearmed) = &events[0].object else {
+            panic!("the first entry carries the Job");
+        };
+        assert_eq!(rearmed.meta.key(), failed_job.meta.key());
+        assert_eq!(rearmed.meta.name, failed_job.meta.name);
+        assert_eq!(rearmed.meta.uid, failed_job.meta.uid);
+        assert_eq!(rearmed.spec.attempt, 2);
+        assert_eq!(rearmed.spec.arguments, json!({"order":"a-attempt"}));
+        assert_eq!(rearmed.spec.stop, None);
+        assert_eq!(
+            rearmed.status,
+            JobStatus {
+                attempt: 1,
+                state: JobState::Failed {
+                    error: "States.TaskFailed".to_string(),
+                    cause: Some("rejected".to_string()),
+                },
+            },
+            "the old status stays for the job to reset"
+        );
+        let Object::Activity(ready) = &events[1].object else {
+            panic!("the second entry carries the Activity");
+        };
+        assert_eq!(
+            ready.status.runtime,
+            Some(ActivityRuntime::Task(TaskActivityRuntime {
+                deadline: None,
+                attempt: 2,
+                retrier_attempts: vec![1],
+                next_attempt_at: None,
+            }))
+        );
+    }
+
+    /// While a Task retry waits out its backoff it writes nothing and registers the due instant with the
+    /// timer, so a restarted timer still wakes it.
+    #[tokio::test]
+    async fn a_task_retry_wait_registers_its_backoff_wakeup_without_writing() {
+        let definition = r#"{"StartAt":"Work","States":{"Work":{"Type":"Task",
+            "Resource":"take-orders",
+            "Retry":[{
+                "ErrorEquals":["States.ALL"],
+                "IntervalSeconds":5,
+                "MaxAttempts":1
+            }],
+            "End":true}}}"#;
+        let version = version("orders", definition);
+        let (run, frame, mut activity) = started(&version, json!({}), "Work");
+        activity.status.runtime = Some(ActivityRuntime::Task(TaskActivityRuntime {
+            deadline: None,
+            attempt: 2,
+            retrier_attempts: vec![1],
+            next_attempt_at: Some(105),
+        }));
+        let failed_job = job(
+            &activity,
+            6,
+            JobState::Failed {
+                error: "States.TaskFailed".to_string(),
+                cause: Some("rejected".to_string()),
+            },
+        );
+        let (mut deps, clock) =
+            seeded_with_jobs_at(&version, &run, &frame, &activity, vec![failed_job], 100).await;
+        let (sender, mut requests) = mpsc::unbounded_channel();
+        deps.request_sender = Some(sender);
+        let (stop, stopping) = watch::channel(false);
+        let timer = Arc::clone(&deps.timer);
+        let running = tokio::spawn(timer.run(stopping));
+
+        let activity_key = activity.meta.key();
+        let (batch, side_effects) =
+            stage_with_effects(&reconcile(activity_key.clone()), &deps).await;
+        assert!(batch.events().is_empty(), "a waiting retry writes nothing");
+        side_effects.flush();
+
+        clock.set(105);
+        let request = tokio::time::timeout(Duration::from_secs(1), requests.recv())
+            .await
+            .expect("the timer wakes in time")
+            .expect("the request channel stays open");
+        assert!(
+            matches!(request, Request::InternalWakeActivity { activity } if activity == activity_key),
+            "the due wake names the retrying activity"
+        );
+
+        let _ = stop.send(true);
+        running.await.expect("the timer loop stops cleanly");
+    }
+
+    /// A task that times out schedules a retry and stops the old job in the same batch. When the backoff
+    /// is due the same job is re-armed for the next attempt with its stop cleared.
+    #[tokio::test]
+    async fn a_task_timeout_retries_and_stops_its_old_job() {
+        let definition = r#"{"StartAt":"Work","States":{"Work":{"Type":"Task",
+            "Resource":"take-orders",
+            "TimeoutSeconds":30,
+            "Retry":[{
+                "ErrorEquals":["States.Timeout"],
+                "IntervalSeconds":5,
+                "MaxAttempts":1
+            }],
+            "End":true}}}"#;
+        let version = version("orders", definition);
+        let (run, frame, mut activity) = started(&version, json!({}), "Work");
+        activity.status.runtime = Some(ActivityRuntime::Task(TaskActivityRuntime {
+            deadline: Some(100),
+            attempt: 1,
+            retrier_attempts: Vec::new(),
+            next_attempt_at: None,
+        }));
+        let mut running_job = job(
+            &activity,
+            6,
+            JobState::Running {
+                claim: JobClaim {
+                    worker: "workers-a".to_string(),
+                    lease_until: 200,
+                },
+            },
+        );
+        let (deps, _clock) = seeded_with_jobs_at(
+            &version,
+            &run,
+            &frame,
+            &activity,
+            vec![running_job.clone()],
+            100,
+        )
+        .await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            2,
+            "the retry schedule and the job's stop request, one batch"
+        );
+        let Object::Activity(waiting) = &events[0].object else {
+            panic!("the first entry carries the Activity");
+        };
+        assert_eq!(waiting.status.state, ActivityState::Running);
+        assert_eq!(
+            waiting.status.runtime,
+            Some(ActivityRuntime::Task(TaskActivityRuntime {
+                deadline: Some(100),
+                attempt: 2,
+                retrier_attempts: vec![1],
+                next_attempt_at: Some(105),
+            }))
+        );
+        let Object::Job(stopping) = &events[1].object else {
+            panic!("the second entry carries the Job");
+        };
+        let Some(StopCause::Terminate(termination)) = &stopping.spec.stop else {
+            panic!("the old job is stopped for its worker");
+        };
+        assert_eq!(termination.code, TerminationCode::Timeout);
+        let waiting = waiting.clone();
+        running_job = stopping.clone();
+
+        let (deps, _clock) = seeded_with_jobs_at(
+            &version,
+            &run,
+            &frame,
+            &waiting,
+            vec![running_job.clone()],
+            105,
+        )
+        .await;
+        let batch = stage(&reconcile(waiting.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(events.len(), 2, "the re-armed job and Task runtime");
+        let Object::Job(rearmed) = &events[0].object else {
+            panic!("the first entry carries the Job");
+        };
+        assert_eq!(rearmed.meta.key(), running_job.meta.key());
+        assert_eq!(rearmed.spec.attempt, 2);
+        assert_eq!(rearmed.spec.stop, None);
+        assert_eq!(rearmed.status.attempt, 1);
+        let Object::Activity(ready) = &events[1].object else {
+            panic!("the second entry carries the Activity");
+        };
+        assert_eq!(
+            ready.status.runtime,
+            Some(ActivityRuntime::Task(TaskActivityRuntime {
+                deadline: Some(135),
+                attempt: 2,
+                retrier_attempts: vec![1],
+                next_attempt_at: None,
+            })),
+            "the timeout is evaluated again for the new attempt"
+        );
+    }
+
+    /// A Task waits without writing while its job still carries the previous attempt's status, because
+    /// the job's own reconciler resets that status to the attempt the spec asks for.
+    #[tokio::test]
+    async fn a_task_waits_for_its_job_to_reset_to_the_next_attempt() {
+        let version = version("orders", TASK_END);
+        let (run, frame, mut activity) = started(&version, json!({}), "Work");
+        activity.status.runtime = Some(ActivityRuntime::Task(TaskActivityRuntime {
+            deadline: None,
+            attempt: 2,
+            retrier_attempts: vec![1],
+            next_attempt_at: None,
+        }));
+        let mut stale_job = job(
+            &activity,
+            6,
+            JobState::Failed {
+                error: "States.TaskFailed".to_string(),
+                cause: Some("old attempt".to_string()),
+            },
+        );
+        stale_job.spec.attempt = 2;
+        let (deps, _clock) =
+            seeded_with_jobs_at(&version, &run, &frame, &activity, vec![stale_job], 100).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        assert!(
+            batch.events().is_empty(),
+            "the old attempt's status is not read as the new attempt's outcome"
+        );
+    }
+
+    /// A catcher receives the job's failure as `$states.errorOutput`, replaces the state's data boundary
+    /// with the catcher's Output and Assign, and routes to the catcher's `Next` once cleanup settles.
+    #[tokio::test]
+    async fn a_task_catch_uses_error_output_and_routes_to_its_next_state() {
+        let definition = r#"{"StartAt":"Work","States":{
+            "Work":{"Type":"Task",
+                "Resource":"take-orders",
+                "Catch":[{
+                    "ErrorEquals":["Boom"],
+                    "Next":"Recovered",
+                    "Output":{
+                        "error":"{% $states.errorOutput.Error %}",
+                        "cause":"{% $states.errorOutput.Cause %}",
+                        "order":"{% $states.input.order %}"
+                    },
+                    "Assign":{"caught":"{% $states.errorOutput.Error %}"}
+                }],
+                "End":true},
+            "Recovered":{"Type":"Pass","End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, mut activity) = started(&version, json!({"order":"O-1"}), "Work");
+        activity.status.runtime = Some(ActivityRuntime::Task(TaskActivityRuntime {
+            deadline: None,
+            attempt: 1,
+            retrier_attempts: Vec::new(),
+            next_attempt_at: None,
+        }));
+        let failed_job = job(
+            &activity,
+            6,
+            JobState::Failed {
+                error: "Boom".to_string(),
+                cause: Some("rejected".to_string()),
+            },
+        );
+        let (deps, _clock) =
+            seeded_with_jobs_at(&version, &run, &frame, &activity, vec![failed_job], 100).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            1,
+            "entering Completing for the catcher is one entry"
+        );
+        let Object::Activity(completing) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(completing.status.runtime, None);
+        let ActivityState::Completing {
+            output,
+            continuation,
+            assigned,
+        } = &completing.status.state
+        else {
+            panic!(
+                "the caught state is completing: {:?}",
+                completing.status.state
+            );
+        };
+        assert_eq!(
+            *output,
+            json!({"error":"Boom","cause":"rejected","order":"O-1"})
+        );
+        assert_eq!(
+            *continuation,
+            Continuation::Next(spica_asl::StatePath::root().state("Recovered"))
+        );
+        assert_eq!(
+            *assigned,
+            Some(Map::from_iter([("caught".to_string(), json!("Boom"))]))
+        );
+        let completing = completing.clone();
+
+        let deps = seeded(&version, &run, &frame, &completing).await;
+        let batch = stage(&reconcile(completing.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "the caught state completes");
+        let Object::Activity(done) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(
+            completed(done).0,
+            &json!({"error":"Boom","cause":"rejected","order":"O-1"})
+        );
+        assert_eq!(
+            completed(done).1,
+            &Continuation::Next(spica_asl::StatePath::root().state("Recovered"))
+        );
+        assert_eq!(
+            completed(done).2,
+            &Some(Map::from_iter([("caught".to_string(), json!("Boom"))]))
+        );
+    }
+
+    /// A matching retrier that has used all its attempts does not fall through to a later retrier; the
+    /// failure goes to the first matching catcher, whose absent Output defaults to the error object.
+    #[tokio::test]
+    async fn an_exhausted_task_retrier_does_not_fall_through_to_a_later_retrier() {
+        let definition = r#"{"StartAt":"Work","States":{
+            "Work":{"Type":"Task",
+                "Resource":"take-orders",
+                "Retry":[
+                    {"ErrorEquals":["Boom"],"MaxAttempts":1},
+                    {"ErrorEquals":["States.ALL"],"MaxAttempts":3}
+                ],
+                "Catch":[{"ErrorEquals":["States.ALL"],"Next":"Recovered"}],
+                "End":true},
+            "Recovered":{"Type":"Pass","End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, mut activity) = started(&version, json!({}), "Work");
+        activity.status.runtime = Some(ActivityRuntime::Task(TaskActivityRuntime {
+            deadline: None,
+            attempt: 1,
+            retrier_attempts: vec![1, 0],
+            next_attempt_at: None,
+        }));
+        let failed_job = job(
+            &activity,
+            6,
+            JobState::Failed {
+                error: "Boom".to_string(),
+                cause: Some("bad".to_string()),
+            },
+        );
+        let (deps, _clock) =
+            seeded_with_jobs_at(&version, &run, &frame, &activity, vec![failed_job], 100).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            1,
+            "the exhausted retrier goes straight to the catcher"
+        );
+        let Object::Activity(completing) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(completing.status.runtime, None);
+        let ActivityState::Completing {
+            output,
+            continuation,
+            assigned,
+        } = &completing.status.state
+        else {
+            panic!(
+                "the caught state is completing: {:?}",
+                completing.status.state
+            );
+        };
+        assert_eq!(*output, json!({"Error":"Boom","Cause":"bad"}));
+        assert_eq!(
+            *continuation,
+            Continuation::Next(spica_asl::StatePath::root().state("Recovered"))
+        );
+        assert_eq!(*assigned, None);
+    }
+
+    /// A Task whose Arguments query fails retries without creating any Job, advances its attempt when
+    /// each retry is scheduled, and hands the exhausted failure to its catcher.
+    #[tokio::test]
+    async fn a_task_arguments_failure_retries_and_then_reaches_its_catcher() {
+        let definition = r#"{"StartAt":"Work","States":{
+            "Work":{"Type":"Task",
+                "Resource":"take-orders",
+                "Arguments":"{% $missingFunction() %}",
+                "Retry":[{
+                    "ErrorEquals":["States.QueryEvaluationError"],
+                    "IntervalSeconds":5,
+                    "MaxAttempts":2,
+                    "BackoffRate":2
+                }],
+                "Catch":[{"ErrorEquals":["States.QueryEvaluationError"],"Next":"Recovered"}],
+                "End":true},
+            "Recovered":{"Type":"Pass","End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, activity) = started(&version, json!({}), "Work");
+        let (deps, _clock) = seeded_at(&version, &run, &frame, &activity, 100).await;
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            1,
+            "scheduling an Arguments retry is one Activity write"
+        );
+        let Object::Activity(waiting) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(waiting.status.state, ActivityState::Running);
+        let Some(ActivityRuntime::Task(runtime)) = &waiting.status.runtime else {
+            panic!("the retry keeps its Task runtime");
+        };
+        assert_eq!(runtime.attempt, 2);
+        assert_eq!(runtime.retrier_attempts, vec![1]);
+        assert_eq!(runtime.next_attempt_at, Some(105));
+        let waiting = waiting.clone();
+
+        let (deps, _clock) =
+            seeded_with_fibers_at(&version, &run, &frame, &waiting, Vec::new(), 105).await;
+        let batch = stage(&reconcile(waiting.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            1,
+            "the next failed Arguments schedules another retry"
+        );
+        let Object::Activity(waiting) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        let Some(ActivityRuntime::Task(runtime)) = &waiting.status.runtime else {
+            panic!("the retry keeps its Task runtime");
+        };
+        assert_eq!(runtime.attempt, 3);
+        assert_eq!(runtime.retrier_attempts, vec![2]);
+        assert_eq!(runtime.next_attempt_at, Some(115));
+        let waiting = waiting.clone();
+
+        let (deps, _clock) =
+            seeded_with_fibers_at(&version, &run, &frame, &waiting, Vec::new(), 115).await;
+        let batch = stage(&reconcile(waiting.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            1,
+            "the exhausted Arguments retry enters Completing for the catcher"
+        );
+        let Object::Activity(completing) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(completing.status.runtime, None);
+        let ActivityState::Completing {
+            output,
+            continuation,
+            assigned,
+        } = &completing.status.state
+        else {
+            panic!(
+                "the caught state is completing: {:?}",
+                completing.status.state
+            );
+        };
+        assert_eq!(output["Error"], json!("States.QueryEvaluationError"));
+        let cause = output["Cause"]
+            .as_str()
+            .expect("the caught error explains itself");
+        assert!(
+            cause.contains("$missingFunction"),
+            "the cause keeps the Arguments failure: {cause}"
+        );
+        assert_eq!(
+            *continuation,
+            Continuation::Next(spica_asl::StatePath::root().state("Recovered"))
+        );
+        assert_eq!(*assigned, None);
+    }
+
+    /// An Output query failure retries the whole Task: the attempt is recorded as failed and the next
+    /// attempt re-arms the job instead of ending the step.
+    #[tokio::test]
+    async fn a_task_output_failure_retries_the_whole_task() {
+        let definition = r#"{"StartAt":"Work","States":{"Work":{"Type":"Task",
+            "Resource":"take-orders",
+            "Output":"{% $missingFunction() %}",
+            "Retry":[{
+                "ErrorEquals":["States.QueryEvaluationError"],
+                "IntervalSeconds":5,
+                "MaxAttempts":1
+            }],
+            "End":true}}}"#;
+        let version = version("orders", definition);
+        let (run, frame, mut activity) = started(&version, json!({}), "Work");
+        activity.status.runtime = Some(ActivityRuntime::Task(TaskActivityRuntime {
+            deadline: None,
+            attempt: 1,
+            retrier_attempts: Vec::new(),
+            next_attempt_at: None,
+        }));
+        let completed_job = job(
+            &activity,
+            6,
+            JobState::Completed {
+                output: json!({"total":3}),
+            },
+        );
+        let (deps, _clock) =
+            seeded_with_jobs_at(&version, &run, &frame, &activity, vec![completed_job], 100).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "scheduling a retry is one Activity write");
+        let Object::Activity(waiting) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(waiting.status.state, ActivityState::Running);
+        let Some(ActivityRuntime::Task(runtime)) = &waiting.status.runtime else {
+            panic!("the retry keeps its Task runtime");
+        };
+        assert_eq!(runtime.attempt, 2);
+        assert_eq!(runtime.retrier_attempts, vec![1]);
+        assert_eq!(runtime.next_attempt_at, Some(105));
+    }
+
+    /// An Assign query failure goes through the same Catch path, with the catcher replacing the state's
+    /// data boundary and routing to its Next.
+    #[tokio::test]
+    async fn a_task_assign_failure_catches_as_query_evaluation_error() {
+        let definition = r#"{"StartAt":"Work","States":{
+            "Work":{"Type":"Task",
+                "Resource":"take-orders",
+                "Output":{"ok":true},
+                "Assign":{"broken":"{% $missingFunction() %}"},
+                "Catch":[{"ErrorEquals":["States.QueryEvaluationError"],"Next":"Recovered"}],
+                "End":true},
+            "Recovered":{"Type":"Pass","End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, mut activity) = started(&version, json!({}), "Work");
+        activity.status.runtime = Some(ActivityRuntime::Task(TaskActivityRuntime {
+            deadline: None,
+            attempt: 1,
+            retrier_attempts: Vec::new(),
+            next_attempt_at: None,
+        }));
+        let completed_job = job(
+            &activity,
+            6,
+            JobState::Completed {
+                output: json!({"total":3}),
+            },
+        );
+        let (deps, _clock) =
+            seeded_with_jobs_at(&version, &run, &frame, &activity, vec![completed_job], 100).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            1,
+            "entering Completing for the catcher is one entry"
+        );
+        let Object::Activity(completing) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(completing.status.runtime, None);
+        let ActivityState::Completing {
+            output,
+            continuation,
+            assigned,
+        } = &completing.status.state
+        else {
+            panic!(
+                "the caught state is completing: {:?}",
+                completing.status.state
+            );
+        };
+        assert_eq!(output["Error"], json!("States.QueryEvaluationError"));
+        let cause = output["Cause"]
+            .as_str()
+            .expect("the caught error explains itself");
+        assert!(
+            cause.contains("Assign"),
+            "the cause names the field: {cause}"
+        );
+        assert_eq!(
+            *continuation,
+            Continuation::Next(spica_asl::StatePath::root().state("Recovered"))
+        );
+        assert_eq!(*assigned, None);
+    }
+
+    /// A timeout expression failure is an attempt failure like any other: it can be caught instead of
+    /// ending the step immediately.
+    #[tokio::test]
+    async fn a_task_timeout_expression_failure_catches_as_query_evaluation_error() {
+        let definition = r#"{"StartAt":"Work","States":{
+            "Work":{"Type":"Task",
+                "Resource":"take-orders",
+                "TimeoutSeconds":"{% $states.input.timeout %}",
+                "Catch":[{"ErrorEquals":["States.QueryEvaluationError"],"Next":"Recovered"}],
+                "End":true},
+            "Recovered":{"Type":"Pass","End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, activity) = started(&version, json!({"timeout":0}), "Work");
+        let (deps, _clock) = seeded_at(&version, &run, &frame, &activity, 100).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            1,
+            "entering Completing for the catcher is one entry"
+        );
+        let Object::Activity(completing) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(completing.status.runtime, None);
+        let ActivityState::Completing {
+            output,
+            continuation,
+            assigned,
+        } = &completing.status.state
+        else {
+            panic!(
+                "the caught state is completing: {:?}",
+                completing.status.state
+            );
+        };
+        assert_eq!(output["Error"], json!("States.QueryEvaluationError"));
+        let cause = output["Cause"]
+            .as_str()
+            .expect("the caught error explains itself");
+        assert!(
+            cause.contains("TimeoutSeconds"),
+            "the cause names the field: {cause}"
+        );
+        assert_eq!(
+            *continuation,
+            Continuation::Next(spica_asl::StatePath::root().state("Recovered"))
+        );
+        assert_eq!(*assigned, None);
+    }
+
+    /// A catch expression that cannot be evaluated enters `Completing` as ASL's query evaluation error
+    /// instead of leaving the failed step running or writing a partial catcher result.
+    #[tokio::test]
+    async fn a_task_catch_output_failure_enters_completing_as_query_evaluation_error() {
+        let definition = r#"{"StartAt":"Work","States":{
+            "Work":{"Type":"Task",
+                "Resource":"take-orders",
+                "Catch":[{
+                    "ErrorEquals":["Boom"],
+                    "Next":"Recovered",
+                    "Output":"{% $missingFunction() %}"
+                }],
+                "End":true},
+            "Recovered":{"Type":"Pass","End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, mut activity) = started(&version, json!({}), "Work");
+        activity.status.runtime = Some(ActivityRuntime::Task(TaskActivityRuntime {
+            deadline: None,
+            attempt: 1,
+            retrier_attempts: Vec::new(),
+            next_attempt_at: None,
+        }));
+        let failed_job = job(
+            &activity,
+            6,
+            JobState::Failed {
+                error: "Boom".to_string(),
+                cause: Some("bad".to_string()),
+            },
+        );
+        let (deps, _clock) =
+            seeded_with_jobs_at(&version, &run, &frame, &activity, vec![failed_job], 100).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "entering Completing is one entry");
+        let Object::Activity(completing) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(completing.status.runtime, None);
+        let (error, cause) = failing_completing(completing);
+        assert_eq!(error.as_deref(), Some("States.QueryEvaluationError"));
+        let cause = cause.as_deref().expect("the failure explains itself");
+        assert!(
+            cause.contains("Output of the Catch"),
+            "the cause names the catch expression: {cause}"
         );
     }
 }
