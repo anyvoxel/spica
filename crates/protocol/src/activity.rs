@@ -80,11 +80,23 @@ pub struct WaitActivityRuntime {
     pub until: i64,
 }
 
-/// What a running Task needs across looks: the deadline its job must settle by, set when the state gave
-/// the task a timeout.
+/// What a running Task needs across looks: the deadline its current attempt must settle by and its retry
+/// state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskActivityRuntime {
-    pub deadline: i64,
+    /// The current attempt's deadline, set when the task gave it a timeout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<i64>,
+    /// The Task attempt being prepared or executed.
+    #[serde(default)]
+    pub attempt: u32,
+    /// How many retries each `Retry` entry on the state has already used, indexed by entry position.
+    #[serde(default)]
+    pub retrier_attempts: Vec<u32>,
+    /// While set, the last attempt failed and the next attempt waits for this Unix second; the Job is
+    /// re-armed only once the wait has elapsed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_attempt_at: Option<i64>,
 }
 
 /// What a running Map needs across looks: its iteration plan, progress, and retry state.
@@ -494,13 +506,16 @@ mod tests {
         );
     }
 
-    /// A Task runtime carries the timeout deadline its job must settle by.
+    /// A Task runtime carries its attempt, retry state, and the deadline its job must settle by.
     #[test]
     fn a_task_runtime_round_trips_with_its_deadline() {
         let status = ActivityStatus {
             state: ActivityState::Running,
             runtime: Some(ActivityRuntime::Task(TaskActivityRuntime {
-                deadline: 1_700_000_000,
+                deadline: Some(1_700_000_000),
+                attempt: 2,
+                retrier_attempts: vec![1],
+                next_attempt_at: Some(1_700_000_005),
             })),
         };
 
@@ -509,7 +524,13 @@ mod tests {
             encoded,
             json!({
                 "state": {"state": "running"},
-                "runtime": {"kind": "task", "deadline": 1_700_000_000i64}
+                "runtime": {
+                    "kind": "task",
+                    "deadline": 1_700_000_000i64,
+                    "attempt": 2,
+                    "retrier_attempts": [1],
+                    "next_attempt_at": 1_700_000_005i64
+                }
             })
         );
         assert_eq!(

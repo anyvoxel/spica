@@ -1,8 +1,10 @@
 use async_trait::async_trait;
 use serde_json::Value;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
-use spica_protocol::{ChangeKind, Event, Job, JobClaim, JobState, Object, ObjectKey, StopCause};
+use spica_protocol::{
+    ChangeKind, Event, Job, JobClaim, JobState, JobStatus, Object, ObjectKey, StopCause,
+};
 
 use crate::error::ExecutionError;
 use crate::request::Request;
@@ -124,6 +126,33 @@ impl Task for JobReconciler {
             ctx.txn().delete_job(job).await;
             return Ok(());
         }
+        // The owning Task advanced spec.attempt: whatever status remains belongs to the earlier attempt
+        // and is discarded, even while it still carries a running claim, because a Job stop never waits
+        // for the external worker.
+        if job.spec.attempt != job.status.attempt {
+            let old_attempt = job.status.attempt;
+            let had_running_claim = matches!(job.status.state, JobState::Running { .. });
+            if had_running_claim {
+                warn!(
+                    job = %job.meta.key(),
+                    old_attempt,
+                    new_attempt = job.spec.attempt,
+                    "discarding an earlier attempt's running claim while resetting the job"
+                );
+            }
+            job.status = JobStatus {
+                attempt: job.spec.attempt,
+                state: JobState::Pending,
+            };
+            info!(
+                job = %job.meta.key(),
+                old_attempt,
+                attempt = job.spec.attempt,
+                "reset a job to the attempt its owning step requires"
+            );
+            ctx.txn().update_job(job).await;
+            return Ok(());
+        }
         if let Some(cause) = &job.spec.stop {
             if job.status.state.is_terminal() {
                 debug!(job = %job.meta.key(), ?cause, "a settled job keeps its outcome despite a stop");
@@ -188,6 +217,15 @@ impl Task for ClaimJob {
         }
         if job.spec.stop.is_some() {
             let error = ExecutionError::InvalidRequest(format!("the job {} is stopping", self.key));
+            let reply = self.reply.clone();
+            ctx.append_side_effect(move || reply.reject(error));
+            return Ok(());
+        }
+        if job.spec.attempt != job.status.attempt {
+            let error = ExecutionError::InvalidRequest(format!(
+                "the job {} is resetting to attempt {}",
+                self.key, job.spec.attempt
+            ));
             let reply = self.reply.clone();
             ctx.append_side_effect(move || reply.reject(error));
             return Ok(());
@@ -265,6 +303,15 @@ impl Task for CompleteJob {
             ctx.append_side_effect(move || reply.reject(error));
             return Ok(());
         }
+        if job.spec.attempt != job.status.attempt {
+            let error = ExecutionError::InvalidRequest(format!(
+                "the job {} is resetting to attempt {}",
+                self.key, job.spec.attempt
+            ));
+            let reply = self.reply.clone();
+            ctx.append_side_effect(move || reply.reject(error));
+            return Ok(());
+        }
         if let Err(error) = check_job_claimed_by_worker(&job, &self.worker, ctx.now()) {
             let reply = self.reply.clone();
             ctx.append_side_effect(move || reply.reject(error));
@@ -310,6 +357,15 @@ impl Task for FailJob {
         }
         if job.spec.stop.is_some() {
             let error = ExecutionError::InvalidRequest(format!("the job {} is stopping", self.key));
+            let reply = self.reply.clone();
+            ctx.append_side_effect(move || reply.reject(error));
+            return Ok(());
+        }
+        if job.spec.attempt != job.status.attempt {
+            let error = ExecutionError::InvalidRequest(format!(
+                "the job {} is resetting to attempt {}",
+                self.key, job.spec.attempt
+            ));
             let reply = self.reply.clone();
             ctx.append_side_effect(move || reply.reject(error));
             return Ok(());
@@ -400,8 +456,9 @@ mod tests {
                 arguments: json!({"order": "a"}),
                 execution,
                 stop: None,
+                attempt: 1,
             },
-            status: JobStatus { state },
+            status: JobStatus { attempt: 1, state },
         }
     }
 
@@ -901,5 +958,106 @@ mod tests {
                 .to_string()
                 .contains("stopping")
         );
+    }
+
+    /// The owning Task advanced `spec.attempt`: the job discards even a running claim and resets itself to
+    /// the new attempt's Pending state in one entry.
+    #[tokio::test]
+    async fn a_job_resets_to_a_new_attempt_discarding_an_earlier_running_claim() {
+        let mut job = job_row(running("workers-a", 130));
+        job.spec.attempt = 2;
+        let (deps, _clock) = seeded(job.clone(), 100).await;
+
+        let batch = stage(&reconciler(&job), &deps).await;
+
+        let (kind, reset) = written(&batch);
+        assert_eq!(kind, &ChangeKind::Modified);
+        assert_eq!(
+            reset.status,
+            JobStatus {
+                attempt: 2,
+                state: JobState::Pending,
+            }
+        );
+        assert_eq!(reset.spec.attempt, 2);
+    }
+
+    /// A claim aimed at a job whose status still belongs to the earlier attempt is refused.
+    #[tokio::test]
+    async fn a_claim_on_a_job_resetting_to_a_new_attempt_is_refused() {
+        let mut job = job_row(JobState::Pending);
+        job.spec.attempt = 2;
+        let (deps, _clock) = seeded(job.clone(), 100).await;
+        let (reply, answer) = Reply::channel();
+
+        let (batch, side_effects) = stage_with_effects(
+            &ClaimJob {
+                key: job.meta.key(),
+                worker: "workers-a".to_string(),
+                lease_seconds: 30,
+                reply,
+            },
+            &deps,
+        )
+        .await;
+        side_effects.flush();
+
+        assert!(batch.events().is_empty(), "a stale job writes no claim");
+        let error = answer
+            .await
+            .expect("the answer arrived")
+            .expect_err("the claim is refused");
+        assert!(error.to_string().contains("resetting to attempt 2"));
+    }
+
+    /// A settlement aimed at a job whose status still belongs to the earlier attempt is refused for the same
+    /// reason: its worker cannot overwrite the new attempt's status.
+    #[tokio::test]
+    async fn settlements_on_a_job_resetting_to_a_new_attempt_are_refused() {
+        let mut job = job_row(running("workers-a", 130));
+        job.spec.attempt = 2;
+        let (deps, _clock) = seeded(job.clone(), 100).await;
+
+        let (reply, answer) = Reply::channel();
+        let (batch, side_effects) = stage_with_effects(
+            &CompleteJob {
+                key: job.meta.key(),
+                worker: "workers-a".to_string(),
+                output: json!(null),
+                reply,
+            },
+            &deps,
+        )
+        .await;
+        side_effects.flush();
+        assert!(
+            batch.events().is_empty(),
+            "a stale job writes no completion"
+        );
+        let error = answer
+            .await
+            .expect("the answer arrived")
+            .expect_err("the completion is refused");
+        assert!(error.to_string().contains("resetting to attempt 2"));
+
+        let (reply, answer) = Reply::channel();
+        let (batch, side_effects) = stage_with_effects(
+            &FailJob {
+                key: job.meta.key(),
+                worker: "workers-a".to_string(),
+                error: "States.TaskFailed".to_string(),
+                cause: None,
+                reply,
+            },
+            &deps,
+        )
+        .await;
+        side_effects.flush();
+        assert!(batch.events().is_empty(), "a stale job writes no failure");
+        let error = answer
+            .await
+            .expect("the answer arrived")
+            .expect_err("the failure is refused");
+        assert!(error.to_string().contains("resetting to attempt 2"));
     }
 }

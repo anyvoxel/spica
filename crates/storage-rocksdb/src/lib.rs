@@ -634,8 +634,10 @@ mod tests {
                 arguments: json!({}),
                 execution: run_execution(1),
                 stop: None,
+                attempt: 1,
             },
             status: JobStatus {
+                attempt: 1,
                 state: JobState::Pending,
             },
         }
@@ -656,8 +658,10 @@ mod tests {
                 arguments: json!({}),
                 execution: run_execution(1),
                 stop: None,
+                attempt: 1,
             },
             status: JobStatus {
+                attempt: 1,
                 state: JobState::Pending,
             },
         }
