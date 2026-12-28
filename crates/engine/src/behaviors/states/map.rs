@@ -21,75 +21,111 @@ use super::{StateReconciler, to_continuation};
 /// Runs a Map state: opens one child frame per item, lets each run the state's `ItemProcessor`, and
 /// completes the step with the items' results once all of them settled.
 ///
-/// The step owns the work instead of doing it: a child frame is an object of its own, so an item's
-/// progress, stop and deletion follow the same rules as a run's, and the step is woken by its children's
-/// changes to aggregate them.
-pub(crate) struct MapStateReconciler<'a> {
-    pub(super) state: &'a CompiledMapState,
-}
-
-/// The failure that ends one Map attempt, and the item frames that attempt leaves behind.
-struct MapAttemptFailure<'a> {
-    error: Option<String>,
-    cause: Option<String>,
-    children: &'a [Fiber],
-    cleanup_before_end: bool,
+/// A look advances one phase, ordered by two durable cursors: `attempt` is the attempt the step is
+/// heading for, and `progress.attempt` is the attempt whose item frames may be opened. An absent
+/// runtime is initialized first, item frames of earlier attempts are stopped and waited out until
+/// `progress.attempt` catches up, and only then does the attempt wait out its retry backoff, evaluate
+/// the plan, launch what fits, and read the frames back.
+pub(crate) struct MapStateReconciler {
+    pub(super) state: CompiledMapState,
 }
 
 #[async_trait]
-impl StateReconciler for MapStateReconciler<'_> {
+impl StateReconciler for MapStateReconciler {
     async fn reconcile(
         &self,
         ctx: &mut ReconcileCtx<'_>,
         mut activity: Activity,
     ) -> Result<(), ExecutionError> {
-        let map = self.state;
         if activity.status.state != ActivityState::Running {
             return Ok(());
         }
+        let map = &self.state;
         let continuation = to_continuation(&map.transition);
 
-        let mut all_children = ctx
+        // Phase 0: the first look only records the attempt being headed for; every later phase reads
+        // it as the durable cursor that paces the cleanup, planning and launch phases.
+        let mut runtime = match activity.status.runtime.take() {
+            Some(ActivityRuntime::Map(runtime)) => runtime,
+            None => {
+                activity.status.runtime = Some(ActivityRuntime::Map(Self::initial_runtime()));
+                info!(activity = %activity.meta.key(), "a map state initialized its runtime");
+                ctx.txn().update_activity(activity).await;
+                return Ok(());
+            }
+            Some(other) => {
+                // TODO: fail the step once a runtime belonging to another state is treated as an error.
+                warn!(
+                    activity = %activity.meta.key(),
+                    ?other,
+                    "a running map carried another state's runtime; leaving the step alone"
+                );
+                return Ok(());
+            }
+        };
+        let all_children = ctx
             .txn()
             .list_fibers(FiberFilter::owned_by(FiberOwner::Activity(
                 activity.meta.reference(),
             )))
             .await?;
-        all_children.sort_by_key(|child| child.spec.index.unwrap_or(u64::MAX));
 
-        let (mut runtime, mut runtime_new) = match activity.status.runtime.take() {
-            Some(ActivityRuntime::Map(runtime)) => {
-                let Some(runtime) = self
-                    .advance_retry_wait(ctx, &activity, runtime, &all_children)
-                    .await?
-                else {
-                    return Ok(());
-                };
-                (runtime, false)
-            }
-            None if all_children.is_empty() => (Self::unplanned_runtime(), true),
-            Some(other) => {
-                warn!(
+        // Phase 1: stop every item frame an earlier attempt left behind and wait until all of them are
+        // terminal before recording this attempt as started. `progress.attempt` is written last, so a
+        // crash before it re-enters this phase and repeats the idempotent stop marking.
+        if runtime.progress.attempt != runtime.attempt {
+            let stale = self
+                .cleanup_stale_children(ctx, &activity, &all_children, runtime.attempt)
+                .await?;
+            if stale > 0 {
+                debug!(
                     activity = %activity.meta.key(),
-                    ?other,
-                    "a running map carried another state's runtime; restoring an unlimited plan from its item frames"
+                    attempt = runtime.attempt,
+                    stale,
+                    "waiting for item frames of an earlier attempt to settle"
                 );
-                (Self::runtime_from_children(&all_children), true)
+                return Ok(());
             }
-            None => {
-                warn!(
+            runtime.progress = MapActivityProgress {
+                attempt: runtime.attempt,
+                started: 0,
+                succeeded: 0,
+                failed: 0,
+            };
+            info!(
+                activity = %activity.meta.key(),
+                attempt = runtime.attempt,
+                "a map state is starting this attempt"
+            );
+            activity.status.runtime = Some(ActivityRuntime::Map(runtime));
+            ctx.txn().update_activity(activity).await;
+            return Ok(());
+        }
+
+        // Phase 2: wait out the retry backoff and evaluate the plan once per Activity, keeping it for
+        // every later attempt. A failed evaluation goes through the same retry/catch path as a failed
+        // item, so a retried attempt evaluates again while the plan is still missing.
+        let mut runtime_changed = false;
+        if let Some(next_attempt_at) = runtime.next_attempt_at {
+            let now = ctx.now();
+            if now < next_attempt_at {
+                ctx.schedule_activity_wakeup(activity.meta.key(), next_attempt_at);
+                debug!(
                     activity = %activity.meta.key(),
-                    items = all_children.len(),
-                    "a running map had no runtime plan; restoring an unlimited plan from its item frames"
+                    attempt = runtime.attempt,
+                    next_attempt_at,
+                    "a map retry is waiting for its backoff"
                 );
-                (Self::runtime_from_children(&all_children), true)
+                return Ok(());
             }
-        };
+            runtime.next_attempt_at = None;
+            runtime_changed = true;
+        }
         if runtime.plan.is_none() {
             match self.evaluate_plan(ctx.evaluator(), &activity) {
                 Ok(plan) => {
                     runtime.plan = Some(plan);
-                    runtime_new = true;
+                    runtime_changed = true;
                 }
                 Err(cause) => {
                     warn!(
@@ -99,21 +135,20 @@ impl StateReconciler for MapStateReconciler<'_> {
                         "a map plan evaluation failed"
                     );
                     return self
-                        .fail_map_attempt(
+                        .process_failed_attempt(
                             ctx,
                             activity,
                             runtime,
-                            MapAttemptFailure {
-                                error: Some(QUERY_EVALUATION_ERROR.to_string()),
-                                cause: Some(cause),
-                                children: &all_children,
-                                cleanup_before_end: false,
-                            },
+                            Some(QUERY_EVALUATION_ERROR.to_string()),
+                            Some(cause),
                         )
                         .await;
                 }
             }
         }
+
+        // Phase 3: read this attempt's item frames, settle the attempt when its outcome is known, and
+        // open as many planned items as the concurrency limit leaves room for.
         let plan = runtime
             .plan
             .as_ref()
@@ -132,8 +167,7 @@ impl StateReconciler for MapStateReconciler<'_> {
             failed: 0,
         };
         let mut active = 0u64;
-        let mut first_failure = None;
-        let mut unexpected_stop = false;
+        let mut first_failure: Option<(Option<String>, Option<String>)> = None;
         for child in &children {
             match &child.status.state {
                 ExecutionState::Running
@@ -172,6 +206,8 @@ impl StateReconciler for MapStateReconciler<'_> {
                     progress.failed += 1;
                     first_failure.get_or_insert_with(|| (error.clone(), cause.clone()));
                 }
+                // A frame stopped by anything but this Map cannot deliver a result, so it counts as a
+                // failed item: the attempt then settles through retry/catch instead of stalling forever.
                 ExecutionState::Terminated { termination } => {
                     error!(
                         activity = %activity.meta.key(),
@@ -179,7 +215,17 @@ impl StateReconciler for MapStateReconciler<'_> {
                         ?termination,
                         "an item frame was terminated without a stop of its map"
                     );
-                    unexpected_stop = true;
+                    progress.failed += 1;
+                    first_failure.get_or_insert_with(|| {
+                        (
+                            Some(RUNTIME_ERROR.to_string()),
+                            Some(format!(
+                                "the item frame {} was terminated: {}",
+                                child.meta.key(),
+                                termination.reason
+                            )),
+                        )
+                    });
                 }
                 ExecutionState::Cancelled => {
                     error!(
@@ -187,7 +233,13 @@ impl StateReconciler for MapStateReconciler<'_> {
                         fiber = %child.meta.key(),
                         "an item frame was cancelled without a stop of its map"
                     );
-                    unexpected_stop = true;
+                    progress.failed += 1;
+                    first_failure.get_or_insert_with(|| {
+                        (
+                            Some(RUNTIME_ERROR.to_string()),
+                            Some(format!("the item frame {} was cancelled", child.meta.key())),
+                        )
+                    });
                 }
             }
         }
@@ -197,21 +249,8 @@ impl StateReconciler for MapStateReconciler<'_> {
             };
             runtime.progress = progress;
             return self
-                .fail_map_attempt(
-                    ctx,
-                    activity,
-                    runtime,
-                    MapAttemptFailure {
-                        error,
-                        cause,
-                        children: &children,
-                        cleanup_before_end: true,
-                    },
-                )
+                .process_failed_attempt(ctx, activity, runtime, error, cause)
                 .await;
-        }
-        if unexpected_stop {
-            return Ok(());
         }
         if progress.started as usize > total {
             error!(
@@ -224,7 +263,7 @@ impl StateReconciler for MapStateReconciler<'_> {
         }
 
         let failed = progress.failed;
-        let mut dirty = runtime_new;
+        let mut dirty = runtime_changed;
         if runtime.progress != progress {
             runtime.progress = progress;
             dirty = true;
@@ -411,100 +450,63 @@ impl StateReconciler for MapStateReconciler<'_> {
     }
 }
 
-impl MapStateReconciler<'_> {
-    /// Wait out a scheduled retry: item frames from earlier attempts are asked to stop in bounded
-    /// batches, and the prepared attempt starts only after every one is terminal and the backoff has
-    /// elapsed.
-    async fn advance_retry_wait(
+impl MapStateReconciler {
+    /// Ask every unfinished item frame that does not belong to the coming attempt to stop, in bounded
+    /// batches, and report how many are still unfinished. A stopped frame settles through its own
+    /// reconcile and its change wakes this step to look again.
+    async fn cleanup_stale_children(
         &self,
         ctx: &mut ReconcileCtx<'_>,
         activity: &Activity,
-        mut runtime: MapActivityRuntime,
-        all_children: &[Fiber],
-    ) -> Result<Option<MapActivityRuntime>, ExecutionError> {
-        let Some(next_attempt_at) = runtime.next_attempt_at else {
-            return Ok(Some(runtime));
-        };
-        let now = ctx.now();
-        if now < next_attempt_at {
-            ctx.schedule_activity_wakeup(activity.meta.key(), next_attempt_at);
-        }
-        let unfinished: Vec<&Fiber> = all_children
+        children: &[Fiber],
+        attempt: u32,
+    ) -> Result<usize, ExecutionError> {
+        let stale: Vec<&Fiber> = children
             .iter()
-            .filter(|child| {
-                child.spec.attempt < runtime.attempt && !child.status.state.is_terminal()
-            })
+            .filter(|child| child.spec.attempt != attempt && !child.status.state.is_terminal())
             .collect();
-        if !unfinished.is_empty() {
-            let failed_attempt = runtime.attempt.saturating_sub(1);
-            let reason = format!(
-                "the Map state {:?} attempt {} is preparing attempt {} and no longer needs its item frames",
-                activity.spec.state.state_name(),
-                failed_attempt,
-                runtime.attempt
-            );
-            let marked =
-                mark_unfinished_children_for_cleanup(ctx, all_children, runtime.attempt, &reason)
-                    .await?;
-            if marked > 0 {
-                info!(
-                    activity = %activity.meta.key(),
-                    failed_attempt,
-                    attempt = runtime.attempt,
-                    next_attempt_at,
-                    unfinished = unfinished.len(),
-                    marked,
-                    "marked item frames from a failed map attempt for cleanup"
-                );
-            } else {
-                debug!(
-                    activity = %activity.meta.key(),
-                    failed_attempt,
-                    attempt = runtime.attempt,
-                    unfinished = unfinished.len(),
-                    "waiting for marked item frames to settle before retrying a map"
-                );
-            }
-            return Ok(None);
+        let unmarked: Vec<&Fiber> = stale
+            .iter()
+            .copied()
+            .filter(|child| child.spec.stop.is_none())
+            .take(MAX_MAP_RETRY_CHILD_STOPS_PER_LOOK)
+            .collect();
+        if unmarked.is_empty() {
+            return Ok(stale.len());
         }
-        if now < next_attempt_at {
-            debug!(
-                activity = %activity.meta.key(),
-                attempt = runtime.attempt,
-                next_attempt_at,
-                "a map retry is waiting for its backoff"
-            );
-            return Ok(None);
+        let reason = format!(
+            "the Map state {:?} is preparing attempt {attempt} and no longer needs its item frames",
+            activity.spec.state.state_name()
+        );
+        let cause = StopCause::Terminate(Termination::cleanup(reason));
+        let marked = unmarked.len();
+        for child in unmarked {
+            let mut child = child.clone();
+            child.spec.stop = Some(cause.clone());
+            ctx.txn().update_fiber(child).await;
         }
-        runtime.progress = MapActivityProgress {
-            attempt: runtime.attempt,
-            started: 0,
-            succeeded: 0,
-            failed: 0,
-        };
-        runtime.next_attempt_at = None;
         info!(
             activity = %activity.meta.key(),
-            attempt = runtime.attempt,
-            "a map state started its next attempt"
+            attempt,
+            stale = stale.len(),
+            marked,
+            "marked item frames from an earlier map attempt to stop"
         );
-        Ok(Some(runtime))
+        Ok(stale.len())
     }
 
-    /// Apply Map Retry and Catch to a failed attempt; without either, the step completes as a failure.
-    async fn fail_map_attempt(
+    /// Process a failed attempt through Map Retry, then Catch; without either, the step enters
+    /// `Completing` to fail. Scheduling a retry only moves `attempt` forward: the next look's cleanup
+    /// phase stops the frames this attempt left behind before the next attempt may start. Entering
+    /// `Completing` lets that flow stop any item frames still in flight before the step ends.
+    async fn process_failed_attempt(
         &self,
         ctx: &mut ReconcileCtx<'_>,
         mut activity: Activity,
         mut runtime: MapActivityRuntime,
-        failure: MapAttemptFailure<'_>,
+        error: Option<String>,
+        cause: Option<String>,
     ) -> Result<(), ExecutionError> {
-        let MapAttemptFailure {
-            error,
-            cause,
-            children,
-            cleanup_before_end,
-        } = failure;
         if let Some(retrier) = self.matching_retrier(error.as_deref(), &runtime) {
             let (index, retrier, used) = retrier;
             if i64::from(used) < retrier.max_attempts {
@@ -520,17 +522,9 @@ impl MapStateReconciler<'_> {
                 runtime.attempt = next_attempt;
                 runtime.next_attempt_at = Some(next_attempt_at);
                 let max_attempts = retrier.max_attempts;
-                let state_name = activity.spec.state.state_name().to_string();
                 let activity_key = activity.meta.key();
                 activity.status.runtime = Some(ActivityRuntime::Map(runtime));
                 ctx.txn().update_activity(activity).await;
-                let detail = failure_detail(&error, &cause);
-                let reason = format!(
-                    "the Map state {state_name:?} attempt {attempt} failed and is preparing attempt {next_attempt}: {detail}"
-                );
-                let marked =
-                    mark_unfinished_children_for_cleanup(ctx, children, next_attempt, &reason)
-                        .await?;
                 info!(
                     activity = %activity_key,
                     attempt,
@@ -539,7 +533,7 @@ impl MapStateReconciler<'_> {
                     used = used_after,
                     max_attempts,
                     next_attempt_at,
-                    marked,
+                    failure = %failure_detail(&error, &cause),
                     "a map state scheduled a retry"
                 );
                 return Ok(());
@@ -605,18 +599,13 @@ impl MapStateReconciler<'_> {
             failed = runtime.progress.failed,
             "a map attempt failed with no retry or catch left"
         );
-        if cleanup_before_end {
-            activity.enter_completing(
-                Value::Null,
-                Continuation::End(Ending::Fail { error, cause }),
-                None,
-            );
-            ctx.txn().update_activity(activity).await;
-            Ok(())
-        } else {
-            ctx.complete_activity_as_failure(activity, error, cause)
-                .await
-        }
+        activity.enter_completing(
+            Value::Null,
+            Continuation::End(Ending::Fail { error, cause }),
+            None,
+        );
+        ctx.txn().update_activity(activity).await;
+        Ok(())
     }
 
     fn matching_retrier<'a>(
@@ -670,7 +659,9 @@ impl MapStateReconciler<'_> {
         })
     }
 
-    fn unplanned_runtime() -> MapActivityRuntime {
+    /// The runtime an Activity starts with: `attempt` begins at 1 so that the zero-initialized
+    /// `progress.attempt` cannot be mistaken for an attempt already in flight.
+    fn initial_runtime() -> MapActivityRuntime {
         MapActivityRuntime {
             plan: None,
             progress: MapActivityProgress {
@@ -679,38 +670,7 @@ impl MapStateReconciler<'_> {
                 succeeded: 0,
                 failed: 0,
             },
-            attempt: 0,
-            retrier_attempts: Vec::new(),
-            next_attempt_at: None,
-        }
-    }
-
-    /// A running Map from before runtime plans existed has already opened every item frame, so its plan is
-    /// the child inputs ordered by their original indices, with no concurrency limit.
-    fn runtime_from_children(children: &[Fiber]) -> MapActivityRuntime {
-        let mut selected_items = vec![Value::Null; children.len()];
-        for child in children {
-            let Some(index) = child.spec.index else {
-                continue;
-            };
-            let Some(slot) = selected_items.get_mut(index as usize) else {
-                continue;
-            };
-            *slot = child.spec.input.clone().unwrap_or(Value::Null);
-        }
-        MapActivityRuntime {
-            plan: Some(MapActivityPlan {
-                selected_items,
-                max_concurrency: None,
-                tolerated_failures: 0,
-            }),
-            progress: MapActivityProgress {
-                attempt: 0,
-                started: children.len() as u64,
-                succeeded: 0,
-                failed: 0,
-            },
-            attempt: 0,
+            attempt: 1,
             retrier_attempts: Vec::new(),
             next_attempt_at: None,
         }
@@ -835,7 +795,7 @@ impl MapStateReconciler<'_> {
         continuation: Continuation,
         runtime: MapActivityRuntime,
     ) -> Result<(), ExecutionError> {
-        let map = self.state;
+        let map = &self.state;
         let count = outputs.len();
         let result = Value::Array(outputs);
         let output = match ctx.evaluator().evaluate_output_with_result(
@@ -847,16 +807,12 @@ impl MapStateReconciler<'_> {
             Ok(output) => output,
             Err(cause) => {
                 return self
-                    .fail_map_attempt(
+                    .process_failed_attempt(
                         ctx,
                         activity,
                         runtime,
-                        MapAttemptFailure {
-                            error: Some(QUERY_EVALUATION_ERROR.to_string()),
-                            cause: Some(cause),
-                            children: &[],
-                            cleanup_before_end: false,
-                        },
+                        Some(QUERY_EVALUATION_ERROR.to_string()),
+                        Some(cause),
                     )
                     .await;
             }
@@ -870,16 +826,12 @@ impl MapStateReconciler<'_> {
             Ok(assigned) => assigned,
             Err(cause) => {
                 return self
-                    .fail_map_attempt(
+                    .process_failed_attempt(
                         ctx,
                         activity,
                         runtime,
-                        MapAttemptFailure {
-                            error: Some(QUERY_EVALUATION_ERROR.to_string()),
-                            cause: Some(cause),
-                            children: &[],
-                            cleanup_before_end: false,
-                        },
+                        Some(QUERY_EVALUATION_ERROR.to_string()),
+                        Some(cause),
                     )
                     .await;
             }
@@ -952,6 +904,9 @@ impl MapStateReconciler<'_> {
     }
 }
 
+/// The error an item frame's abnormal end is reported under, matching the other states' runtime errors.
+const RUNTIME_ERROR: &str = "States.Runtime";
+
 /// How many old item frames one look asks to stop while preparing a retry.
 const MAX_MAP_RETRY_CHILD_STOPS_PER_LOOK: usize = 100;
 
@@ -1001,31 +956,6 @@ fn failure_detail(error: &Option<String>, cause: &Option<String>) -> String {
         (None, Some(cause)) => cause.clone(),
         (None, None) => "the attempt failed".to_string(),
     }
-}
-
-async fn mark_unfinished_children_for_cleanup(
-    ctx: &mut ReconcileCtx<'_>,
-    children: &[Fiber],
-    before_attempt: u32,
-    reason: &str,
-) -> Result<usize, ExecutionError> {
-    let cause = StopCause::Terminate(Termination::cleanup(reason.to_string()));
-    let unmarked: Vec<&Fiber> = children
-        .iter()
-        .filter(|child| {
-            child.spec.attempt < before_attempt
-                && !child.status.state.is_terminal()
-                && child.spec.stop.is_none()
-        })
-        .take(MAX_MAP_RETRY_CHILD_STOPS_PER_LOOK)
-        .collect();
-    let marked = unmarked.len();
-    for child in unmarked {
-        let mut child = child.clone();
-        child.spec.stop = Some(cause.clone());
-        ctx.txn().update_fiber(child).await;
-    }
-    Ok(marked)
 }
 
 async fn enter_failure_after_cleanup(

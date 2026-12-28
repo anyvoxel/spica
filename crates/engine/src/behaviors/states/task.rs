@@ -20,8 +20,8 @@ const TIMEOUT_ERROR: &str = "States.Timeout";
 /// The error ASL reports when a runtime value or deadline leaves the supported range.
 const RUNTIME_ERROR: &str = "States.Runtime";
 /// Runs a Task state: creates the Job a worker claims, waits for its outcome, and records the step's end.
-pub(crate) struct TaskStateReconciler<'a> {
-    pub(super) state: &'a CompiledTaskState,
+pub(crate) struct TaskStateReconciler {
+    pub(super) state: CompiledTaskState,
 }
 
 enum DeadlineError {
@@ -39,13 +39,13 @@ impl DeadlineError {
 }
 
 #[async_trait]
-impl StateReconciler for TaskStateReconciler<'_> {
+impl StateReconciler for TaskStateReconciler {
     async fn reconcile(
         &self,
         ctx: &mut ReconcileCtx<'_>,
         activity: Activity,
     ) -> Result<(), ExecutionError> {
-        let task = self.state;
+        let task = &self.state;
         let continuation = to_continuation(&task.transition);
         // A step under a stop settled before reaching here, and running the state would overwrite that.
         if activity.status.state != ActivityState::Running {
@@ -162,7 +162,7 @@ impl StateReconciler for TaskStateReconciler<'_> {
     }
 }
 
-impl TaskStateReconciler<'_> {
+impl TaskStateReconciler {
     /// Freeze the state's request into a Job and let a worker find it. The step records its timeout beside
     /// the job, so a job a worker never claims still ends the step.
     async fn start_job(
@@ -170,7 +170,7 @@ impl TaskStateReconciler<'_> {
         ctx: &mut ReconcileCtx<'_>,
         mut activity: Activity,
     ) -> Result<(), ExecutionError> {
-        let task = self.state;
+        let task = &self.state;
         let arguments = match &task.arguments {
             Some(arguments) => match ctx.evaluator().evaluate_field(
                 &activity,
@@ -338,7 +338,7 @@ impl TaskStateReconciler<'_> {
         result: &Value,
         continuation: Continuation,
     ) -> Result<(), ExecutionError> {
-        let task = self.state;
+        let task = &self.state;
         let description = format!("the Output of {:?}", activity.spec.state.state_name());
         let output = match ctx.evaluator().evaluate_output_with_result(
             &activity,

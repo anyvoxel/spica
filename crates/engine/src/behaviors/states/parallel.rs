@@ -20,18 +20,18 @@ use super::{StateReconciler, to_continuation};
 /// Like a Map step, the step owns the work instead of doing it: a branch frame is an object of its own, so
 /// its progress, stop and deletion follow the same rules as a run's, and the step is woken by its
 /// children's changes to aggregate them.
-pub(crate) struct ParallelStateReconciler<'a> {
-    pub(super) state: &'a CompiledParallelState,
+pub(crate) struct ParallelStateReconciler {
+    pub(super) state: CompiledParallelState,
 }
 
 #[async_trait]
-impl StateReconciler for ParallelStateReconciler<'_> {
+impl StateReconciler for ParallelStateReconciler {
     async fn reconcile(
         &self,
         ctx: &mut ReconcileCtx<'_>,
         mut activity: Activity,
     ) -> Result<(), ExecutionError> {
-        let parallel = self.state;
+        let parallel = &self.state;
         if activity.status.state != ActivityState::Running {
             return Ok(());
         }
@@ -268,7 +268,7 @@ impl StateReconciler for ParallelStateReconciler<'_> {
     }
 }
 
-impl ParallelStateReconciler<'_> {
+impl ParallelStateReconciler {
     /// End the state as its branch's failure, and stop the branches still running.
     async fn complete_activity_as_failure_and_stop_siblings(
         ctx: &mut ReconcileCtx<'_>,
@@ -299,7 +299,7 @@ impl ParallelStateReconciler<'_> {
         ctx: &mut ReconcileCtx<'_>,
         activity: Activity,
     ) -> Result<(), ExecutionError> {
-        let parallel = self.state;
+        let parallel = &self.state;
         let input = match &parallel.arguments {
             Some(value) => match ctx.evaluator().evaluate_field(
                 &activity,
