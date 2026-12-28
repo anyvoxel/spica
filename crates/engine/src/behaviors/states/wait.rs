@@ -16,8 +16,8 @@ use super::{StateReconciler, evaluated_seconds, to_continuation};
 const RUNTIME_ERROR: &str = "States.Runtime";
 
 /// Runs a Wait state: records the instant its step can continue, and completes it once the clock reaches it.
-pub(crate) struct WaitStateReconciler<'a> {
-    pub(super) state: &'a CompiledWaitState,
+pub(crate) struct WaitStateReconciler {
+    pub(super) state: CompiledWaitState,
 }
 
 enum WaitUntilError {
@@ -35,13 +35,13 @@ impl WaitUntilError {
 }
 
 #[async_trait]
-impl StateReconciler for WaitStateReconciler<'_> {
+impl StateReconciler for WaitStateReconciler {
     async fn reconcile(
         &self,
         ctx: &mut ReconcileCtx<'_>,
         mut activity: Activity,
     ) -> Result<(), ExecutionError> {
-        let wait = self.state;
+        let wait = &self.state;
         let continuation = to_continuation(&wait.transition);
         if activity.status.state != ActivityState::Running {
             return Ok(());
@@ -116,7 +116,7 @@ impl StateReconciler for WaitStateReconciler<'_> {
     }
 }
 
-impl WaitStateReconciler<'_> {
+impl WaitStateReconciler {
     fn resolve_wait_until(
         &self,
         evaluator: &Evaluator,

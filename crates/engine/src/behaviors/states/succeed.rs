@@ -10,18 +10,18 @@ use crate::runtime::ReconcileCtx;
 use super::StateReconciler;
 
 /// Runs a Succeed state to its end: evaluates its output and ends the path successfully.
-pub(crate) struct SucceedStateReconciler<'a> {
-    pub(super) state: &'a CompiledSucceedState,
+pub(crate) struct SucceedStateReconciler {
+    pub(super) state: CompiledSucceedState,
 }
 
 #[async_trait]
-impl StateReconciler for SucceedStateReconciler<'_> {
+impl StateReconciler for SucceedStateReconciler {
     async fn reconcile(
         &self,
         ctx: &mut ReconcileCtx<'_>,
         mut activity: Activity,
     ) -> Result<(), ExecutionError> {
-        let succeed = self.state;
+        let succeed = &self.state;
         let output = match ctx.evaluator().evaluate_output(
             &activity,
             &succeed.output,

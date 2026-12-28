@@ -11,18 +11,18 @@ use crate::runtime::ReconcileCtx;
 use super::StateReconciler;
 
 /// Runs a Choice state: selects the first rule whose condition holds and records where the run goes.
-pub(crate) struct ChoiceStateReconciler<'a> {
-    pub(super) state: &'a CompiledChoiceState,
+pub(crate) struct ChoiceStateReconciler {
+    pub(super) state: CompiledChoiceState,
 }
 
 #[async_trait]
-impl StateReconciler for ChoiceStateReconciler<'_> {
+impl StateReconciler for ChoiceStateReconciler {
     async fn reconcile(
         &self,
         ctx: &mut ReconcileCtx<'_>,
         mut activity: Activity,
     ) -> Result<(), ExecutionError> {
-        let choice = self.state;
+        let choice = &self.state;
         let mut selected = None;
         for (index, rule) in choice.choices.iter().enumerate() {
             let matched = match &rule.condition {

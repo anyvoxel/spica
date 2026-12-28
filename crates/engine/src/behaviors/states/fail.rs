@@ -11,18 +11,18 @@ use crate::runtime::ReconcileCtx;
 use super::StateReconciler;
 
 /// Runs a Fail state: evaluates the `Error` and `Cause` it declares and ends the step as a failure.
-pub(crate) struct FailStateReconciler<'a> {
-    pub(super) state: &'a CompiledFailState,
+pub(crate) struct FailStateReconciler {
+    pub(super) state: CompiledFailState,
 }
 
 #[async_trait]
-impl StateReconciler for FailStateReconciler<'_> {
+impl StateReconciler for FailStateReconciler {
     async fn reconcile(
         &self,
         ctx: &mut ReconcileCtx<'_>,
         activity: Activity,
     ) -> Result<(), ExecutionError> {
-        let fail = self.state;
+        let fail = &self.state;
         // The declared error and cause are what the caller reads, so an expression that cannot be evaluated
         // or does not yield a string is itself the failure — ASL reports both as an evaluation error.
         let evaluated = {

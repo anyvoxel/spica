@@ -10,18 +10,18 @@ use crate::runtime::ReconcileCtx;
 use super::{StateReconciler, to_continuation};
 
 /// Runs a Pass state to its end: evaluates its output and assignments, and records where the run goes next.
-pub(crate) struct PassStateReconciler<'a> {
-    pub(super) state: &'a CompiledPassState,
+pub(crate) struct PassStateReconciler {
+    pub(super) state: CompiledPassState,
 }
 
 #[async_trait]
-impl StateReconciler for PassStateReconciler<'_> {
+impl StateReconciler for PassStateReconciler {
     async fn reconcile(
         &self,
         ctx: &mut ReconcileCtx<'_>,
         mut activity: Activity,
     ) -> Result<(), ExecutionError> {
-        let pass = self.state;
+        let pass = &self.state;
         let continuation = to_continuation(&pass.transition);
         // ASL evaluates Output and Assign in parallel against what the state entered with, so neither
         // reads something the other produced, and an Assign cannot see a variable a sibling assigns.
