@@ -226,6 +226,7 @@ pub(crate) fn generated_job(sequence: u64) -> Job {
             execution,
             stop: None,
             attempt: 1,
+            heartbeat_seconds: None,
         },
         status: JobStatus {
             attempt: 1,

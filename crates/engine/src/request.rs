@@ -65,13 +65,20 @@ pub enum Request {
     /// reconciled again. The timer is the only sender, so there is no caller to answer.
     InternalWakeActivity { activity: ObjectKey },
 
-    /// Ask for the Job at `job` to be claimed by `worker` for `lease_seconds`. The answer is the row carrying
-    /// the claim: a claim only names a holder and a deadline, and settling the job afterwards is what says it
-    /// ran-only-once. A job already held under a live lease, or already settled, is refused.
+    /// Ask for the Job at `job` to be claimed by `worker`. The answer is the row carrying the claim: a
+    /// claim only names a holder and its hold, and settling the job afterwards is what says it ran-only-once.
+    /// A job already held under a live claim, or already settled, is refused.
     ClaimJob {
         job: ObjectKey,
         worker: String,
-        lease_seconds: i64,
+        reply: Reply<Job>,
+    },
+
+    /// Renew the hold `worker` has on the Job at `job`, resetting its lease to the job's heartbeat window.
+    /// Only the current holder before its lease ends may renew; the same fence as a settlement applies.
+    RenewJobClaim {
+        job: ObjectKey,
+        worker: String,
         reply: Reply<Job>,
     },
 
@@ -111,6 +118,7 @@ impl Request {
             Self::DeleteExecution { reply, .. } => reply.reject(error),
             Self::CancelExecution { reply, .. } => reply.reject(error),
             Self::ClaimJob { reply, .. } => reply.reject(error),
+            Self::RenewJobClaim { reply, .. } => reply.reject(error),
             Self::CompleteJob { reply, .. } => reply.reject(error),
             Self::FailJob { reply, .. } => reply.reject(error),
             Self::InternalWakeActivity { .. } | Self::InternalWakeJob { .. } => {}

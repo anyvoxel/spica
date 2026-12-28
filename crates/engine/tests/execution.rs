@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde_json::json;
 use spica_engine::{
     ActivityState, ChangeKind, Completion, Continuation, Ending, EngineBuilder, ExecutionError,
-    ExecutionState, JobState, LogStream, Object, ObjectUid,
+    ExecutionState, JobClaim, JobState, LogStream, Object, ObjectUid,
 };
 use spica_protocol::{ActivityRuntime, TerminationCode};
 
@@ -36,6 +36,31 @@ const TASK_RETRY: &str = r#"{"StartAt":"Init","States":{"Init":{
     "Type":"Task",
     "Resource":"take-orders",
     "Retry":[{"ErrorEquals":["States.ALL"],"IntervalSeconds":1,"MaxAttempts":1}],
+    "End":true
+}}}"#;
+
+/// A Task whose claim is held only for one second without a renewal.
+const TASK_HEARTBEAT: &str = r#"{"StartAt":"Init","States":{"Init":{
+    "Type":"Task",
+    "Resource":"take-orders",
+    "HeartbeatSeconds":1,
+    "End":true
+}}}"#;
+
+/// A Task whose claim is held for two seconds, long enough to renew across a full window without
+/// depending on where in the second the claim landed.
+const TASK_LONG_HEARTBEAT: &str = r#"{"StartAt":"Init","States":{"Init":{
+    "Type":"Task",
+    "Resource":"take-orders",
+    "HeartbeatSeconds":2,
+    "End":true
+}}}"#;
+
+/// A Task whose attempt fails after one second even when a worker holds it.
+const TASK_TIMEOUT: &str = r#"{"StartAt":"Init","States":{"Init":{
+    "Type":"Task",
+    "Resource":"take-orders",
+    "TimeoutSeconds":1,
     "End":true
 }}}"#;
 
@@ -852,7 +877,7 @@ async fn a_task_state_runs_through_a_job() {
     );
 
     let claimed = engine
-        .claim_job(job.meta.key(), "workers-a", 30)
+        .claim_job(job.meta.key(), "workers-a")
         .await
         .expect("the job is claimed");
     assert!(
@@ -901,7 +926,7 @@ async fn a_task_retry_reuses_the_same_job_and_fences_the_old_worker() {
     let name = first.meta.name.clone();
     let uid = first.meta.uid;
     let claimed = engine
-        .claim_job(key.clone(), "workers-a", 30)
+        .claim_job(key.clone(), "workers-a")
         .await
         .expect("the first attempt is claimed");
     engine
@@ -926,7 +951,7 @@ async fn a_task_retry_reuses_the_same_job_and_fences_the_old_worker() {
     assert_eq!(retried.meta.owner, first.meta.owner);
 
     let reclaimed = engine
-        .claim_job(key.clone(), "workers-b", 30)
+        .claim_job(key.clone(), "workers-b")
         .await
         .expect("the second attempt is claimed");
     assert!(
@@ -951,6 +976,183 @@ async fn a_task_retry_reuses_the_same_job_and_fences_the_old_worker() {
             output: json!({"total": 4})
         }),
     );
+}
+
+/// Renewing a heartbeat claim resets its lease, so a worker that keeps renewing holds the job past the
+/// heartbeat window and another worker cannot take it.
+#[tokio::test]
+async fn a_renewed_heartbeat_claim_keeps_the_worker_holding_the_job() {
+    let (engine, _, _dirs) = engine().await;
+    engine
+        .create_flow("orders", TASK_LONG_HEARTBEAT)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+    engine
+        .create_execution("run-1", "orders", None, Some(json!({"order": "a"})))
+        .await
+        .expect("the request is accepted");
+
+    let job = job_until(&engine, "run-1", |job| {
+        job.status.state == JobState::Pending
+    })
+    .await;
+    assert_eq!(
+        job.spec.heartbeat_seconds,
+        Some(2),
+        "the Task heartbeat becomes the job's lease window"
+    );
+    let key = job.meta.key();
+    let claimed = engine
+        .claim_job(key.clone(), "workers-a")
+        .await
+        .expect("the job is claimed");
+    let JobState::Running {
+        claim: JobClaim { lease_until, .. },
+    } = &claimed.status.state
+    else {
+        panic!("the claim runs the job");
+    };
+    let mut previous = lease_until.expect("a heartbeat claim carries a lease");
+
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let renewed = engine
+            .renew_job_claim(key.clone(), "workers-a")
+            .await
+            .expect("the renewal is accepted");
+        let JobState::Running {
+            claim: JobClaim {
+                worker,
+                lease_until,
+            },
+        } = &renewed.status.state
+        else {
+            panic!("the renewal keeps the job running");
+        };
+        assert_eq!(worker, "workers-a");
+        let lease_until = lease_until.expect("a heartbeat claim carries a lease");
+        assert!(
+            lease_until >= previous,
+            "the renewal resets the lease forward"
+        );
+        previous = lease_until;
+        assert!(
+            engine.claim_job(key.clone(), "workers-b").await.is_err(),
+            "the renewed lease still fences other workers"
+        );
+    }
+
+    engine
+        .complete_job(key, "workers-a", json!({"total": 3}))
+        .await
+        .expect("the completion is accepted");
+    let completed = execution_until(&engine, "run-1", |execution| {
+        matches!(execution.status.state, ExecutionState::Completed(_))
+    })
+    .await;
+    assert_eq!(
+        completed.status.state,
+        ExecutionState::Completed(Completion::Succeeded {
+            output: json!({"total": 3})
+        })
+    );
+}
+
+/// A claim the worker stops renewing is released to the pool: another worker claims the same attempt and
+/// the earlier worker's settlement is refused.
+#[tokio::test]
+async fn an_unrenewed_heartbeat_lease_releases_the_job_to_another_worker() {
+    let (engine, _, _dirs) = engine().await;
+    engine
+        .create_flow("orders", TASK_HEARTBEAT)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+    engine
+        .create_execution("run-1", "orders", None, Some(json!({"order": "a"})))
+        .await
+        .expect("the request is accepted");
+
+    let job = job_until(&engine, "run-1", |job| {
+        job.status.state == JobState::Pending
+    })
+    .await;
+    let key = job.meta.key();
+    engine
+        .claim_job(key.clone(), "workers-a")
+        .await
+        .expect("the first worker claims the job");
+
+    let released = job_until(&engine, "run-1", |job| {
+        job.meta.key() == key && job.status.state == JobState::Pending
+    })
+    .await;
+    assert_eq!(released.spec.attempt, 1);
+    assert_eq!(released.status.attempt, 1, "the release keeps the attempt");
+
+    let reclaimed = engine
+        .claim_job(key.clone(), "workers-b")
+        .await
+        .expect("the second worker claims the released job");
+    assert_eq!(reclaimed.spec.attempt, 1);
+    assert_eq!(reclaimed.status.attempt, 1);
+    assert!(
+        engine
+            .complete_job(key.clone(), "workers-a", json!({"total": 1}))
+            .await
+            .is_err(),
+        "the earlier worker cannot settle after losing its lease"
+    );
+    engine
+        .complete_job(key, "workers-b", json!({"total": 4}))
+        .await
+        .expect("the second worker completes the job");
+
+    let completed = execution_until(&engine, "run-1", |execution| {
+        matches!(execution.status.state, ExecutionState::Completed(_))
+    })
+    .await;
+    assert_eq!(
+        completed.status.state,
+        ExecutionState::Completed(Completion::Succeeded {
+            output: json!({"total": 4})
+        })
+    );
+}
+
+/// TimeoutSeconds still ends the attempt as `States.Timeout` while a worker holds the job; the heartbeat
+/// lease changes who may settle a claim, not when work fails.
+#[tokio::test]
+async fn a_task_timeout_fails_the_attempt_even_while_a_worker_holds_the_job() {
+    let (engine, _, _dirs) = engine().await;
+    engine
+        .create_flow("orders", TASK_TIMEOUT)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+    engine
+        .create_execution("run-1", "orders", None, Some(json!({"order": "a"})))
+        .await
+        .expect("the request is accepted");
+
+    let job = job_until(&engine, "run-1", |job| {
+        job.status.state == JobState::Pending
+    })
+    .await;
+    engine
+        .claim_job(job.meta.key(), "workers-a")
+        .await
+        .expect("the job is claimed");
+
+    let failed = execution_until(&engine, "run-1", |execution| {
+        execution.status.state.is_terminal()
+    })
+    .await;
+    let ExecutionState::Completed(Completion::Failed { error, .. }) = &failed.status.state else {
+        panic!("the run failed: {:?}", failed.status.state);
+    };
+    assert_eq!(error.as_deref(), Some("States.Timeout"));
 }
 
 /// A Wait suspends its Activity until the deadline, then continues to the next state with its evaluated

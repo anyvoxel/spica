@@ -57,6 +57,7 @@ impl TaskDispatcher for ActivityTaskDispatcher {
             | Request::DeleteExecution { .. }
             | Request::CancelExecution { .. }
             | Request::ClaimJob { .. }
+            | Request::RenewJobClaim { .. }
             | Request::CompleteJob { .. }
             | Request::FailJob { .. }
             | Request::InternalWakeJob { .. } => false,
@@ -548,6 +549,7 @@ mod tests {
                 execution: activity.spec.execution.clone(),
                 stop: None,
                 attempt: 1,
+                heartbeat_seconds: None,
             },
             status: JobStatus { attempt: 1, state },
         }
@@ -5509,6 +5511,13 @@ mod tests {
             2,
             "the job and the step's deadline, one batch"
         );
+        let Object::Job(job) = &events[0].object else {
+            panic!("the first entry carries the Job");
+        };
+        assert_eq!(
+            job.spec.heartbeat_seconds, None,
+            "without HeartbeatSeconds the claim has no lease"
+        );
         assert_eq!(events[1].kind, ChangeKind::Modified);
         let Object::Activity(activity) = &events[1].object else {
             panic!("the entry carries the Activity");
@@ -5584,6 +5593,113 @@ mod tests {
             cause.contains("TimeoutSeconds") && cause.contains("beyond the supported range"),
             "the cause names the field and the range: {cause}"
         );
+    }
+
+    /// A Task's HeartbeatSeconds travels to its Job as the claim's lease, while TimeoutSeconds stays the
+    /// step's own deadline.
+    #[tokio::test]
+    async fn a_task_with_a_heartbeat_records_its_lease_on_the_job() {
+        let definition = r#"{"StartAt":"Work","States":{"Work":{"Type":"Task",
+            "Resource":"take-orders",
+            "TimeoutSeconds":30,
+            "HeartbeatSeconds":10,
+            "End":true}}}"#;
+        let version = version("orders", definition);
+        let (run, frame, activity) = started(&version, json!({}), "Work");
+        let (deps, _clock) = seeded_at(&version, &run, &frame, &activity, 100).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 2, "the job and the step, one batch");
+        let Object::Job(job) = &events[0].object else {
+            panic!("the first entry carries the Job");
+        };
+        assert_eq!(job.spec.heartbeat_seconds, Some(10));
+        let Object::Activity(activity) = &events[1].object else {
+            panic!("the second entry carries the Activity");
+        };
+        assert_eq!(
+            activity.status.runtime,
+            Some(ActivityRuntime::Task(TaskActivityRuntime {
+                deadline: Some(130),
+                attempt: 1,
+                retrier_attempts: Vec::new(),
+                next_attempt_at: None,
+            }))
+        );
+    }
+
+    /// A HeartbeatSeconds expression that yields something other than a positive integer in range ends the
+    /// step as ASL's query evaluation error.
+    #[tokio::test]
+    async fn a_task_heartbeat_expression_that_is_not_a_positive_integer_fails_the_step() {
+        let definition = r#"{"StartAt":"Work","States":{"Work":{"Type":"Task",
+            "Resource":"take-orders",
+            "TimeoutSeconds":30,
+            "HeartbeatSeconds":"{% $states.input.heartbeat %}",
+            "End":true}}}"#;
+        for heartbeat in [
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!("5"),
+            json!(100_000_000),
+        ] {
+            let version = version("orders", definition);
+            let (run, frame, activity) = started(&version, json!({"heartbeat": heartbeat}), "Work");
+            let (deps, _clock) = seeded_at(&version, &run, &frame, &activity, 100).await;
+
+            let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+            let events = batch.events();
+            assert_eq!(events.len(), 1, "the step fails without creating a job");
+            let Object::Activity(activity) = &events[0].object else {
+                panic!("the entry carries the Activity");
+            };
+            let (error, cause) = failing_completing(activity);
+            assert_eq!(
+                error.as_deref(),
+                Some("States.QueryEvaluationError"),
+                "{heartbeat}"
+            );
+            let cause = cause.as_deref().expect("the failure explains itself");
+            assert!(
+                cause.contains("HeartbeatSeconds"),
+                "the cause names the field: {cause}"
+            );
+        }
+    }
+
+    /// A HeartbeatSeconds expression that is not shorter than TimeoutSeconds ends the step as a runtime
+    /// error: the lease could outlast the deadline that is meant to end the work.
+    #[tokio::test]
+    async fn a_task_heartbeat_not_shorter_than_its_timeout_fails_the_step() {
+        let definition = r#"{"StartAt":"Work","States":{"Work":{"Type":"Task",
+            "Resource":"take-orders",
+            "TimeoutSeconds":30,
+            "HeartbeatSeconds":"{% $states.input.heartbeat %}",
+            "End":true}}}"#;
+        for heartbeat in [json!(30), json!(60)] {
+            let version = version("orders", definition);
+            let (run, frame, activity) = started(&version, json!({"heartbeat": heartbeat}), "Work");
+            let (deps, _clock) = seeded_at(&version, &run, &frame, &activity, 100).await;
+
+            let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+            let events = batch.events();
+            assert_eq!(events.len(), 1, "the step fails without creating a job");
+            let Object::Activity(activity) = &events[0].object else {
+                panic!("the entry carries the Activity");
+            };
+            let (error, cause) = failing_completing(activity);
+            assert_eq!(error.as_deref(), Some("States.Runtime"), "{heartbeat}");
+            let cause = cause.as_deref().expect("the failure explains itself");
+            assert!(
+                cause.contains("HeartbeatSeconds") && cause.contains("TimeoutSeconds"),
+                "the cause names both limits: {cause}"
+            );
+        }
     }
 
     /// A Task whose job is still with a worker writes nothing and hands its deadline to the timer.
@@ -6086,6 +6202,7 @@ mod tests {
         let definition = r#"{"StartAt":"Work","States":{"Work":{"Type":"Task",
             "Resource":"take-orders",
             "TimeoutSeconds":30,
+            "HeartbeatSeconds":10,
             "Retry":[{
                 "ErrorEquals":["States.Timeout"],
                 "IntervalSeconds":5,
@@ -6106,7 +6223,7 @@ mod tests {
             JobState::Running {
                 claim: JobClaim {
                     worker: "workers-a".to_string(),
-                    lease_until: 200,
+                    lease_until: Some(200),
                 },
             },
         );
@@ -6168,6 +6285,11 @@ mod tests {
         assert_eq!(rearmed.meta.key(), running_job.meta.key());
         assert_eq!(rearmed.spec.attempt, 2);
         assert_eq!(rearmed.spec.stop, None);
+        assert_eq!(
+            rearmed.spec.heartbeat_seconds,
+            Some(10),
+            "the heartbeat is evaluated again for the new attempt"
+        );
         assert_eq!(rearmed.status.attempt, 1);
         let Object::Activity(ready) = &events[1].object else {
             panic!("the second entry carries the Activity");

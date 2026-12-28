@@ -305,7 +305,8 @@ impl Engine {
         self.storage.get_job(job).await
     }
 
-    /// Claim up to `max_jobs` waiting Jobs of `resource` for `worker`, each until `lease_seconds` from now.
+    /// Claim up to `max_jobs` waiting Jobs of `resource` for `worker`. A job whose Task declares
+    /// `HeartbeatSeconds` is held only until that many seconds pass without a renewal.
     ///
     /// Polling is a convenience over [`claim_job`](Engine::claim_job): it reads the projection for
     /// candidates, but the claim itself still goes through each Job's own key. Two workers polling at once
@@ -322,7 +323,6 @@ impl Engine {
         worker: &str,
         resource: &str,
         max_jobs: usize,
-        lease_seconds: i64,
     ) -> Result<Vec<Job>, ExecutionError> {
         let candidates = self
             .storage
@@ -335,7 +335,7 @@ impl Engine {
             .collect::<Vec<_>>();
         let mut claimed = Vec::new();
         for job in candidates {
-            match self.claim_job(job, worker, lease_seconds).await {
+            match self.claim_job(job, worker).await {
                 Ok(row) => claimed.push(row),
                 // Taken by another worker after the read, or stopped by its step: not this poll's to force.
                 Err(ExecutionError::InvalidRequest(_) | ExecutionError::NotFound(_)) => {}
@@ -345,21 +345,34 @@ impl Engine {
         Ok(claimed)
     }
 
-    /// Claim one Job for `worker` until `lease_seconds` from now. The claim is the fence: only this worker,
-    /// before the lease ends, may complete or fail the job. Returns the row as claimed — its
-    /// `spec.arguments` is the payload the worker runs.
-    pub async fn claim_job(
-        &self,
-        job: ObjectKey,
-        worker: &str,
-        lease_seconds: i64,
-    ) -> Result<Job, ExecutionError> {
+    /// Claim one Job for `worker`. The claim is the fence: only this worker, before its hold ends, may
+    /// complete, fail, or renew the job. Returns the row as claimed — its `spec.arguments` is the payload
+    /// the worker runs.
+    pub async fn claim_job(&self, job: ObjectKey, worker: &str) -> Result<Job, ExecutionError> {
         let (reply, answer) = Reply::channel();
         self.request_sender
             .send(Request::ClaimJob {
                 job,
                 worker: worker.to_string(),
-                lease_seconds,
+                reply,
+            })
+            .map_err(|_| ExecutionError::Stopped)?;
+        answer.await.map_err(|_| ExecutionError::Stopped)?
+    }
+
+    /// Renew `worker`'s hold on the claimed Job at `job`, resetting its lease to the job's heartbeat window.
+    /// The same claim fence as [`complete_job`](Engine::complete_job) applies; a job whose Task declares no
+    /// heartbeat is refused.
+    pub async fn renew_job_claim(
+        &self,
+        job: ObjectKey,
+        worker: &str,
+    ) -> Result<Job, ExecutionError> {
+        let (reply, answer) = Reply::channel();
+        self.request_sender
+            .send(Request::RenewJobClaim {
+                job,
+                worker: worker.to_string(),
                 reply,
             })
             .map_err(|_| ExecutionError::Stopped)?;

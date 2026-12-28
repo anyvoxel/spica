@@ -44,6 +44,10 @@ pub struct JobSpec {
     pub stop: Option<StopCause>,
     /// The attempt the owning Task currently wants this job to run.
     pub attempt: u32,
+    /// How long a worker may hold the job before it must renew the claim, from the Task's
+    /// `HeartbeatSeconds`. `None` holds the job until it settles or is stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_seconds: Option<i64>,
 }
 
 /// Where the job has got to.
@@ -61,8 +65,8 @@ pub struct JobStatus {
 pub enum JobState {
     /// Created and waiting for a worker to claim it.
     Pending,
-    /// Claimed by a worker, which may settle it until the lease runs out. The claim is the fence: only
-    /// the worker holding it, before its lease ends, can report an outcome.
+    /// Claimed by a worker, which may settle it while its hold lasts. The claim is the fence: only
+    /// the worker holding it, before its hold ends, can report an outcome.
     Running { claim: JobClaim },
     /// The worker handed back `output`.
     Completed { output: Value },
@@ -79,15 +83,18 @@ pub enum JobState {
 
 /// One worker's hold on a job.
 ///
-/// The holder and the lease's end are the whole fence: a settlement is accepted only while the job is
-/// `Running` under the same worker and before `lease_until`. An expired claim is released rather than
-/// settled, so a worker that stopped reporting does not leave the work claimed forever.
+/// The holder and when the hold ends are the whole fence: a settlement is accepted only while the job is
+/// `Running` under the same worker and before `lease_until`, when one is set. An expired claim is released
+/// rather than settled, so a worker that stopped renewing does not leave the work claimed forever; a claim
+/// without a lease never expires and is held until the job settles or is stopped.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobClaim {
     /// The worker that claimed the job — a pool label, not an engine identity.
     pub worker: String,
-    /// The Unix second the hold ends. The job becomes claimable again once it passes unsettled.
-    pub lease_until: i64,
+    /// The Unix second the hold ends. The job becomes claimable again once it passes unsettled; `None`
+    /// when the job's Task declares no heartbeat, so the hold lasts until the job leaves Running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_until: Option<i64>,
 }
 
 impl JobState {
@@ -113,6 +120,17 @@ impl Job {
     /// same row.
     pub fn enter_pending(&mut self) {
         self.enter(JobState::Pending);
+    }
+
+    /// Reset the running claim's lease; `false` when the job is not running.
+    pub fn renew_claim(&mut self, lease_until: Option<i64>) -> bool {
+        match &mut self.status.state {
+            JobState::Running { claim } => {
+                claim.lease_until = lease_until;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// The worker handed `output` back.
@@ -176,6 +194,7 @@ mod tests {
                 execution: ObjectRef::<ExecutionKind>::new(execution, ObjectUid::from(8u128)),
                 stop: None,
                 attempt: 1,
+                heartbeat_seconds: None,
             },
             status: JobStatus {
                 attempt: 1,
@@ -192,7 +211,7 @@ mod tests {
             state: JobState::Running {
                 claim: JobClaim {
                     worker: "workers-a".to_string(),
-                    lease_until: 160,
+                    lease_until: Some(160),
                 },
             },
         };
@@ -250,7 +269,7 @@ mod tests {
         let running = JobState::Running {
             claim: JobClaim {
                 worker: "workers-a".to_string(),
-                lease_until: 160,
+                lease_until: Some(160),
             },
         };
         let completed = JobState::Completed {
@@ -283,7 +302,7 @@ mod tests {
 
         job.enter_running(JobClaim {
             worker: "workers-a".to_string(),
-            lease_until: 120,
+            lease_until: Some(120),
         });
         assert_eq!(job.meta.key(), key, "a transition moves no address");
 
