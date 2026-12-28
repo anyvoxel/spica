@@ -51,6 +51,7 @@ impl TaskDispatcher for FlowTaskDispatcher {
             | Request::CancelExecution { .. }
             | Request::InternalWakeActivity { .. }
             | Request::ClaimJob { .. }
+            | Request::RenewJobClaim { .. }
             | Request::CompleteJob { .. }
             | Request::FailJob { .. }
             | Request::InternalWakeJob { .. } => false,

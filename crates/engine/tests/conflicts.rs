@@ -131,7 +131,7 @@ impl Workers {
                 tokio::spawn(async move {
                     while !stop.load(Ordering::Relaxed) {
                         let claimed = engine
-                            .poll_jobs(&worker, resource, JOB_BATCH, 30)
+                            .poll_jobs(&worker, resource, JOB_BATCH)
                             .await
                             .expect("polling jobs succeeds");
                         if !claimed.is_empty() {

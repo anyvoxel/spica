@@ -393,17 +393,8 @@ impl Compiler {
         states: &HashMap<String, State>,
     ) -> Result<CompiledTaskState, CompileError> {
         let timeout_seconds = compile_task_timeout(&task.timeout_seconds, name, path)?;
-        let heartbeat_seconds = task
-            .heartbeat_seconds
-            .as_ref()
-            .map(|heartbeat| match heartbeat {
-                TaskHeartbeatSeconds::Int(seconds) => {
-                    CompiledTaskHeartbeatSeconds::Literal(*seconds)
-                }
-                TaskHeartbeatSeconds::Expr(expression) => {
-                    CompiledTaskHeartbeatSeconds::Expr(expression.clone())
-                }
-            });
+        let heartbeat_seconds =
+            compile_task_heartbeat(&task.heartbeat_seconds, &task.timeout_seconds, name, path)?;
         Ok(CompiledTaskState {
             output: task.output.clone(),
             assign: task.assign.clone(),
@@ -638,6 +629,43 @@ fn compile_task_timeout(
         }
         IntOrExpr::Expr(expression) => {
             Ok(Some(CompiledTaskTimeoutSeconds::Expr(expression.clone())))
+        }
+    }
+}
+
+fn compile_task_heartbeat(
+    heartbeat: &Option<TaskHeartbeatSeconds>,
+    timeout: &Option<TaskTimeoutSeconds>,
+    name: &str,
+    path: &StatePath,
+) -> Result<Option<CompiledTaskHeartbeatSeconds>, CompileError> {
+    let Some(heartbeat) = heartbeat else {
+        return Ok(None);
+    };
+    match heartbeat {
+        IntOrExpr::Int(seconds) => {
+            if !(1..=MAX_TASK_SECONDS).contains(seconds) {
+                return Err(CompileError::new(
+                    path.clone(),
+                    format!(
+                        "the HeartbeatSeconds of {name:?} is {seconds}, which is not a positive integer no greater than {MAX_TASK_SECONDS}"
+                    ),
+                ));
+            }
+            if let Some(TaskTimeoutSeconds::Int(timeout)) = timeout
+                && seconds >= timeout
+            {
+                return Err(CompileError::new(
+                    path.clone(),
+                    format!(
+                        "the HeartbeatSeconds of {name:?} is {seconds}, which is not less than its TimeoutSeconds {timeout}"
+                    ),
+                ));
+            }
+            Ok(Some(CompiledTaskHeartbeatSeconds::Literal(*seconds)))
+        }
+        IntOrExpr::Expr(expression) => {
+            Ok(Some(CompiledTaskHeartbeatSeconds::Expr(expression.clone())))
         }
     }
 }
@@ -1040,6 +1068,63 @@ mod tests {
                 .contains("not a positive integer no greater than 99999999"),
             "{timeout}"
         );
+
+        let heartbeat = compile(
+            r#"{"StartAt": "T", "States": {"T": {"Type": "Task", "Resource": "r", "HeartbeatSeconds": 0, "End": true}}}"#,
+        )
+        .expect_err("a non-positive task heartbeat is refused");
+        assert!(
+            heartbeat
+                .message()
+                .contains("not a positive integer no greater than 99999999"),
+            "{heartbeat}"
+        );
+
+        let heartbeat = compile(
+            r#"{"StartAt": "T", "States": {"T": {"Type": "Task", "Resource": "r", "TimeoutSeconds": 10, "HeartbeatSeconds": 10, "End": true}}}"#,
+        )
+        .expect_err("a heartbeat not shorter than the timeout is refused");
+        assert!(
+            heartbeat
+                .message()
+                .contains("not less than its TimeoutSeconds"),
+            "{heartbeat}"
+        );
+    }
+
+    #[test]
+    fn a_task_heartbeat_is_compiled_and_can_be_shorter_than_a_literal_timeout() {
+        let compiled = compile(
+            r#"{"StartAt": "T", "States": {"T": {
+                "Type": "Task", "Resource": "r",
+                "TimeoutSeconds": 30, "HeartbeatSeconds": 10,
+                "End": true
+            }}}"#,
+        )
+        .expect("a heartbeat shorter than the timeout compiles");
+        let CompiledState::Task(task) = &compiled.states[&StatePath::root().state("T")] else {
+            panic!("T is a Task");
+        };
+        assert_eq!(
+            task.heartbeat_seconds,
+            Some(CompiledTaskHeartbeatSeconds::Literal(10))
+        );
+
+        let compiled = compile(
+            r#"{"StartAt": "T", "States": {"T": {
+                "Type": "Task", "Resource": "r",
+                "HeartbeatSeconds": "{% $states.input.heartbeat %}",
+                "End": true
+            }}}"#,
+        )
+        .expect("a heartbeat expression compiles");
+        let CompiledState::Task(task) = &compiled.states[&StatePath::root().state("T")] else {
+            panic!("T is a Task");
+        };
+        assert!(matches!(
+            task.heartbeat_seconds,
+            Some(CompiledTaskHeartbeatSeconds::Expr(_))
+        ));
     }
 
     #[test]

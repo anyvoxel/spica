@@ -48,6 +48,7 @@ impl TaskDispatcher for FiberTaskDispatcher {
             | Request::CancelExecution { .. }
             | Request::InternalWakeActivity { .. }
             | Request::ClaimJob { .. }
+            | Request::RenewJobClaim { .. }
             | Request::CompleteJob { .. }
             | Request::FailJob { .. }
             | Request::InternalWakeJob { .. } => false,

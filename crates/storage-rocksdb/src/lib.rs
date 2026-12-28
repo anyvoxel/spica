@@ -635,6 +635,7 @@ mod tests {
                 execution: run_execution(1),
                 stop: None,
                 attempt: 1,
+                heartbeat_seconds: None,
             },
             status: JobStatus {
                 attempt: 1,
@@ -659,6 +660,7 @@ mod tests {
                 execution: run_execution(1),
                 stop: None,
                 attempt: 1,
+                heartbeat_seconds: None,
             },
             status: JobStatus {
                 attempt: 1,

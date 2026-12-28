@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 use serde_json::{Map, Value};
 use spica_asl::{
-    CompiledCatcher, CompiledRetrier, CompiledTaskState, CompiledTaskTimeoutSeconds,
-    MAX_TASK_SECONDS,
+    CompiledCatcher, CompiledRetrier, CompiledTaskHeartbeatSeconds, CompiledTaskState,
+    CompiledTaskTimeoutSeconds, MAX_TASK_SECONDS,
 };
 use spica_protocol::{
     Activity, ActivityRuntime, ActivityState, Continuation, Ending, Job, JobKind, JobSpec,
@@ -244,15 +244,15 @@ impl TaskStateReconciler {
             None => activity.spec.input.clone(),
         };
         let now = ctx.now();
-        let deadline = match self.resolve_deadline(ctx.evaluator(), &activity, now) {
-            Ok(deadline) => deadline,
+        let limits = match self.resolve_limits(ctx.evaluator(), &activity, now) {
+            Ok(limits) => limits,
             Err(error) => {
                 let (code, cause) = error.into_error();
                 warn!(
                     activity = %activity.meta.key(),
                     attempt = runtime.attempt,
                     cause = %cause,
-                    "a task timeout evaluation failed"
+                    "a task timeout or heartbeat evaluation failed"
                 );
                 return self
                     .process_failed_attempt(
@@ -265,7 +265,7 @@ impl TaskStateReconciler {
                     .await;
             }
         };
-        runtime.deadline = deadline;
+        runtime.deadline = limits.deadline;
         runtime.next_attempt_at = None;
         let attempt = runtime.attempt;
         let activity_key = activity.meta.key();
@@ -275,6 +275,7 @@ impl TaskStateReconciler {
                 job.spec.arguments = arguments;
                 job.spec.attempt = attempt;
                 job.spec.stop = None;
+                job.spec.heartbeat_seconds = limits.heartbeat_seconds;
                 let job_key = job.meta.key();
                 ctx.txn().update_job(job).await;
                 info!(
@@ -302,6 +303,7 @@ impl TaskStateReconciler {
                         execution,
                         stop: None,
                         attempt,
+                        heartbeat_seconds: limits.heartbeat_seconds,
                     },
                     status: JobStatus {
                         attempt,
@@ -611,13 +613,43 @@ impl TaskStateReconciler {
             .find(|catcher| error_matches(error, &catcher.error_equals))
     }
 
-    /// The instant the job must settle by, evaluated when each attempt starts so every look reads the same
-    /// deadline for that attempt.
-    fn resolve_deadline(
+    /// The instant the job must settle by and the heartbeat window, evaluated when each attempt starts so
+    /// every look reads the same deadline for that attempt.
+    fn resolve_limits(
         &self,
         evaluator: &Evaluator,
         activity: &Activity,
         now: i64,
+    ) -> Result<TaskAttemptLimits, DeadlineError> {
+        let timeout_seconds = self.resolve_timeout_seconds(evaluator, activity)?;
+        let deadline = match timeout_seconds {
+            Some(seconds) => Some(now.checked_add(seconds).ok_or_else(|| {
+                DeadlineError::Runtime(format!(
+                    "the TimeoutSeconds of {:?} moves the deadline beyond the supported range",
+                    activity.spec.state.state_name()
+                ))
+            })?),
+            None => None,
+        };
+        let heartbeat_seconds = self.resolve_heartbeat_seconds(evaluator, activity)?;
+        if let (Some(heartbeat), Some(timeout)) = (heartbeat_seconds, timeout_seconds)
+            && heartbeat >= timeout
+        {
+            return Err(DeadlineError::Runtime(format!(
+                "the HeartbeatSeconds of {:?} is {heartbeat}, which is not less than its TimeoutSeconds {timeout}",
+                activity.spec.state.state_name()
+            )));
+        }
+        Ok(TaskAttemptLimits {
+            deadline,
+            heartbeat_seconds,
+        })
+    }
+
+    fn resolve_timeout_seconds(
+        &self,
+        evaluator: &Evaluator,
+        activity: &Activity,
     ) -> Result<Option<i64>, DeadlineError> {
         let Some(timeout) = &self.state.timeout_seconds else {
             return Ok(None);
@@ -648,12 +680,52 @@ impl TaskStateReconciler {
                 "{description} is {seconds}, which is not a positive integer no greater than {MAX_TASK_SECONDS}"
             )));
         }
-        now.checked_add(seconds).map(Some).ok_or_else(|| {
-            DeadlineError::Runtime(format!(
-                "{description} moves the deadline beyond the supported range"
-            ))
-        })
+        Ok(Some(seconds))
     }
+
+    fn resolve_heartbeat_seconds(
+        &self,
+        evaluator: &Evaluator,
+        activity: &Activity,
+    ) -> Result<Option<i64>, DeadlineError> {
+        let Some(heartbeat) = &self.state.heartbeat_seconds else {
+            return Ok(None);
+        };
+        let description = format!(
+            "the HeartbeatSeconds of {:?}",
+            activity.spec.state.state_name()
+        );
+        let seconds = match heartbeat {
+            CompiledTaskHeartbeatSeconds::Literal(seconds) => *seconds,
+            CompiledTaskHeartbeatSeconds::Expr(expression) => {
+                let value = evaluator
+                    .evaluate_field(
+                        activity,
+                        &description,
+                        &Value::String(expression.as_str().to_string()),
+                    )
+                    .map_err(DeadlineError::Evaluation)?;
+                evaluated_seconds(&value, 1, MAX_TASK_SECONDS).ok_or_else(|| {
+                    DeadlineError::Evaluation(format!(
+                        "{description} evaluated to {value}, which is not a positive integer no greater than {MAX_TASK_SECONDS}"
+                    ))
+                })?
+            }
+        };
+        if !(1..=MAX_TASK_SECONDS).contains(&seconds) {
+            return Err(DeadlineError::Runtime(format!(
+                "{description} is {seconds}, which is not a positive integer no greater than {MAX_TASK_SECONDS}"
+            )));
+        }
+        Ok(Some(seconds))
+    }
+}
+
+/// The evaluated per-attempt limits: the instant the job must settle by, and the heartbeat window a claim
+/// must be renewed within.
+struct TaskAttemptLimits {
+    deadline: Option<i64>,
+    heartbeat_seconds: Option<i64>,
 }
 
 fn error_matches(error: Option<&str>, error_equals: &[String]) -> bool {

@@ -79,6 +79,7 @@ impl TaskDispatcher for ExecutionTaskDispatcher {
             | Request::PublishFlowVersion { .. }
             | Request::InternalWakeActivity { .. }
             | Request::ClaimJob { .. }
+            | Request::RenewJobClaim { .. }
             | Request::CompleteJob { .. }
             | Request::FailJob { .. }
             | Request::InternalWakeJob { .. } => false,
