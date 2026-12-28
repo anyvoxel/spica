@@ -135,8 +135,9 @@ mod tests {
         ExecutionSpec, ExecutionState, ExecutionStatus, Fiber, FiberKind, FiberOwner, FiberSpec,
         FiberStatus, FlowKind, FlowVersion, FlowVersionKind, GeneratedSuffix, Job, JobKind,
         JobSpec, JobState, JobStatus, MapActivityPlan, MapActivityProgress, MapActivityRuntime,
-        NoOwner, ObjectMeta, ObjectName, ObjectRef, ObjectUid, StopCause, TaskActivityRuntime,
-        Termination, TerminationCode, WaitActivityRuntime,
+        NoOwner, ObjectMeta, ObjectName, ObjectRef, ObjectUid, ParallelActivityProgress,
+        ParallelActivityRuntime, StopCause, TaskActivityRuntime, Termination, TerminationCode,
+        WaitActivityRuntime,
     };
 
     /// A Pass with a literal output, the only definition shape this stage can run.
@@ -419,7 +420,7 @@ mod tests {
                 variables: Map::new(),
                 index: Some(index),
                 start_at: child_start_at(activity, index),
-                attempt: 0,
+                attempt: 1,
                 stop: None,
             },
             status: FiberStatus {
@@ -446,6 +447,22 @@ mod tests {
                 tolerated_failures: 0,
             }),
             progress: MapActivityProgress {
+                attempt: 1,
+                started: 0,
+                succeeded: 0,
+                failed: 0,
+            },
+            attempt: 1,
+            retrier_attempts: Vec::new(),
+            next_attempt_at: None,
+        }));
+    }
+
+    /// Put a Parallel Activity past its setup looks: attempt 1 is the one whose branch frames a test
+    /// seeds. Callers that need other runtime fields overwrite them afterwards.
+    fn parallel_attempt_started(activity: &mut Activity) {
+        activity.status.runtime = Some(ActivityRuntime::Parallel(ParallelActivityRuntime {
+            progress: ParallelActivityProgress {
                 attempt: 1,
                 started: 0,
                 succeeded: 0,
@@ -578,6 +595,16 @@ mod tests {
     /// Run the two setup looks a Map Activity needs before its first attempt: one writes the initial
     /// runtime and one records the attempt as started, leaving the returned look to plan and launch.
     async fn start_map_attempt(deps: &TestSeams, key: &ObjectKey) -> Batch {
+        let initialized = stage(&reconcile(key.clone()), deps).await;
+        crate::testing::apply_events(&deps.storage(), initialized.events()).await;
+        let started = stage(&reconcile(key.clone()), deps).await;
+        crate::testing::apply_events(&deps.storage(), started.events()).await;
+        stage(&reconcile(key.clone()), deps).await
+    }
+
+    /// Run the two setup looks a Parallel Activity needs before its first attempt: one writes the
+    /// initial runtime and one records the attempt as started, leaving the returned look to launch.
+    async fn start_parallel_attempt(deps: &TestSeams, key: &ObjectKey) -> Batch {
         let initialized = stage(&reconcile(key.clone()), deps).await;
         crate::testing::apply_events(&deps.storage(), initialized.events()).await;
         let started = stage(&reconcile(key.clone()), deps).await;
@@ -3997,8 +4024,45 @@ mod tests {
         assert_eq!(runtime.next_attempt_at, Some(105));
     }
 
-    /// A Parallel opens one frame per branch, each owned by the step and carrying its branch index and the
-    /// state's input — not the run's, which earlier states may have transformed.
+    /// A Parallel records its runtime on the first look and starts attempt 1 on the second before opening
+    /// any branch frame on the third, so each step resumes from the durable cursor after a crash.
+    #[tokio::test]
+    async fn a_parallel_initializes_its_runtime_before_opening_branches() {
+        let version = version("orders", PARALLEL_BRANCHES);
+        let (run, frame, activity) = started(&version, json!({"order": "a"}), "Fan");
+        let deps = seeded(&version, &run, &frame, &activity).await;
+
+        let initialized_batch = stage(&reconcile(activity.meta.key()), &deps).await;
+        let events = initialized_batch.events();
+        assert_eq!(events.len(), 1, "initializing the runtime is one entry");
+        let Object::Activity(initialized) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        let Some(ActivityRuntime::Parallel(runtime)) = &initialized.status.runtime else {
+            panic!("the Activity holds its Parallel runtime");
+        };
+        assert_eq!(runtime.attempt, 1);
+        assert_eq!(runtime.progress.attempt, 0);
+        assert!(runtime.retrier_attempts.is_empty());
+        assert_eq!(runtime.next_attempt_at, None);
+        crate::testing::apply_events(&deps.storage(), initialized_batch.events()).await;
+
+        let started_batch = stage(&reconcile(initialized.meta.key()), &deps).await;
+        let events = started_batch.events();
+        assert_eq!(events.len(), 1, "starting the attempt is one entry");
+        let Object::Activity(started) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        let Some(ActivityRuntime::Parallel(runtime)) = &started.status.runtime else {
+            panic!("the Activity holds its Parallel runtime");
+        };
+        assert_eq!(runtime.attempt, 1);
+        assert_eq!(runtime.progress.attempt, 1);
+    }
+
+    /// A Parallel opens one frame per branch on the look after its attempt starts, each owned by the step
+    /// and carrying its branch index, attempt and input — not the run's input, which earlier states may
+    /// have transformed.
     #[tokio::test]
     async fn a_parallel_opens_one_frame_per_branch() {
         let version = version("orders", PARALLEL_BRANCHES);
@@ -4006,16 +4070,29 @@ mod tests {
         activity.spec.input = json!({"order": "state"});
         let deps = seeded(&version, &run, &frame, &activity).await;
 
-        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+        let batch = start_parallel_attempt(&deps, &activity.meta.key()).await;
 
         let events = batch.events();
-        assert_eq!(events.len(), 2, "one frame per branch");
-        for (index, event) in events.iter().enumerate() {
+        assert_eq!(
+            events.len(),
+            3,
+            "the attempt runtime and one frame per branch"
+        );
+        let Object::Activity(launched) = &events[0].object else {
+            panic!("the runtime is recorded first");
+        };
+        let Some(ActivityRuntime::Parallel(runtime)) = &launched.status.runtime else {
+            panic!("the Activity holds its Parallel runtime");
+        };
+        assert_eq!(runtime.progress.attempt, 1);
+        assert_eq!(runtime.progress.started, 2);
+        for (index, event) in events[1..].iter().enumerate() {
             assert_eq!(event.kind, ChangeKind::Created);
             let Object::Fiber(child) = &event.object else {
                 panic!("the entry carries a branch frame");
             };
             assert_eq!(child.spec.index, Some(index as u64));
+            assert_eq!(child.spec.attempt, 1);
             assert_eq!(
                 child.spec.input,
                 Some(json!({"order": "state"})),
@@ -4036,11 +4113,15 @@ mod tests {
         let (run, frame, activity) = started(&version, json!({"order": "a"}), "Fan");
         let deps = seeded(&version, &run, &frame, &activity).await;
 
-        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+        let batch = start_parallel_attempt(&deps, &activity.meta.key()).await;
 
         let events = batch.events();
-        assert_eq!(events.len(), 2, "one frame per branch");
-        for event in events {
+        assert_eq!(
+            events.len(),
+            3,
+            "the attempt runtime and one frame per branch"
+        );
+        for event in &events[1..] {
             let Object::Fiber(child) = &event.object else {
                 panic!("the entry carries a branch frame");
             };
@@ -4048,8 +4129,8 @@ mod tests {
         }
     }
 
-    /// An `Arguments` that cannot be evaluated ends the step as ASL's query evaluation error before any
-    /// branch frame is opened.
+    /// An `Arguments` that cannot be evaluated enters `Completing` as ASL's query evaluation error before
+    /// any branch frame is opened.
     #[tokio::test]
     async fn a_parallel_arguments_that_do_not_evaluate_fail_the_step() {
         let definition = r#"{"StartAt":"Fan","States":{
@@ -4064,13 +4145,14 @@ mod tests {
         let (run, frame, activity) = started(&version, json!({}), "Fan");
         let deps = seeded(&version, &run, &frame, &activity).await;
 
-        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+        let batch = start_parallel_attempt(&deps, &activity.meta.key()).await;
 
         assert_eq!(batch.events().len(), 1, "a failed step opens nothing");
         let Object::Activity(activity) = &batch.events()[0].object else {
             panic!("the entry carries the Activity");
         };
-        let (error, cause) = failing_end(activity);
+        assert_eq!(activity.status.runtime, None);
+        let (error, cause) = failing_completing(activity);
         assert_eq!(error.as_deref(), Some("States.QueryEvaluationError"));
         let cause = cause.as_deref().expect("the failure explains itself");
         assert!(
@@ -4084,7 +4166,8 @@ mod tests {
     #[tokio::test]
     async fn a_parallel_completes_with_its_branch_results_in_index_order() {
         let version = version("orders", PARALLEL_BRANCHES);
-        let (run, frame, activity) = started(&version, json!({"order": "a"}), "Fan");
+        let (run, frame, mut activity) = started(&version, json!({"order": "a"}), "Fan");
+        parallel_attempt_started(&mut activity);
         let input = json!({"order": "a"});
         let second = branch(&run, &activity, 1, input.clone(), succeeded(json!("b")));
         let first = branch(&run, &activity, 0, input, succeeded(json!("a")));
@@ -4104,7 +4187,8 @@ mod tests {
     #[tokio::test]
     async fn a_parallel_output_and_assign_are_evaluated_after_its_branches() {
         let version = version("orders", PARALLEL_OUTPUT_ASSIGN);
-        let (run, frame, activity) = started(&version, json!({"order": "a"}), "Fan");
+        let (run, frame, mut activity) = started(&version, json!({"order": "a"}), "Fan");
+        parallel_attempt_started(&mut activity);
         let child = branch(
             &run,
             &activity,
@@ -4137,7 +4221,8 @@ mod tests {
                 "End":true}
         }}"#;
         let version = version("orders", definition);
-        let (run, frame, activity) = started(&version, json!({}), "Fan");
+        let (run, frame, mut activity) = started(&version, json!({}), "Fan");
+        parallel_attempt_started(&mut activity);
         let input = json!({});
         let second = branch(&run, &activity, 1, input.clone(), succeeded(json!("B")));
         let first = branch(&run, &activity, 0, input, succeeded(json!("A")));
@@ -4167,7 +4252,8 @@ mod tests {
                 "End":true}
         }}"#;
         let version = version("orders", definition);
-        let (run, frame, activity) = started(&version, json!({}), "Fan");
+        let (run, frame, mut activity) = started(&version, json!({}), "Fan");
+        parallel_attempt_started(&mut activity);
         let input = json!({});
         let second = branch(&run, &activity, 1, input.clone(), succeeded(json!("B")));
         let first = branch(&run, &activity, 0, input, succeeded(json!("A")));
@@ -4183,8 +4269,8 @@ mod tests {
         assert_eq!(assigned.get("seen"), Some(&json!(["A", "B"])));
     }
 
-    /// A branch's failure fails the state with that branch's verdict, and the branches still running are
-    /// asked to stop: the work they would do can no longer be read.
+    /// A branch's failure fails the state with that branch's verdict: the first look enters `Completing`,
+    /// the next marks the running sibling for cleanup, and the step ends once every branch is terminal.
     #[tokio::test]
     async fn a_failed_branch_fails_the_parallel_and_stops_its_siblings() {
         let definition = r#"{"StartAt":"Fan","States":{
@@ -4195,7 +4281,8 @@ mod tests {
             ],"End":true}
         }}"#;
         let version = version("orders", definition);
-        let (run, frame, activity) = started(&version, json!({}), "Fan");
+        let (run, frame, mut activity) = started(&version, json!({}), "Fan");
+        parallel_attempt_started(&mut activity);
         let input = json!({});
         let first = branch(&run, &activity, 0, input.clone(), succeeded(json!("a")));
         let second = branch(
@@ -4208,41 +4295,90 @@ mod tests {
                 cause: Some("b was rejected".to_string()),
             }),
         );
-        let mut third = branch(&run, &activity, 2, input, ExecutionState::Running);
-        third.spec.stop = Some(StopCause::Terminate(Termination::inconsistent(
-            "the branch decided to terminate",
-        )));
+        let third = branch(&run, &activity, 2, input, ExecutionState::Running);
         let deps = seeded_with_fibers(
             &version,
             &run,
             &frame,
             &activity,
-            vec![first, second, third],
+            vec![first.clone(), second.clone(), third.clone()],
         )
         .await;
 
         let batch = stage(&reconcile(activity.meta.key()), &deps).await;
 
         let events = batch.events();
-        assert_eq!(events.len(), 2, "the sibling's stop and the state's end");
-        let Object::Fiber(sibling) = &events[0].object else {
-            panic!("the running sibling comes first");
+        assert_eq!(events.len(), 1, "entering Completing is one entry");
+        let Object::Activity(completing) = &events[0].object else {
+            panic!("the entry carries the Activity");
         };
-        assert_eq!(sibling.spec.stop, Some(StopCause::Cancel));
-        let Object::Activity(activity) = &events[1].object else {
-            panic!("the state's end follows");
+        assert_eq!(completing.status.runtime, None);
+        let (error, cause) = failing_completing(completing);
+        assert_eq!(error.as_deref(), Some("Boom"));
+        assert_eq!(cause.as_deref(), Some("b was rejected"));
+        let completing = completing.clone();
+
+        let deps = seeded_with_fibers(
+            &version,
+            &run,
+            &frame,
+            &completing,
+            vec![first.clone(), second.clone(), third],
+        )
+        .await;
+        let batch = stage(&reconcile(completing.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            1,
+            "the running sibling is marked to terminate"
+        );
+        let Object::Fiber(marked) = &events[0].object else {
+            panic!("the entry carries the sibling Fiber");
         };
-        let (error, cause) = failing_end(activity);
+        let Some(StopCause::Terminate(termination)) = &marked.spec.stop else {
+            panic!("the sibling is terminated: {:?}", marked.spec.stop);
+        };
+        assert_eq!(termination.code, TerminationCode::Cleanup);
+        assert!(termination.reason.contains("Boom"), "{termination:?}");
+        assert!(
+            termination.reason.contains("b was rejected"),
+            "{termination:?}"
+        );
+        let mut marked = marked.clone();
+
+        marked.status.state = ExecutionState::Terminated {
+            termination: Termination::cleanup("the parallel failed"),
+        };
+        let deps = seeded_with_fibers(
+            &version,
+            &run,
+            &frame,
+            &completing,
+            vec![first, second, marked],
+        )
+        .await;
+        let batch = stage(&reconcile(completing.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "completion is one entry");
+        let Object::Activity(done) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(done.status.runtime, None);
+        let (error, cause) = failing_end(done);
         assert_eq!(error.as_deref(), Some("Boom"));
         assert_eq!(cause.as_deref(), Some("b was rejected"));
     }
 
-    /// A branch frame terminated without the parallel being stopped is an ownership violation, so the
-    /// parallel leaves the step alone instead of inventing an outcome.
+    /// A branch frame terminated without the parallel being stopped feeds the failed-attempt path as a
+    /// runtime error instead of stalling or inventing a successful result.
     #[tokio::test]
-    async fn a_terminated_branch_under_a_running_parallel_writes_nothing() {
+    async fn a_terminated_branch_fails_the_parallel_with_a_runtime_error() {
         let version = version("orders", PARALLEL_BRANCHES);
-        let (run, frame, activity) = started(&version, json!({}), "Fan");
+        let (run, frame, mut activity) = started(&version, json!({}), "Fan");
+        parallel_attempt_started(&mut activity);
         let input = json!({});
         let first = branch(
             &run,
@@ -4258,17 +4394,24 @@ mod tests {
 
         let batch = stage(&reconcile(activity.meta.key()), &deps).await;
 
-        assert!(
-            batch.events().is_empty(),
-            "a branch terminated outside the parallel's stop leaves the activity alone"
-        );
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "entering Completing is one entry");
+        let Object::Activity(completing) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(completing.status.runtime, None);
+        let (error, cause) = failing_completing(completing);
+        assert_eq!(error.as_deref(), Some("States.Runtime"));
+        let cause = cause.as_deref().expect("the failure explains itself");
+        assert!(cause.contains("was terminated"), "{cause}");
     }
 
-    /// A branch frame cancelled without the parallel being stopped is likewise left alone.
+    /// A branch frame cancelled without the parallel being stopped fails the attempt the same way.
     #[tokio::test]
-    async fn a_cancelled_branch_under_a_running_parallel_writes_nothing() {
+    async fn a_cancelled_branch_fails_the_parallel_with_a_runtime_error() {
         let version = version("orders", PARALLEL_BRANCHES);
-        let (run, frame, activity) = started(&version, json!({}), "Fan");
+        let (run, frame, mut activity) = started(&version, json!({}), "Fan");
+        parallel_attempt_started(&mut activity);
         let input = json!({});
         let first = branch(&run, &activity, 0, input.clone(), ExecutionState::Cancelled);
         let second = branch(&run, &activity, 1, input, succeeded(json!("b")));
@@ -4276,10 +4419,16 @@ mod tests {
 
         let batch = stage(&reconcile(activity.meta.key()), &deps).await;
 
-        assert!(
-            batch.events().is_empty(),
-            "a branch cancelled outside the parallel's stop leaves the activity alone"
-        );
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "entering Completing is one entry");
+        let Object::Activity(completing) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(completing.status.runtime, None);
+        let (error, cause) = failing_completing(completing);
+        assert_eq!(error.as_deref(), Some("States.Runtime"));
+        let cause = cause.as_deref().expect("the failure explains itself");
+        assert!(cause.contains("was cancelled"), "{cause}");
     }
 
     /// A stop on a Parallel enters the step's stopping state first and asks its branch frames to stop in the
@@ -4316,6 +4465,978 @@ mod tests {
             };
             assert_eq!(child.spec.stop, Some(StopCause::Cancel));
         }
+    }
+
+    /// A retry reruns the whole Parallel after its backoff: only frames of the new attempt count toward
+    /// its result, while the previous attempt's terminal frames stay untouched.
+    #[tokio::test]
+    async fn a_parallel_retry_relaunches_every_branch_and_ignores_the_previous_attempt_results() {
+        let definition = r#"{"StartAt":"Fan","States":{
+            "Fan":{"Type":"Parallel",
+                "Retry":[{
+                    "ErrorEquals":["States.ALL"],
+                    "IntervalSeconds":5,
+                    "MaxAttempts":1,
+                    "BackoffRate":2
+                }],
+                "Branches":[
+                    {"StartAt":"A","States":{"A":{"Type":"Pass","End":true}}},
+                    {"StartAt":"B","States":{"B":{"Type":"Pass","End":true}}}
+                ],
+                "End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, mut activity) = started(&version, json!({}), "Fan");
+        parallel_attempt_started(&mut activity);
+        let old_first = branch(&run, &activity, 0, json!({}), succeeded(json!("old-0")));
+        let old_second = branch(
+            &run,
+            &activity,
+            1,
+            json!({}),
+            ExecutionState::Completed(Completion::Failed {
+                error: Some("Boom".to_string()),
+                cause: Some("old attempt failed".to_string()),
+            }),
+        );
+        let (deps, _clock) = seeded_with_fibers_at(
+            &version,
+            &run,
+            &frame,
+            &activity,
+            vec![old_first.clone(), old_second.clone()],
+            100,
+        )
+        .await;
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "scheduling a retry is one Activity write");
+        let Object::Activity(waiting) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(waiting.status.state, ActivityState::Running);
+        let Some(ActivityRuntime::Parallel(runtime)) = &waiting.status.runtime else {
+            panic!("the retry keeps its Parallel runtime");
+        };
+        assert_eq!(runtime.attempt, 2);
+        assert_eq!(runtime.retrier_attempts, vec![1]);
+        assert_eq!(runtime.next_attempt_at, Some(105));
+        assert_eq!(runtime.progress.attempt, 1);
+        assert_eq!(runtime.progress.failed, 1);
+        let waiting = waiting.clone();
+
+        let (deps, _clock) = seeded_with_fibers_at(
+            &version,
+            &run,
+            &frame,
+            &waiting,
+            vec![old_first.clone(), old_second.clone()],
+            104,
+        )
+        .await;
+        let batch = stage(&reconcile(waiting.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            1,
+            "the next attempt records itself as started before its backoff"
+        );
+        let Object::Activity(ready) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        let Some(ActivityRuntime::Parallel(runtime)) = &ready.status.runtime else {
+            panic!("the next attempt keeps its Parallel runtime");
+        };
+        assert_eq!(runtime.attempt, 2);
+        assert_eq!(runtime.progress.attempt, 2);
+        assert_eq!(runtime.next_attempt_at, Some(105));
+        let ready = ready.clone();
+
+        let (deps, _clock) = seeded_with_fibers_at(
+            &version,
+            &run,
+            &frame,
+            &ready,
+            vec![old_first.clone(), old_second.clone()],
+            105,
+        )
+        .await;
+        let batch = stage(&reconcile(ready.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            3,
+            "the next attempt and both fresh branch frames"
+        );
+        let Object::Activity(retrying) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(retrying.status.state, ActivityState::Running);
+        let Some(ActivityRuntime::Parallel(runtime)) = &retrying.status.runtime else {
+            panic!("the next attempt keeps its Parallel runtime");
+        };
+        assert_eq!(runtime.attempt, 2);
+        assert_eq!(runtime.retrier_attempts, vec![1]);
+        assert_eq!(runtime.next_attempt_at, None);
+        assert_eq!(runtime.progress.attempt, 2);
+        assert_eq!(runtime.progress.started, 2);
+        assert_eq!(runtime.progress.succeeded, 0);
+        assert_eq!(runtime.progress.failed, 0);
+        for (index, event) in events[1..].iter().enumerate() {
+            let Object::Fiber(child) = &event.object else {
+                panic!("the entry carries a fresh branch frame");
+            };
+            assert_eq!(child.spec.attempt, 2);
+            assert_eq!(child.spec.index, Some(index as u64));
+        }
+        let retrying = retrying.clone();
+
+        let mut new_first = branch(&run, &retrying, 0, json!({}), succeeded(json!("new-0")));
+        new_first.spec.attempt = 2;
+        let mut new_second = branch(&run, &retrying, 1, json!({}), succeeded(json!("new-1")));
+        new_second.spec.attempt = 2;
+        let deps = seeded_with_fibers(
+            &version,
+            &run,
+            &frame,
+            &retrying,
+            vec![old_first, old_second, new_first, new_second],
+        )
+        .await;
+        let batch = stage(&reconcile(retrying.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            1,
+            "the successful attempt completes the Parallel"
+        );
+        let Object::Activity(done) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(completed(done).0, &json!(["new-0", "new-1"]));
+        assert_eq!(done.status.runtime, None);
+    }
+
+    /// While preparing a retry, unfinished old branch frames are marked for cleanup without overwriting
+    /// a stop they already carry, and the next attempt waits until all of them are terminal.
+    #[tokio::test]
+    async fn a_parallel_retry_cleans_up_old_attempt_frames_before_relaunching() {
+        let definition = r#"{"StartAt":"Fan","States":{
+            "Fan":{"Type":"Parallel",
+                "Retry":[{
+                    "ErrorEquals":["States.ALL"],
+                    "IntervalSeconds":5,
+                    "MaxAttempts":1
+                }],
+                "Branches":[
+                    {"StartAt":"A","States":{"A":{"Type":"Pass","End":true}}},
+                    {"StartAt":"B","States":{"B":{"Type":"Pass","End":true}}},
+                    {"StartAt":"C","States":{"C":{"Type":"Pass","End":true}}}
+                ],
+                "End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, mut activity) = started(&version, json!({}), "Fan");
+        parallel_attempt_started(&mut activity);
+        let failed = branch(
+            &run,
+            &activity,
+            0,
+            json!({}),
+            ExecutionState::Completed(Completion::Failed {
+                error: Some("Boom".to_string()),
+                cause: Some("a failed".to_string()),
+            }),
+        );
+        let running = branch(&run, &activity, 1, json!({}), ExecutionState::Running);
+        let (deps, _clock) = seeded_with_fibers_at(
+            &version,
+            &run,
+            &frame,
+            &activity,
+            vec![failed.clone(), running.clone()],
+            100,
+        )
+        .await;
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "scheduling a retry is one Activity write");
+        let Object::Activity(waiting) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(waiting.status.state, ActivityState::Running);
+        let Some(ActivityRuntime::Parallel(runtime)) = &waiting.status.runtime else {
+            panic!("the retry keeps its Parallel runtime");
+        };
+        assert_eq!(runtime.attempt, 2);
+        assert_eq!(runtime.progress.attempt, 1);
+        assert_eq!(runtime.next_attempt_at, Some(105));
+        let waiting = waiting.clone();
+
+        let (deps, _clock) = seeded_with_fibers_at(
+            &version,
+            &run,
+            &frame,
+            &waiting,
+            vec![failed.clone(), running.clone()],
+            100,
+        )
+        .await;
+        let batch = stage(&reconcile(waiting.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            1,
+            "preparing the next attempt marks the old running sibling"
+        );
+        let Object::Fiber(marked) = &events[0].object else {
+            panic!("the entry carries the running sibling");
+        };
+        let Some(StopCause::Terminate(termination)) = &marked.spec.stop else {
+            panic!("the sibling is terminated: {:?}", marked.spec.stop);
+        };
+        assert_eq!(termination.code, TerminationCode::Cleanup);
+        assert_eq!(marked.spec.index, Some(1));
+        assert!(termination.reason.contains("Parallel"), "{termination:?}");
+        let marked = marked.clone();
+
+        let (deps, _clock) = seeded_with_fibers_at(
+            &version,
+            &run,
+            &frame,
+            &waiting,
+            vec![failed.clone(), marked.clone()],
+            105,
+        )
+        .await;
+        let batch = stage(&reconcile(waiting.meta.key()), &deps).await;
+        assert!(
+            batch.events().is_empty(),
+            "the next attempt waits for the marked sibling to become terminal"
+        );
+
+        let mut settled = marked.clone();
+        settled.status.state = ExecutionState::Terminated {
+            termination: Termination::cleanup("the parallel attempt failed"),
+        };
+        let (deps, _clock) = seeded_with_fibers_at(
+            &version,
+            &run,
+            &frame,
+            &waiting,
+            vec![failed.clone(), settled.clone()],
+            105,
+        )
+        .await;
+        let batch = stage(&reconcile(waiting.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            1,
+            "the next attempt records itself as started after cleanup"
+        );
+        let Object::Activity(ready) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        let Some(ActivityRuntime::Parallel(runtime)) = &ready.status.runtime else {
+            panic!("the next attempt keeps its Parallel runtime");
+        };
+        assert_eq!(runtime.attempt, 2);
+        assert_eq!(runtime.progress.attempt, 2);
+        let ready = ready.clone();
+
+        let (deps, _clock) =
+            seeded_with_fibers_at(&version, &run, &frame, &ready, vec![failed, settled], 105).await;
+        let batch = stage(&reconcile(ready.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            4,
+            "the next attempt and all three fresh branch frames"
+        );
+        let Object::Activity(retrying) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        let Some(ActivityRuntime::Parallel(runtime)) = &retrying.status.runtime else {
+            panic!("the next attempt keeps its Parallel runtime");
+        };
+        assert_eq!(runtime.attempt, 2);
+        assert_eq!(runtime.progress.attempt, 2);
+        assert_eq!(runtime.progress.started, 3);
+        for event in &events[1..] {
+            let Object::Fiber(child) = &event.object else {
+                panic!("the entry carries a fresh branch frame");
+            };
+            assert_eq!(child.spec.attempt, 2);
+        }
+    }
+
+    /// Preparing an attempt stops earlier branch frames in bounded batches, so a large fan-out never
+    /// writes an unbounded batch on one look and the marks resume on the next.
+    #[tokio::test]
+    async fn a_parallel_retry_cleans_up_old_attempt_frames_in_bounded_batches() {
+        let version = version("orders", PARALLEL_BRANCHES);
+        let (run, frame, mut activity) = started(&version, json!({}), "Fan");
+        activity.status.runtime = Some(ActivityRuntime::Parallel(ParallelActivityRuntime {
+            progress: ParallelActivityProgress {
+                attempt: 1,
+                started: 101,
+                succeeded: 0,
+                failed: 1,
+            },
+            attempt: 2,
+            retrier_attempts: vec![1],
+            next_attempt_at: None,
+        }));
+        let mut children: Vec<Fiber> = (0..101)
+            .map(|index| branch(&run, &activity, index, json!({}), ExecutionState::Running))
+            .collect();
+        let deps = seeded_with_fibers(&version, &run, &frame, &activity, children.clone()).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(events.len(), 100, "one look marks a bounded batch");
+        for event in events {
+            let Object::Fiber(marked) = &event.object else {
+                panic!("the entry carries a Fiber");
+            };
+            let Some(StopCause::Terminate(termination)) = &marked.spec.stop else {
+                panic!("the child is terminated: {:?}", marked.spec.stop);
+            };
+            assert_eq!(termination.code, TerminationCode::Cleanup);
+            let index = marked.spec.index.expect("a child carries its index") as usize;
+            children[index].spec.stop = marked.spec.stop.clone();
+        }
+
+        let deps = seeded_with_fibers(&version, &run, &frame, &activity, children.clone()).await;
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "the next look marks the rest");
+        let Object::Fiber(marked) = &events[0].object else {
+            panic!("the entry carries the last Fiber");
+        };
+        assert_eq!(marked.spec.index, Some(100));
+        children[100].spec.stop = marked.spec.stop.clone();
+
+        for child in &mut children {
+            child.status.state = ExecutionState::Terminated {
+                termination: Termination::cleanup("the parallel attempt failed"),
+            };
+        }
+        let deps = seeded_with_fibers(&version, &run, &frame, &activity, children).await;
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            1,
+            "the next attempt records itself as started"
+        );
+        let Object::Activity(ready) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        let Some(ActivityRuntime::Parallel(runtime)) = &ready.status.runtime else {
+            panic!("the next attempt keeps its Parallel runtime");
+        };
+        assert_eq!(runtime.progress.attempt, 2);
+        assert_eq!(runtime.progress.started, 0);
+    }
+
+    /// A Parallel Retry wait writes nothing while its backoff is pending and registers the wakeup with
+    /// the timer, so the next attempt is looked at once the deadline arrives.
+    #[tokio::test]
+    async fn a_parallel_retry_wait_registers_its_backoff_wakeup_without_writing() {
+        let definition = r#"{"StartAt":"Fan","States":{
+            "Fan":{"Type":"Parallel",
+                "Retry":[{
+                    "ErrorEquals":["States.ALL"],
+                    "IntervalSeconds":5,
+                    "MaxAttempts":1
+                }],
+                "Branches":[
+                    {"StartAt":"A","States":{"A":{"Type":"Pass","End":true}}}
+                ],
+                "End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, mut activity) = started(&version, json!({}), "Fan");
+        activity.status.runtime = Some(ActivityRuntime::Parallel(ParallelActivityRuntime {
+            progress: ParallelActivityProgress {
+                attempt: 2,
+                started: 1,
+                succeeded: 0,
+                failed: 1,
+            },
+            attempt: 2,
+            retrier_attempts: vec![1],
+            next_attempt_at: Some(105),
+        }));
+        let mut child = branch(
+            &run,
+            &activity,
+            0,
+            json!({}),
+            ExecutionState::Completed(Completion::Failed {
+                error: Some("Boom".to_string()),
+                cause: Some("a failed".to_string()),
+            }),
+        );
+        child.spec.attempt = 2;
+        let (mut deps, clock) =
+            seeded_with_fibers_at(&version, &run, &frame, &activity, vec![child], 100).await;
+        let (sender, mut requests) = mpsc::unbounded_channel();
+        deps.request_sender = Some(sender);
+        let (stop, stopping) = watch::channel(false);
+        let timer = Arc::clone(&deps.timer);
+        let running = tokio::spawn(timer.run(stopping));
+
+        let activity_key = activity.meta.key();
+        let (batch, side_effects) =
+            stage_with_effects(&reconcile(activity_key.clone()), &deps).await;
+        assert!(batch.events().is_empty(), "a waiting retry writes nothing");
+        side_effects.flush();
+
+        clock.set(105);
+        let request = tokio::time::timeout(Duration::from_secs(1), requests.recv())
+            .await
+            .expect("the timer wakes in time")
+            .expect("the request channel stays open");
+        assert!(
+            matches!(request, Request::InternalWakeActivity { activity } if activity == activity_key),
+            "the due wake names the retrying activity"
+        );
+
+        let _ = stop.send(true);
+        running.await.expect("the timer loop stops cleanly");
+    }
+
+    /// A branch frame terminated outside the Parallel's own stop retries through the same path as an
+    /// ordinary failure when a retrier matches.
+    #[tokio::test]
+    async fn a_terminated_branch_retries_the_parallel_when_a_retrier_matches() {
+        let definition = r#"{"StartAt":"Fan","States":{
+            "Fan":{"Type":"Parallel",
+                "Retry":[{
+                    "ErrorEquals":["States.ALL"],
+                    "IntervalSeconds":5,
+                    "MaxAttempts":1
+                }],
+                "Branches":[
+                    {"StartAt":"A","States":{"A":{"Type":"Pass","End":true}}},
+                    {"StartAt":"B","States":{"B":{"Type":"Pass","End":true}}}
+                ],
+                "End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, mut activity) = started(&version, json!({}), "Fan");
+        parallel_attempt_started(&mut activity);
+        let first = branch(
+            &run,
+            &activity,
+            0,
+            json!({}),
+            ExecutionState::Terminated {
+                termination: Termination::inconsistent("the branch could not run"),
+            },
+        );
+        let second = branch(&run, &activity, 1, json!({}), succeeded(json!("b")));
+        let (deps, _clock) =
+            seeded_with_fibers_at(&version, &run, &frame, &activity, vec![first, second], 100)
+                .await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "scheduling a retry is one Activity write");
+        let Object::Activity(waiting) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(waiting.status.state, ActivityState::Running);
+        let Some(ActivityRuntime::Parallel(runtime)) = &waiting.status.runtime else {
+            panic!("the retry keeps its Parallel runtime");
+        };
+        assert_eq!(runtime.attempt, 2);
+        assert_eq!(runtime.progress.attempt, 1);
+        assert_eq!(runtime.progress.failed, 1);
+        assert_eq!(runtime.retrier_attempts, vec![1]);
+        assert_eq!(runtime.next_attempt_at, Some(105));
+    }
+
+    /// A catcher receives the failure as `$states.errorOutput`, replaces the state's data boundary with
+    /// the catcher's Output and Assign, and routes to the catcher's `Next` once cleanup settles.
+    #[tokio::test]
+    async fn a_parallel_catch_uses_error_output_and_routes_to_its_next_state() {
+        let definition = r#"{"StartAt":"Fan","States":{
+            "Fan":{"Type":"Parallel",
+                "Catch":[{
+                    "ErrorEquals":["Boom"],
+                    "Next":"Recovered",
+                    "Output":{
+                        "error":"{% $states.errorOutput.Error %}",
+                        "cause":"{% $states.errorOutput.Cause %}",
+                        "order":"{% $states.input.order %}"
+                    },
+                    "Assign":{"caught":"{% $states.errorOutput.Error %}"}
+                }],
+                "Branches":[
+                    {"StartAt":"A","States":{"A":{"Type":"Pass","End":true}}},
+                    {"StartAt":"B","States":{"B":{"Type":"Pass","End":true}}}
+                ],
+                "End":true},
+            "Recovered":{"Type":"Pass","End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, mut activity) = started(&version, json!({"order":"O-1"}), "Fan");
+        parallel_attempt_started(&mut activity);
+        let failed = branch(
+            &run,
+            &activity,
+            0,
+            json!({"order":"O-1"}),
+            ExecutionState::Completed(Completion::Failed {
+                error: Some("Boom".to_string()),
+                cause: Some("rejected".to_string()),
+            }),
+        );
+        let succeeded = branch(
+            &run,
+            &activity,
+            1,
+            json!({"order":"O-1"}),
+            succeeded(json!("b")),
+        );
+        let deps = seeded_with_fibers(
+            &version,
+            &run,
+            &frame,
+            &activity,
+            vec![failed.clone(), succeeded.clone()],
+        )
+        .await;
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            1,
+            "entering Completing for the catcher is one entry"
+        );
+        let Object::Activity(completing) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(completing.status.runtime, None);
+        let ActivityState::Completing {
+            output,
+            continuation,
+            assigned,
+        } = &completing.status.state
+        else {
+            panic!(
+                "the caught state is completing: {:?}",
+                completing.status.state
+            );
+        };
+        assert_eq!(
+            *output,
+            json!({"error":"Boom","cause":"rejected","order":"O-1"})
+        );
+        assert_eq!(
+            *continuation,
+            Continuation::Next(spica_asl::StatePath::root().state("Recovered"))
+        );
+        assert_eq!(
+            *assigned,
+            Some(Map::from_iter([("caught".to_string(), json!("Boom"))]))
+        );
+        let completing = completing.clone();
+
+        let deps =
+            seeded_with_fibers(&version, &run, &frame, &completing, vec![failed, succeeded]).await;
+        let batch = stage(&reconcile(completing.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "the caught state completes");
+        let Object::Activity(done) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(
+            completed(done).0,
+            &json!({"error":"Boom","cause":"rejected","order":"O-1"})
+        );
+        assert_eq!(
+            completed(done).1,
+            &Continuation::Next(spica_asl::StatePath::root().state("Recovered"))
+        );
+        assert_eq!(
+            completed(done).2,
+            &Some(Map::from_iter([("caught".to_string(), json!("Boom"))]))
+        );
+    }
+
+    /// A matching retrier that has used all its attempts does not fall through to a later retrier; the
+    /// failure goes to the first matching catcher, whose absent Output defaults to the error object.
+    #[tokio::test]
+    async fn an_exhausted_parallel_retrier_does_not_fall_through_to_a_later_retrier() {
+        let definition = r#"{"StartAt":"Fan","States":{
+            "Fan":{"Type":"Parallel",
+                "Retry":[
+                    {"ErrorEquals":["Boom"],"MaxAttempts":1},
+                    {"ErrorEquals":["States.ALL"],"MaxAttempts":3}
+                ],
+                "Catch":[{"ErrorEquals":["States.ALL"],"Next":"Recovered"}],
+                "Branches":[
+                    {"StartAt":"A","States":{"A":{"Type":"Pass","End":true}}}
+                ],
+                "End":true},
+            "Recovered":{"Type":"Pass","End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, mut activity) = started(&version, json!({}), "Fan");
+        activity.status.runtime = Some(ActivityRuntime::Parallel(ParallelActivityRuntime {
+            progress: ParallelActivityProgress {
+                attempt: 1,
+                started: 1,
+                succeeded: 0,
+                failed: 0,
+            },
+            attempt: 1,
+            retrier_attempts: vec![1, 0],
+            next_attempt_at: None,
+        }));
+        let failed = branch(
+            &run,
+            &activity,
+            0,
+            json!({}),
+            ExecutionState::Completed(Completion::Failed {
+                error: Some("Boom".to_string()),
+                cause: Some("bad".to_string()),
+            }),
+        );
+        let deps = seeded_with_fibers(&version, &run, &frame, &activity, vec![failed]).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            1,
+            "the exhausted retrier goes straight to the catcher"
+        );
+        let Object::Activity(completing) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(completing.status.runtime, None);
+        let ActivityState::Completing {
+            output,
+            continuation,
+            assigned,
+        } = &completing.status.state
+        else {
+            panic!(
+                "the caught state is completing: {:?}",
+                completing.status.state
+            );
+        };
+        assert_eq!(*output, json!({"Error":"Boom","Cause":"bad"}));
+        assert_eq!(
+            *continuation,
+            Continuation::Next(spica_asl::StatePath::root().state("Recovered"))
+        );
+        assert_eq!(*assigned, None);
+    }
+
+    /// A Parallel whose Arguments query fails retries without launching any branch, advances its attempt
+    /// when each retry is scheduled, and hands the exhausted failure to its catcher.
+    #[tokio::test]
+    async fn a_parallel_arguments_failure_retries_and_then_reaches_its_catcher() {
+        let definition = r#"{"StartAt":"Fan","States":{
+            "Fan":{"Type":"Parallel",
+                "Arguments":"{% $missingFunction() %}",
+                "Retry":[{
+                    "ErrorEquals":["States.QueryEvaluationError"],
+                    "IntervalSeconds":5,
+                    "MaxAttempts":2,
+                    "BackoffRate":2
+                }],
+                "Catch":[{"ErrorEquals":["States.QueryEvaluationError"],"Next":"Recovered"}],
+                "Branches":[
+                    {"StartAt":"A","States":{"A":{"Type":"Pass","End":true}}}
+                ],
+                "End":true},
+            "Recovered":{"Type":"Pass","End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, activity) = started(&version, json!({}), "Fan");
+        let (deps, _clock) =
+            seeded_with_fibers_at(&version, &run, &frame, &activity, Vec::new(), 100).await;
+        let batch = start_parallel_attempt(&deps, &activity.meta.key()).await;
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            1,
+            "scheduling an Arguments retry is one Activity write"
+        );
+        let Object::Activity(waiting) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(waiting.status.state, ActivityState::Running);
+        let Some(ActivityRuntime::Parallel(runtime)) = &waiting.status.runtime else {
+            panic!("the retry keeps its Parallel runtime");
+        };
+        assert_eq!(runtime.attempt, 2);
+        assert_eq!(runtime.progress.attempt, 1);
+        assert_eq!(runtime.progress.started, 0);
+        assert_eq!(runtime.retrier_attempts, vec![1]);
+        assert_eq!(runtime.next_attempt_at, Some(105));
+        let waiting = waiting.clone();
+
+        let (deps, _clock) =
+            seeded_with_fibers_at(&version, &run, &frame, &waiting, Vec::new(), 105).await;
+        let batch = stage(&reconcile(waiting.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            1,
+            "the next attempt records itself as started"
+        );
+        let Object::Activity(ready) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        let Some(ActivityRuntime::Parallel(runtime)) = &ready.status.runtime else {
+            panic!("the retry keeps its Parallel runtime");
+        };
+        assert_eq!(runtime.attempt, 2);
+        assert_eq!(runtime.progress.attempt, 2);
+        assert_eq!(runtime.next_attempt_at, Some(105));
+        let ready = ready.clone();
+
+        let (deps, _clock) =
+            seeded_with_fibers_at(&version, &run, &frame, &ready, Vec::new(), 105).await;
+        let batch = stage(&reconcile(ready.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            1,
+            "the next failed Arguments schedules another retry"
+        );
+        let Object::Activity(waiting) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        let Some(ActivityRuntime::Parallel(runtime)) = &waiting.status.runtime else {
+            panic!("the retry keeps its Parallel runtime");
+        };
+        assert_eq!(runtime.attempt, 3);
+        assert_eq!(runtime.progress.attempt, 2);
+        assert_eq!(runtime.retrier_attempts, vec![2]);
+        assert_eq!(runtime.next_attempt_at, Some(115));
+        let waiting = waiting.clone();
+
+        let (deps, _clock) =
+            seeded_with_fibers_at(&version, &run, &frame, &waiting, Vec::new(), 115).await;
+        let batch = stage(&reconcile(waiting.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            1,
+            "the last attempt records itself as started"
+        );
+        let Object::Activity(ready) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        let Some(ActivityRuntime::Parallel(runtime)) = &ready.status.runtime else {
+            panic!("the retry keeps its Parallel runtime");
+        };
+        assert_eq!(runtime.attempt, 3);
+        assert_eq!(runtime.progress.attempt, 3);
+        let ready = ready.clone();
+
+        let (deps, _clock) =
+            seeded_with_fibers_at(&version, &run, &frame, &ready, Vec::new(), 115).await;
+        let batch = stage(&reconcile(ready.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            1,
+            "the exhausted Arguments retry enters Completing for the catcher"
+        );
+        let Object::Activity(completing) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(completing.status.runtime, None);
+        let ActivityState::Completing {
+            output,
+            continuation,
+            assigned,
+        } = &completing.status.state
+        else {
+            panic!(
+                "the caught state is completing: {:?}",
+                completing.status.state
+            );
+        };
+        assert_eq!(output["Error"], json!("States.QueryEvaluationError"));
+        let cause = output["Cause"]
+            .as_str()
+            .expect("the caught error explains itself");
+        assert!(
+            cause.contains("$missingFunction"),
+            "the cause keeps the Arguments failure: {cause}"
+        );
+        assert_eq!(
+            *continuation,
+            Continuation::Next(spica_asl::StatePath::root().state("Recovered"))
+        );
+        assert_eq!(*assigned, None);
+    }
+
+    /// An Output query failure retries the whole Parallel: the attempt is recorded as failed and the
+    /// next attempt must clean up and rerun the branches instead of ending the step.
+    #[tokio::test]
+    async fn a_parallel_output_failure_retries_the_whole_parallel() {
+        let definition = r#"{"StartAt":"Fan","States":{
+            "Fan":{"Type":"Parallel",
+                "Output":"{% $missingFunction() %}",
+                "Retry":[{
+                    "ErrorEquals":["States.QueryEvaluationError"],
+                    "IntervalSeconds":5,
+                    "MaxAttempts":1
+                }],
+                "Branches":[
+                    {"StartAt":"A","States":{"A":{"Type":"Pass","End":true}}},
+                    {"StartAt":"B","States":{"B":{"Type":"Pass","End":true}}}
+                ],
+                "End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, mut activity) = started(&version, json!({}), "Fan");
+        parallel_attempt_started(&mut activity);
+        let first = branch(&run, &activity, 0, json!({}), succeeded(json!("a")));
+        let second = branch(&run, &activity, 1, json!({}), succeeded(json!("b")));
+        let (deps, _clock) =
+            seeded_with_fibers_at(&version, &run, &frame, &activity, vec![first, second], 100)
+                .await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "scheduling a retry is one Activity write");
+        let Object::Activity(waiting) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(waiting.status.state, ActivityState::Running);
+        let Some(ActivityRuntime::Parallel(runtime)) = &waiting.status.runtime else {
+            panic!("the retry keeps its Parallel runtime");
+        };
+        assert_eq!(runtime.attempt, 2);
+        assert_eq!(runtime.progress.attempt, 1);
+        assert_eq!(runtime.progress.succeeded, 2);
+        assert_eq!(runtime.retrier_attempts, vec![1]);
+        assert_eq!(runtime.next_attempt_at, Some(105));
+    }
+
+    /// An Assign query failure goes through the same Catch path, with the catcher replacing the state's
+    /// data boundary and routing to its Next.
+    #[tokio::test]
+    async fn a_parallel_assign_failure_catches_as_query_evaluation_error() {
+        let definition = r#"{"StartAt":"Fan","States":{
+            "Fan":{"Type":"Parallel",
+                "Output":{"ok":true},
+                "Assign":{"broken":"{% $missingFunction() %}"},
+                "Catch":[{"ErrorEquals":["States.QueryEvaluationError"],"Next":"Recovered"}],
+                "Branches":[
+                    {"StartAt":"A","States":{"A":{"Type":"Pass","End":true}}}
+                ],
+                "End":true},
+            "Recovered":{"Type":"Pass","End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, mut activity) = started(&version, json!({}), "Fan");
+        parallel_attempt_started(&mut activity);
+        let child = branch(&run, &activity, 0, json!({}), succeeded(json!("a")));
+        let deps = seeded_with_fibers(&version, &run, &frame, &activity, vec![child]).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            1,
+            "entering Completing for the catcher is one entry"
+        );
+        let Object::Activity(completing) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(completing.status.runtime, None);
+        let ActivityState::Completing {
+            output,
+            continuation,
+            assigned,
+        } = &completing.status.state
+        else {
+            panic!(
+                "the caught state is completing: {:?}",
+                completing.status.state
+            );
+        };
+        assert_eq!(output["Error"], json!("States.QueryEvaluationError"));
+        let cause = output["Cause"]
+            .as_str()
+            .expect("the caught error explains itself");
+        assert!(
+            cause.contains("Assign"),
+            "the cause names the field: {cause}"
+        );
+        assert_eq!(
+            *continuation,
+            Continuation::Next(spica_asl::StatePath::root().state("Recovered"))
+        );
+        assert_eq!(*assigned, None);
+    }
+
+    /// A catch expression that cannot be evaluated enters `Completing` as ASL's query evaluation error
+    /// instead of leaving the failed step running or writing a partial catcher result.
+    #[tokio::test]
+    async fn a_parallel_catch_output_failure_enters_completing_as_query_evaluation_error() {
+        let definition = r#"{"StartAt":"Fan","States":{
+            "Fan":{"Type":"Parallel",
+                "Catch":[{
+                    "ErrorEquals":["Boom"],
+                    "Next":"Recovered",
+                    "Output":"{% $missingFunction() %}"
+                }],
+                "Branches":[
+                    {"StartAt":"A","States":{"A":{"Type":"Pass","End":true}}}
+                ],
+                "End":true},
+            "Recovered":{"Type":"Pass","End":true}
+        }}"#;
+        let version = version("orders", definition);
+        let (run, frame, mut activity) = started(&version, json!({}), "Fan");
+        parallel_attempt_started(&mut activity);
+        let failed = branch(
+            &run,
+            &activity,
+            0,
+            json!({}),
+            ExecutionState::Completed(Completion::Failed {
+                error: Some("Boom".to_string()),
+                cause: Some("bad".to_string()),
+            }),
+        );
+        let deps = seeded_with_fibers(&version, &run, &frame, &activity, vec![failed]).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "entering Completing is one entry");
+        let Object::Activity(completing) = &events[0].object else {
+            panic!("the entry carries the Activity");
+        };
+        assert_eq!(completing.status.runtime, None);
+        let (error, cause) = failing_completing(completing);
+        assert_eq!(error.as_deref(), Some("States.QueryEvaluationError"));
+        let cause = cause.as_deref().expect("the failure explains itself");
+        assert!(
+            cause.contains("Output of the Catch"),
+            "the cause names the catch expression: {cause}"
+        );
     }
 
     /// A Task state freezes its request into a Job, owned by the step, that a worker can find.
