@@ -10,8 +10,9 @@ bench = []
 
 [dependencies]
 async-trait.workspace = true
+bilrost.workspace = true
 rocksdb.workspace = true
-# Rows and keys are stored as JSON, so their own types carry the encoding.
+# Keys and most rows are JSON; Job rows use bilrost so dynamic JSON serializes once on write.
 serde.workspace = true
 serde_json.workspace = true
 spica-protocol.workspace = true

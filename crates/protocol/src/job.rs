@@ -27,63 +27,80 @@ impl ObjectKindMarker for JobKind {
 /// the engine keeps partitioning by execution. Decide whether a hot resource is split into `(resource,
 /// sub-shard)` shards with fan-out polling, whether an attempt's arguments/limits are evaluated once or
 /// re-requested from the engine per attempt, and whether engine-side evaluation errors take part in retry.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, bilrost::Message)]
 pub struct Job {
+    #[bilrost(1)]
     pub meta: ObjectMeta<JobKind>,
+    #[bilrost(2)]
     pub spec: JobSpec,
+    #[bilrost(3)]
     pub status: JobStatus,
 }
 
 /// What the Task state asked for: which pool serves the work, with what payload, and any stop to carry out.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, bilrost::Message)]
 pub struct JobSpec {
     /// The resource workers poll for — the ASL `Resource`, taken literally. It is part of the request,
     /// not of the job's identity: a worker serves a pool of jobs, and any of them may claim this one.
+    #[bilrost(1)]
     pub resource: String,
     /// The evaluated `Arguments` for the current attempt: the payload a worker receives. Re-evaluated
     /// when the owning Task starts the next attempt, so every claim of one attempt reads the same request.
+    #[bilrost(tag(2), encoding(crate::bilrost_encoding::JsonValueEncoding))]
     pub arguments: Value,
     /// The Execution whose step created this Job. Resolution is by uid, so a recreated run is not
     /// followed.
+    #[bilrost(3)]
     pub execution: ObjectRef<ExecutionKind>,
     /// The stop the owning step asked for; the job's reconciler turns it into the terminal outcome.
+    #[bilrost(4)]
     pub stop: Option<StopCause>,
     /// The attempt the owning Task currently wants this job to run.
+    #[bilrost(5)]
     pub attempt: u32,
     /// How long a worker may hold the job before it must renew the claim, from the Task's
     /// `HeartbeatSeconds`. `None` holds the job until it settles or is stopped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[bilrost(6)]
     pub heartbeat_seconds: Option<i64>,
 }
 
 /// Where the job has got to.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, bilrost::Message)]
 pub struct JobStatus {
     /// The attempt this status belongs to. A different value from `spec.attempt` marks the status as an
     /// earlier attempt's residue that the job must reset before anyone reads or settles it.
+    #[bilrost(1)]
     pub attempt: u32,
+    #[bilrost(oneof(2, 3, 4, 5, 6))]
     pub state: JobState,
 }
 
 /// The job's lifecycle: claimable, claimed, and the outcomes a claim can settle as.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, bilrost::Oneof)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum JobState {
     /// Created and waiting for a worker to claim it.
+    #[default]
     Pending,
     /// Claimed by a worker, which may settle it while its hold lasts. The claim is the fence: only
     /// the worker holding it, before its hold ends, can report an outcome.
+    #[bilrost(2)]
     Running { claim: JobClaim },
     /// The worker handed back `output`.
+    #[bilrost(tag(3), encoding(crate::bilrost_encoding::JsonValueEncoding))]
     Completed { output: Value },
     /// The worker reported the job as failed; the Task state reads the error and cause.
+    #[bilrost(tag(4), message)]
     Failed {
         error: String,
         cause: Option<String>,
     },
     /// The owning Activity's stop reached the job before a worker settled it.
+    #[bilrost(tag(5), message)]
     Cancelled,
     /// The engine stopped the job; the termination is what the state's owner reads.
+    #[bilrost(6)]
     Terminated { termination: Termination },
 }
 
@@ -93,13 +110,15 @@ pub enum JobState {
 /// `Running` under the same worker and before `lease_until`, when one is set. An expired claim is released
 /// rather than settled, so a worker that stopped renewing does not leave the work claimed forever; a claim
 /// without a lease never expires and is held until the job settles or is stopped.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, bilrost::Message)]
 pub struct JobClaim {
     /// The worker that claimed the job — a pool label, not an engine identity.
+    #[bilrost(1)]
     pub worker: String,
     /// The Unix second the hold ends. The job becomes claimable again once it passes unsettled; `None`
     /// when the job's Task declares no heartbeat, so the hold lasts until the job leaves Running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[bilrost(2)]
     pub lease_until: Option<i64>,
 }
 
