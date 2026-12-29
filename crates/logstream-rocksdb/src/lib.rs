@@ -197,41 +197,45 @@ impl LogReadStream for RocksDbLogReadStream {
                 return Ok(None);
             }
 
+            // Snapshot the tail before reading the entry. A batch commits before the tail advances, so a
+            // tail past `next` guarantees the entry is visible; reading first and checking the tail after
+            // could miss a batch committed in between and report a false corruption.
+            let written = self.next < *self.tail.borrow();
+            if !written {
+                match self.end {
+                    ReadEnd::Inclusive(_) => return Ok(None),
+                    ReadEnd::Tail => {
+                        if self.tail.changed().await.is_err() {
+                            return Err(LogError::Unavailable(
+                                "the log closed while a reader was following its tail".to_string(),
+                            ));
+                        }
+                        continue;
+                    }
+                }
+            }
             let bytes = self
                 .db
                 .get_cf(cf(&self.db), self.next.as_u64().to_be_bytes())
                 .map_err(|error| {
                     LogError::Unavailable(format!("reading LSN {}: {error}", self.next))
+                })?
+                .ok_or_else(|| {
+                    LogError::Corrupt(format!(
+                        "LSN {} is below the tail but has no entry",
+                        self.next
+                    ))
                 })?;
-            if let Some(bytes) = bytes {
-                let stored = <StoredRecord as prost::Message>::decode(bytes.as_slice()).map_err(
-                    |error| LogError::Corrupt(format!("decoding LSN {}: {error}", self.next)),
-                )?;
-                let entry = LogEntry {
-                    lsn: self.next,
-                    record: stored.into(),
-                };
-                self.next = self.next.next();
-                return Ok(Some(entry));
-            }
-
-            let tail = *self.tail.borrow();
-            if self.next < tail {
-                return Err(LogError::Corrupt(format!(
-                    "LSN {} is below the tail but has no entry",
-                    self.next
-                )));
-            }
-            match self.end {
-                ReadEnd::Inclusive(_) => return Ok(None),
-                ReadEnd::Tail => {
-                    if self.tail.changed().await.is_err() {
-                        return Err(LogError::Unavailable(
-                            "the log closed while a reader was following its tail".to_string(),
-                        ));
-                    }
-                }
-            }
+            let stored =
+                <StoredRecord as prost::Message>::decode(bytes.as_slice()).map_err(|error| {
+                    LogError::Corrupt(format!("decoding LSN {}: {error}", self.next))
+                })?;
+            let entry = LogEntry {
+                lsn: self.next,
+                record: stored.into(),
+            };
+            self.next = self.next.next();
+            return Ok(Some(entry));
         }
     }
 }
