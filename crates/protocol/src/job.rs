@@ -21,6 +21,12 @@ impl ObjectKindMarker for JobKind {
 /// worker and the engine have done with that attempt. The owning step records a stop on `spec` and marks
 /// the job for deletion while workers claim and settle by key; the committer serializes those writes on
 /// the job's key, and the job's own reconciler carries out the stop or removes it.
+///
+/// TODO: the Job data plane is slated to become its own service, partitioned by `resource`: polling claims
+/// within one resource avoids cross-partition scans that execution-partitioned storage would force, while
+/// the engine keeps partitioning by execution. Decide whether a hot resource is split into `(resource,
+/// sub-shard)` shards with fan-out polling, whether an attempt's arguments/limits are evaluated once or
+/// re-requested from the engine per attempt, and whether engine-side evaluation errors take part in retry.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Job {
     pub meta: ObjectMeta<JobKind>,

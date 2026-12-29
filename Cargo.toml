@@ -22,6 +22,7 @@ publish = ["mirror"]
 async-channel = "2"
 async-trait = "0.1"
 bytes = "1"
+criterion = "0.5"
 chrono = "0.4"
 jsonata-core = "2"
 jsonptr = { version = "0.8", features = ["serde"] }

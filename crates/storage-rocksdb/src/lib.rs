@@ -6,15 +6,18 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use rocksdb::{
-    ColumnFamily, IteratorMode, OptimisticTransactionDB, Options, ReadOptions,
+    ColumnFamily, Direction, IteratorMode, OptimisticTransactionDB, Options, ReadOptions,
     SnapshotWithThreadMode, Transaction as RocksTransaction,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use spica_protocol::{
-    Activity, Execution, ExecutionError, Fiber, Flow, FlowVersion, Job, ObjectKey,
+    Activity, Execution, ExecutionError, Fiber, FiberOwner, Flow, FlowVersion, Job, ObjectKey,
+    ObjectKind, RawObjectRef,
 };
+#[cfg(feature = "bench")]
+use spica_protocol::{ObjectName, PlainName};
 use spica_storage::{ActivityFilter, FiberFilter, JobFilter, Storage, Transaction};
 
 const FLOWS: &str = "flows";
@@ -23,6 +26,8 @@ const EXECUTIONS: &str = "executions";
 const FIBERS: &str = "fibers";
 const ACTIVITIES: &str = "activities";
 const JOBS: &str = "jobs";
+/// Parent-to-children secondary index: `(parentRef, childKind, childKey)` maps to no value.
+const CHILDREN: &str = "children";
 /// The cursor and generated-name high-water, written together with the rows they describe.
 const META: &str = "meta";
 const CURSOR_KEY: &[u8] = b"cursor";
@@ -50,6 +55,7 @@ impl RocksDbStorage {
                 FIBERS,
                 ACTIVITIES,
                 JOBS,
+                CHILDREN,
                 META,
             ],
         )
@@ -76,15 +82,99 @@ impl RocksDbStorage {
     }
 
     fn list_rows<T: DeserializeOwned>(&self, kind: &str) -> Result<Vec<T>, ExecutionError> {
-        self.db
-            .iterator_cf(self.cf(kind), IteratorMode::Start)
-            .map(|entry| {
-                let (_, bytes) = entry
-                    .map_err(|error| ExecutionError::Storage(format!("scanning rows: {error}")))?;
+        let mut rows = Vec::new();
+        for entry in self.db.iterator_cf(self.cf(kind), IteratorMode::Start) {
+            let (_, bytes) = entry
+                .map_err(|error| ExecutionError::Storage(format!("scanning rows: {error}")))?;
+            rows.push(
                 serde_json::from_slice(&bytes)
-                    .map_err(|error| ExecutionError::Storage(format!("decoding a row: {error}")))
-            })
-            .collect()
+                    .map_err(|error| ExecutionError::Storage(format!("decoding a row: {error}")))?,
+            );
+        }
+        Ok(rows)
+    }
+
+    fn list_children<T: DeserializeOwned>(
+        &self,
+        parent: Option<&RawObjectRef>,
+        child_kind: ObjectKind,
+        primary_kind: &str,
+    ) -> Result<Vec<T>, ExecutionError> {
+        let Some(parent) = parent else {
+            return self.list_rows(primary_kind);
+        };
+        let prefix = child_index_prefix(parent, child_kind)?;
+        let mut child_keys = Vec::new();
+        for entry in self.db.iterator_cf(
+            self.cf(CHILDREN),
+            IteratorMode::From(&prefix, Direction::Forward),
+        ) {
+            let (key, _) = entry
+                .map_err(|error| ExecutionError::Storage(format!("scanning children: {error}")))?;
+            if !key.starts_with(&prefix) {
+                break;
+            }
+            child_keys.push(key[prefix.len()..].to_vec());
+        }
+        let primary = self.cf(primary_kind);
+        let mut rows = Vec::with_capacity(child_keys.len());
+        for child_key in child_keys {
+            let bytes = self
+                .db
+                .get_cf(primary, &child_key)
+                .map_err(|error| ExecutionError::Storage(format!("reading a child: {error}")))?
+                .ok_or_else(|| {
+                    ExecutionError::Storage(
+                        "a child index entry points at a missing row".to_string(),
+                    )
+                })?;
+            rows.push(
+                serde_json::from_slice(&bytes)
+                    .map_err(|error| ExecutionError::Storage(format!("decoding a row: {error}")))?,
+            );
+        }
+        Ok(rows)
+    }
+
+    #[cfg(feature = "bench")]
+    fn list_rows_scoped<T: DeserializeOwned>(
+        &self,
+        kind: &str,
+        prefix: Option<&[u8]>,
+    ) -> Result<Vec<T>, ExecutionError> {
+        let mode = match prefix {
+            Some(prefix) => IteratorMode::From(prefix, Direction::Forward),
+            None => IteratorMode::Start,
+        };
+        let mut rows = Vec::new();
+        for entry in self.db.iterator_cf(self.cf(kind), mode) {
+            let (key, bytes) = entry
+                .map_err(|error| ExecutionError::Storage(format!("scanning rows: {error}")))?;
+            if prefix.is_some_and(|prefix| !key.starts_with(prefix)) {
+                break;
+            }
+            rows.push(
+                serde_json::from_slice(&bytes)
+                    .map_err(|error| ExecutionError::Storage(format!("decoding a row: {error}")))?,
+            );
+        }
+        Ok(rows)
+    }
+
+    /// The retired execution-prefix query, kept behind the `bench` feature for side-by-side measurement.
+    #[cfg(feature = "bench")]
+    pub async fn list_jobs_with_execution_prefix(
+        &self,
+        filter: JobFilter,
+    ) -> Result<Vec<Job>, ExecutionError> {
+        let prefix = job_prefix(&filter)?;
+        let mut jobs: Vec<Job> = self
+            .list_rows_scoped(JOBS, prefix.as_deref())?
+            .into_iter()
+            .filter(|job| filter.matches(job))
+            .collect();
+        jobs.sort_by_key(|job| job.meta.key());
+        Ok(jobs)
     }
 
     fn read_counter(&self, key: &[u8], what: &str) -> Result<u64, ExecutionError> {
@@ -127,6 +217,115 @@ fn read_encoded(
 ) -> Result<Option<Vec<u8>>, ExecutionError> {
     db.get_cf(cf, encode(key)?)
         .map_err(|error| ExecutionError::Storage(format!("reading {key}: {error}")))
+}
+
+#[cfg(feature = "bench")]
+fn execution_prefix(kind: ObjectKind, execution: &PlainName) -> Result<Vec<u8>, ExecutionError> {
+    // The primary key serializes ObjectKey as JSON with the name last, so removing the closing quote and
+    // brace before appending the dot selects exactly this execution's generated children.
+    let mut prefix = encode(&ObjectKey::new(kind, ObjectName::Plain(execution.clone())))?;
+    prefix.truncate(prefix.len() - 2);
+    prefix.push(b'.');
+    Ok(prefix)
+}
+
+#[cfg(feature = "bench")]
+fn job_prefix(filter: &JobFilter) -> Result<Option<Vec<u8>>, ExecutionError> {
+    let base = filter
+        .execution()
+        .map(|execution| execution.name().base())
+        .or_else(|| {
+            filter
+                .owner()
+                .and_then(|owner| owner.name().as_generated())
+                .map(|name| name.base())
+        });
+    base.map(|base| execution_prefix(ObjectKind::Job, base))
+        .transpose()
+}
+
+fn child_index_prefix(
+    parent: &RawObjectRef,
+    child_kind: ObjectKind,
+) -> Result<Vec<u8>, ExecutionError> {
+    // Parent and child JSON can share a prefix between incarnations or names, so NUL separators and the
+    // child kind keep each parent/kind range exact; the suffix is the primary key bytes for a point read.
+    let mut prefix = encode(parent)?;
+    prefix.push(0);
+    prefix.extend_from_slice(child_kind.as_str().as_bytes());
+    prefix.push(0);
+    Ok(prefix)
+}
+
+fn child_index_key(
+    parent: &RawObjectRef,
+    child_kind: ObjectKind,
+    child_key: &ObjectKey,
+) -> Result<Vec<u8>, ExecutionError> {
+    let mut key = child_index_prefix(parent, child_kind)?;
+    key.extend_from_slice(&encode(child_key)?);
+    Ok(key)
+}
+
+fn fiber_index_keys(fiber: &Fiber) -> Result<Vec<Vec<u8>>, ExecutionError> {
+    let parent = match &fiber.meta.owner {
+        FiberOwner::Execution(owner) => owner.clone().into_raw(),
+        FiberOwner::Activity(owner) => owner.clone().into_raw(),
+    };
+    Ok(vec![child_index_key(
+        &parent,
+        ObjectKind::Fiber,
+        &fiber.meta.key(),
+    )?])
+}
+
+fn activity_index_keys(activity: &Activity) -> Result<Vec<Vec<u8>>, ExecutionError> {
+    let owner = activity.meta.owner.clone().into_raw();
+    let execution = activity.spec.execution.clone().into_raw();
+    let key = activity.meta.key();
+    Ok(vec![
+        child_index_key(&owner, ObjectKind::Activity, &key)?,
+        child_index_key(&execution, ObjectKind::Activity, &key)?,
+    ])
+}
+
+fn job_index_keys(job: &Job) -> Result<Vec<Vec<u8>>, ExecutionError> {
+    let owner = job.meta.owner.clone().into_raw();
+    let execution = job.spec.execution.clone().into_raw();
+    let key = job.meta.key();
+    Ok(vec![
+        child_index_key(&owner, ObjectKind::Job, &key)?,
+        child_index_key(&execution, ObjectKind::Job, &key)?,
+    ])
+}
+
+fn fiber_child_parent(filter: &FiberFilter) -> Option<RawObjectRef> {
+    filter.owner().map(|owner| match owner {
+        FiberOwner::Execution(execution) => execution.clone().into_raw(),
+        FiberOwner::Activity(activity) => activity.clone().into_raw(),
+    })
+}
+
+fn activity_child_parent(filter: &ActivityFilter) -> Option<RawObjectRef> {
+    filter
+        .owner()
+        .map(|owner| owner.clone().into_raw())
+        .or_else(|| {
+            filter
+                .execution()
+                .map(|execution| execution.clone().into_raw())
+        })
+}
+
+fn job_child_parent(filter: &JobFilter) -> Option<RawObjectRef> {
+    filter
+        .owner()
+        .map(|owner| owner.clone().into_raw())
+        .or_else(|| {
+            filter
+                .execution()
+                .map(|execution| execution.clone().into_raw())
+        })
 }
 
 fn decode_counter(bytes: &[u8], what: &str) -> Result<u64, ExecutionError> {
@@ -176,8 +375,9 @@ impl Storage for RocksDbStorage {
     }
 
     async fn list_fibers(&self, filter: FiberFilter) -> Result<Vec<Fiber>, ExecutionError> {
+        let parent = fiber_child_parent(&filter);
         let mut fibers: Vec<Fiber> = self
-            .list_rows(FIBERS)?
+            .list_children(parent.as_ref(), ObjectKind::Fiber, FIBERS)?
             .into_iter()
             .filter(|fiber| filter.matches(fiber))
             .collect();
@@ -193,8 +393,9 @@ impl Storage for RocksDbStorage {
         &self,
         filter: ActivityFilter,
     ) -> Result<Vec<Activity>, ExecutionError> {
+        let parent = activity_child_parent(&filter);
         let mut activities: Vec<Activity> = self
-            .list_rows::<Activity>(ACTIVITIES)?
+            .list_children(parent.as_ref(), ObjectKind::Activity, ACTIVITIES)?
             .into_iter()
             .filter(|activity| filter.matches(activity))
             .collect();
@@ -207,8 +408,9 @@ impl Storage for RocksDbStorage {
     }
 
     async fn list_jobs(&self, filter: JobFilter) -> Result<Vec<Job>, ExecutionError> {
+        let parent = job_child_parent(&filter);
         let mut jobs: Vec<Job> = self
-            .list_rows(JOBS)?
+            .list_children(parent.as_ref(), ObjectKind::Job, JOBS)?
             .into_iter()
             .filter(|job| filter.matches(job))
             .collect();
@@ -300,15 +502,64 @@ impl RocksDbTransaction<'_> {
     }
 
     fn list_rows<T: DeserializeOwned>(&mut self, kind: &str) -> Result<Vec<T>, ExecutionError> {
-        self.transaction
-            .iterator_cf_opt(self.cf(kind), self.read_options(), IteratorMode::Start)
-            .map(|entry| {
-                let (_, bytes) = entry
-                    .map_err(|error| ExecutionError::Storage(format!("scanning rows: {error}")))?;
+        let mut rows = Vec::new();
+        for entry in self.transaction.iterator_cf_opt(
+            self.cf(kind),
+            self.read_options(),
+            IteratorMode::Start,
+        ) {
+            let (_, bytes) = entry
+                .map_err(|error| ExecutionError::Storage(format!("scanning rows: {error}")))?;
+            rows.push(
                 serde_json::from_slice(&bytes)
-                    .map_err(|error| ExecutionError::Storage(format!("decoding a row: {error}")))
-            })
-            .collect()
+                    .map_err(|error| ExecutionError::Storage(format!("decoding a row: {error}")))?,
+            );
+        }
+        Ok(rows)
+    }
+
+    fn list_children<T: DeserializeOwned>(
+        &mut self,
+        parent: Option<&RawObjectRef>,
+        child_kind: ObjectKind,
+        primary_kind: &str,
+    ) -> Result<Vec<T>, ExecutionError> {
+        let Some(parent) = parent else {
+            return self.list_rows(primary_kind);
+        };
+        let prefix = child_index_prefix(parent, child_kind)?;
+        let mut child_keys = Vec::new();
+        for entry in self.transaction.iterator_cf_opt(
+            self.cf(CHILDREN),
+            self.read_options(),
+            IteratorMode::From(&prefix, Direction::Forward),
+        ) {
+            let (key, _) = entry
+                .map_err(|error| ExecutionError::Storage(format!("scanning children: {error}")))?;
+            if !key.starts_with(&prefix) {
+                break;
+            }
+            child_keys.push(key[prefix.len()..].to_vec());
+        }
+        let options = self.read_options();
+        let primary = self.cf(primary_kind);
+        let mut rows = Vec::with_capacity(child_keys.len());
+        for child_key in child_keys {
+            let bytes = self
+                .transaction
+                .get_cf_opt(primary, &child_key, &options)
+                .map_err(|error| ExecutionError::Storage(format!("reading a child: {error}")))?
+                .ok_or_else(|| {
+                    ExecutionError::Storage(
+                        "a child index entry points at a missing row".to_string(),
+                    )
+                })?;
+            rows.push(
+                serde_json::from_slice(&bytes)
+                    .map_err(|error| ExecutionError::Storage(format!("decoding a row: {error}")))?,
+            );
+        }
+        Ok(rows)
     }
 
     fn put_row<T: Serialize>(
@@ -328,6 +579,58 @@ impl RocksDbTransaction<'_> {
             .map_err(|error| {
                 ExecutionError::Storage(format!("staging the removal of {key}: {error}"))
             })
+    }
+
+    fn stage_child_index_changes(
+        &mut self,
+        old: &[Vec<u8>],
+        new: &[Vec<u8>],
+    ) -> Result<(), ExecutionError> {
+        for key in old.iter().filter(|key| !new.contains(key)) {
+            self.transaction
+                .delete_cf(self.cf(CHILDREN), key.as_slice())
+                .map_err(|error| {
+                    ExecutionError::Storage(format!("staging a child index removal: {error}"))
+                })?;
+        }
+        for key in new.iter().filter(|key| !old.contains(key)) {
+            self.transaction
+                .put_cf(self.cf(CHILDREN), key.as_slice(), b"")
+                .map_err(|error| {
+                    ExecutionError::Storage(format!("staging a child index entry: {error}"))
+                })?;
+        }
+        Ok(())
+    }
+
+    fn put_indexed_row<T: Serialize + DeserializeOwned>(
+        &mut self,
+        kind: &str,
+        row: &T,
+        key: &ObjectKey,
+        index_keys: fn(&T) -> Result<Vec<Vec<u8>>, ExecutionError>,
+    ) -> Result<(), ExecutionError> {
+        let old_keys = match self.read_row::<T>(kind, key)? {
+            Some(old) => index_keys(&old)?,
+            None => Vec::new(),
+        };
+        let new_keys = index_keys(row)?;
+        self.stage_child_index_changes(&old_keys, &new_keys)?;
+        self.put_row(kind, row, key)
+    }
+
+    fn delete_indexed_row<T: DeserializeOwned>(
+        &mut self,
+        kind: &str,
+        key: &ObjectKey,
+        index_keys: fn(&T) -> Result<Vec<Vec<u8>>, ExecutionError>,
+    ) -> Result<(), ExecutionError> {
+        let old_keys = match self.read_row::<T>(kind, key)? {
+            Some(old) => index_keys(&old)?,
+            None => Vec::new(),
+        };
+        self.stage_child_index_changes(&old_keys, &[])?;
+        self.delete_row(kind, key)
     }
 }
 
@@ -374,8 +677,9 @@ impl Transaction for RocksDbTransaction<'_> {
     }
 
     async fn list_fibers(&mut self, filter: FiberFilter) -> Result<Vec<Fiber>, ExecutionError> {
+        let parent = fiber_child_parent(&filter);
         let mut fibers: Vec<Fiber> = self
-            .list_rows(FIBERS)?
+            .list_children(parent.as_ref(), ObjectKind::Fiber, FIBERS)?
             .into_iter()
             .filter(|fiber| filter.matches(fiber))
             .collect();
@@ -391,8 +695,9 @@ impl Transaction for RocksDbTransaction<'_> {
         &mut self,
         filter: ActivityFilter,
     ) -> Result<Vec<Activity>, ExecutionError> {
+        let parent = activity_child_parent(&filter);
         let mut activities: Vec<Activity> = self
-            .list_rows::<Activity>(ACTIVITIES)?
+            .list_children(parent.as_ref(), ObjectKind::Activity, ACTIVITIES)?
             .into_iter()
             .filter(|activity| filter.matches(activity))
             .collect();
@@ -405,8 +710,9 @@ impl Transaction for RocksDbTransaction<'_> {
     }
 
     async fn list_jobs(&mut self, filter: JobFilter) -> Result<Vec<Job>, ExecutionError> {
+        let parent = job_child_parent(&filter);
         let mut jobs: Vec<Job> = self
-            .list_rows::<Job>(JOBS)?
+            .list_children(parent.as_ref(), ObjectKind::Job, JOBS)?
             .into_iter()
             .filter(|job| filter.matches(job))
             .collect();
@@ -467,29 +773,29 @@ impl Transaction for RocksDbTransaction<'_> {
 
     fn put_fiber(&mut self, fiber: Fiber) -> Result<(), ExecutionError> {
         let key = fiber.meta.key();
-        self.put_row(FIBERS, &fiber, &key)
+        self.put_indexed_row(FIBERS, &fiber, &key, fiber_index_keys)
     }
 
     fn delete_fiber(&mut self, key: &ObjectKey) -> Result<(), ExecutionError> {
-        self.delete_row(FIBERS, key)
+        self.delete_indexed_row(FIBERS, key, fiber_index_keys)
     }
 
     fn put_activity(&mut self, activity: Activity) -> Result<(), ExecutionError> {
         let key = activity.meta.key();
-        self.put_row(ACTIVITIES, &activity, &key)
+        self.put_indexed_row(ACTIVITIES, &activity, &key, activity_index_keys)
     }
 
     fn delete_activity(&mut self, key: &ObjectKey) -> Result<(), ExecutionError> {
-        self.delete_row(ACTIVITIES, key)
+        self.delete_indexed_row(ACTIVITIES, key, activity_index_keys)
     }
 
     fn put_job(&mut self, job: Job) -> Result<(), ExecutionError> {
         let key = job.meta.key();
-        self.put_row(JOBS, &job, &key)
+        self.put_indexed_row(JOBS, &job, &key, job_index_keys)
     }
 
     fn delete_job(&mut self, key: &ObjectKey) -> Result<(), ExecutionError> {
-        self.delete_row(JOBS, key)
+        self.delete_indexed_row(JOBS, key, job_index_keys)
     }
 
     async fn commit(
@@ -578,6 +884,11 @@ mod tests {
         )
     }
 
+    fn generated(base: &str, sequence: u64) -> ObjectName {
+        let base = ObjectName::new(base).expect("the fixture name is valid");
+        ObjectName::generated_sequence(base.base(), sequence)
+    }
+
     fn activity(owner: &ObjectRef<FiberKind>, name: &str, uid: u64) -> Activity {
         Activity {
             meta: ObjectMeta::<ActivityKind>::new(
@@ -606,9 +917,17 @@ mod tests {
     }
 
     fn fiber(owner: &FiberOwner, name: &str, uid: u64) -> Fiber {
+        named_fiber(
+            owner,
+            ObjectName::new(name).expect("the fixture name is valid"),
+            uid,
+        )
+    }
+
+    fn named_fiber(owner: &FiberOwner, name: ObjectName, uid: u64) -> Fiber {
         Fiber {
             meta: ObjectMeta::<FiberKind>::new(
-                ObjectName::new(name).expect("the fixture name is valid"),
+                name,
                 ObjectUid::from(u128::from(uid)),
                 100,
                 owner.clone(),
@@ -645,8 +964,15 @@ mod tests {
     }
 
     fn job_owned_by(owner: &ObjectRef<ActivityKind>, uid: u64) -> Job {
-        let execution = ObjectName::new("run-1").expect("the fixture name is valid");
-        let name = ObjectName::generated_sequence(execution.base(), uid);
+        named_job(owner, run_execution(1), generated("run-1", uid), uid)
+    }
+
+    fn named_job(
+        owner: &ObjectRef<ActivityKind>,
+        execution: ObjectRef<ExecutionKind>,
+        name: ObjectName,
+        uid: u64,
+    ) -> Job {
         Job {
             meta: ObjectMeta::<JobKind>::new(
                 name,
@@ -657,7 +983,7 @@ mod tests {
             spec: JobSpec {
                 resource: "pool".to_string(),
                 arguments: json!({}),
-                execution: run_execution(1),
+                execution,
                 stop: None,
                 attempt: 1,
                 heartbeat_seconds: None,
@@ -900,10 +1226,13 @@ mod tests {
         let recreated_fiber = ObjectRef::<FiberKind>::new(run, ObjectUid::from(2u128));
         let execution = run_execution(1);
         let recreated = run_execution(2);
-        let first = activity(&owner, "activity-1", 1);
+        let mut first = activity(&owner, "activity-1", 1);
+        first.meta.name = generated("run-1", 1);
         let mut foreign = activity(&recreated_fiber, "activity-2", 2);
         foreign.spec.execution = recreated;
-        let second = activity(&owner, "activity-3", 3);
+        foreign.meta.name = generated("run-1", 2);
+        let mut second = activity(&owner, "activity-3", 3);
+        second.meta.name = generated("run-1", 3);
         let mut transaction = storage.begin_write().expect("the transaction opens");
         transaction
             .put_activity(second.clone())
@@ -924,7 +1253,8 @@ mod tests {
             vec![first.clone(), second.clone()]
         );
 
-        let staged = activity(&owner, "activity-4", 4);
+        let mut staged = activity(&owner, "activity-4", 4);
+        staged.meta.name = generated("run-1", 4);
         let mut transaction = storage.begin_write().expect("the transaction opens");
         transaction
             .put_activity(staged.clone())
@@ -937,6 +1267,300 @@ mod tests {
             vec![first, second, staged],
             "a staged row of the execution is visible to the filtered list"
         );
+    }
+
+    /// Child index lookups select only the exact owner or execution reference, including its uid, while
+    /// `matches` keeps enforcing the pinned references.
+    #[tokio::test]
+    async fn owner_and_execution_filters_match_only_the_pinned_incarnation() {
+        let dir = tempfile::tempdir().expect("a temporary directory is available");
+        let storage = RocksDbStorage::open(dir.path()).expect("the projection opens");
+        let execution = ObjectRef::<ExecutionKind>::new(
+            ObjectName::new("run-1").expect("the fixture name is valid"),
+            ObjectUid::from(1u128),
+        );
+        let same_name_other_incarnation = ObjectRef::<ExecutionKind>::new(
+            ObjectName::new("run-1").expect("the fixture name is valid"),
+            ObjectUid::from(2u128),
+        );
+        let other_execution = ObjectRef::<ExecutionKind>::new(
+            ObjectName::new("run-10").expect("the fixture name is valid"),
+            ObjectUid::from(3u128),
+        );
+        let owner = ObjectRef::<ActivityKind>::new(generated("run-1", 1), ObjectUid::from(1u128));
+        let recreated_owner =
+            ObjectRef::<ActivityKind>::new(generated("run-1", 1), ObjectUid::from(2u128));
+        let other_owner =
+            ObjectRef::<ActivityKind>::new(generated("run-10", 1), ObjectUid::from(3u128));
+
+        let first = named_job(&owner, execution.clone(), generated("run-1", 2), 2);
+        let second = named_job(&owner, execution.clone(), generated("run-1", 3), 3);
+        let foreign_incarnation = named_job(
+            &recreated_owner,
+            same_name_other_incarnation,
+            generated("run-1", 4),
+            4,
+        );
+        let foreign_execution = named_job(&other_owner, other_execution, generated("run-10", 2), 5);
+
+        let mut transaction = storage.begin_write().expect("the transaction opens");
+        for job in [
+            second.clone(),
+            foreign_execution.clone(),
+            first.clone(),
+            foreign_incarnation,
+        ] {
+            transaction.put_job(job).expect("the stage succeeds");
+        }
+        transaction.commit(1, 0).await.expect("the commit succeeds");
+
+        assert_eq!(
+            storage
+                .list_jobs(JobFilter::owned_by(owner.clone()))
+                .await
+                .expect("the read succeeds"),
+            vec![first.clone(), second.clone()]
+        );
+        assert_eq!(
+            storage
+                .list_jobs(JobFilter::in_execution(execution.clone()))
+                .await
+                .expect("the read succeeds"),
+            vec![first.clone(), second.clone()]
+        );
+
+        let staged = named_job(&owner, execution, generated("run-1", 5), 6);
+        let mut transaction = storage.begin_write().expect("the transaction opens");
+        transaction
+            .put_job(staged.clone())
+            .expect("the stage succeeds");
+        assert_eq!(
+            transaction
+                .list_jobs(JobFilter::owned_by(owner))
+                .await
+                .expect("the read succeeds"),
+            vec![first.clone(), second.clone(), staged.clone()],
+            "a staged job of the execution is visible through the child index"
+        );
+        assert_eq!(
+            transaction
+                .list_jobs(JobFilter::in_execution(staged.spec.execution.clone()))
+                .await
+                .expect("the read succeeds"),
+            vec![first, second, staged],
+            "a staged job is visible to its execution filter"
+        );
+    }
+
+    /// Fiber owner lookups select only the exact Activity reference; a fiber belonging to `run-10` must
+    /// not be returned for a `run-1` Activity.
+    #[tokio::test]
+    async fn fiber_owner_filters_match_only_the_pinned_owner() {
+        let dir = tempfile::tempdir().expect("a temporary directory is available");
+        let storage = RocksDbStorage::open(dir.path()).expect("the projection opens");
+        let owner = ObjectRef::<ActivityKind>::new(generated("run-1", 1), ObjectUid::from(1u128));
+        let other_owner =
+            ObjectRef::<ActivityKind>::new(generated("run-10", 1), ObjectUid::from(2u128));
+        let owner = FiberOwner::Activity(owner);
+        let other_owner = FiberOwner::Activity(other_owner);
+
+        let first = named_fiber(&owner, generated("run-1", 2), 2);
+        let foreign = named_fiber(&other_owner, generated("run-10", 2), 3);
+        let second = named_fiber(&owner, generated("run-1", 3), 4);
+
+        let mut transaction = storage.begin_write().expect("the transaction opens");
+        for fiber in [second.clone(), foreign, first.clone()] {
+            transaction.put_fiber(fiber).expect("the stage succeeds");
+        }
+        transaction.commit(1, 0).await.expect("the commit succeeds");
+
+        assert_eq!(
+            storage
+                .list_fibers(FiberFilter::owned_by(owner.clone()))
+                .await
+                .expect("the read succeeds"),
+            vec![first.clone(), second.clone()]
+        );
+
+        let staged = named_fiber(&owner, generated("run-1", 4), 5);
+        let mut transaction = storage.begin_write().expect("the transaction opens");
+        transaction
+            .put_fiber(staged.clone())
+            .expect("the stage succeeds");
+        assert_eq!(
+            transaction
+                .list_fibers(FiberFilter::owned_by(owner))
+                .await
+                .expect("the read succeeds"),
+            vec![first, second, staged],
+            "a staged fiber of the execution is visible through the child index"
+        );
+    }
+
+    /// The child index follows owner and execution changes, removes entries on delete, and survives
+    /// reopening beside the rows it was committed with.
+    #[tokio::test]
+    async fn child_index_tracks_updates_deletes_and_reopen() {
+        let dir = tempfile::tempdir().expect("a temporary directory is available");
+        let storage = RocksDbStorage::open(dir.path()).expect("the projection opens");
+        let first_execution = run_execution(1);
+        let second_execution = run_execution(2);
+        let first_owner =
+            ObjectRef::<ActivityKind>::new(generated("run-1", 1), ObjectUid::from(1u128));
+        let second_owner =
+            ObjectRef::<ActivityKind>::new(generated("run-1", 2), ObjectUid::from(2u128));
+        let first = named_job(
+            &first_owner,
+            first_execution.clone(),
+            generated("run-1", 3),
+            3,
+        );
+        let mut transaction = storage.begin_write().expect("the transaction opens");
+        transaction
+            .put_job(first.clone())
+            .expect("the stage succeeds");
+        transaction.commit(1, 0).await.expect("the commit succeeds");
+        drop(storage);
+
+        let storage = RocksDbStorage::open(dir.path()).expect("the projection reopens");
+        assert_eq!(
+            storage
+                .list_jobs(JobFilter::owned_by(first_owner.clone()))
+                .await
+                .expect("the read succeeds"),
+            vec![first.clone()],
+            "the owner index survived reopening"
+        );
+        assert_eq!(
+            storage
+                .list_jobs(JobFilter::in_execution(first_execution.clone()))
+                .await
+                .expect("the read succeeds"),
+            vec![first.clone()],
+            "the execution index survived reopening"
+        );
+
+        let updated = named_job(
+            &second_owner,
+            second_execution.clone(),
+            generated("run-1", 3),
+            3,
+        );
+        let mut transaction = storage.begin_write().expect("the transaction opens");
+        transaction
+            .put_job(updated.clone())
+            .expect("the stage succeeds");
+        assert!(
+            transaction
+                .list_jobs(JobFilter::owned_by(first_owner.clone()))
+                .await
+                .expect("the read succeeds")
+                .is_empty(),
+            "the old owner entry is gone inside the transaction"
+        );
+        assert_eq!(
+            transaction
+                .list_jobs(JobFilter::owned_by(second_owner.clone()))
+                .await
+                .expect("the read succeeds"),
+            vec![updated.clone()]
+        );
+        assert!(
+            transaction
+                .list_jobs(JobFilter::in_execution(first_execution.clone()))
+                .await
+                .expect("the read succeeds")
+                .is_empty(),
+            "the old execution entry is gone inside the transaction"
+        );
+        assert_eq!(
+            transaction
+                .list_jobs(JobFilter::in_execution(second_execution.clone()))
+                .await
+                .expect("the read succeeds"),
+            vec![updated.clone()]
+        );
+        transaction.commit(2, 0).await.expect("the commit succeeds");
+        assert!(
+            storage
+                .list_jobs(JobFilter::owned_by(first_owner.clone()))
+                .await
+                .expect("the read succeeds")
+                .is_empty()
+        );
+        assert_eq!(
+            storage
+                .list_jobs(JobFilter::owned_by(second_owner.clone()))
+                .await
+                .expect("the read succeeds"),
+            vec![updated.clone()]
+        );
+
+        let mut transaction = storage.begin_write().expect("the transaction opens");
+        transaction
+            .delete_job(&updated.meta.key())
+            .expect("the stage succeeds");
+        assert!(
+            transaction
+                .list_jobs(JobFilter::owned_by(second_owner.clone()))
+                .await
+                .expect("the read succeeds")
+                .is_empty(),
+            "a staged delete removes the owner entry"
+        );
+        assert!(
+            transaction
+                .list_jobs(JobFilter::in_execution(second_execution.clone()))
+                .await
+                .expect("the read succeeds")
+                .is_empty(),
+            "a staged delete removes the execution entry"
+        );
+        transaction.commit(3, 0).await.expect("the commit succeeds");
+        assert!(
+            storage
+                .list_jobs(JobFilter::owned_by(second_owner.clone()))
+                .await
+                .expect("the read succeeds")
+                .is_empty()
+        );
+        assert!(
+            storage
+                .list_jobs(JobFilter::in_execution(second_execution))
+                .await
+                .expect("the read succeeds")
+                .is_empty()
+        );
+
+        let staged = named_job(
+            &first_owner,
+            first_execution.clone(),
+            generated("run-1", 4),
+            4,
+        );
+        let mut transaction = storage.begin_write().expect("the transaction opens");
+        transaction
+            .put_job(staged.clone())
+            .expect("the stage succeeds");
+        transaction
+            .delete_job(&staged.meta.key())
+            .expect("the stage succeeds");
+        assert!(
+            transaction
+                .list_jobs(JobFilter::owned_by(first_owner))
+                .await
+                .expect("the read succeeds")
+                .is_empty(),
+            "a row created and deleted in one transaction leaves no index entry"
+        );
+        assert!(
+            transaction
+                .list_jobs(JobFilter::in_execution(first_execution))
+                .await
+                .expect("the read succeeds")
+                .is_empty()
+        );
+        transaction.commit(4, 0).await.expect("the commit succeeds");
     }
 
     async fn read(storage: &RocksDbStorage, name: &str) -> Option<Execution> {

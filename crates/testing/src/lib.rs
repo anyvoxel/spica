@@ -718,6 +718,7 @@ pub fn reset_cursor(storage: &Path) {
                 "fibers",
                 "activities",
                 "jobs",
+                "children",
                 "meta",
             ],
         );

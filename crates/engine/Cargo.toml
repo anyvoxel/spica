@@ -27,7 +27,10 @@ ulid.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 spica-testing.workspace = true
+# Benchmarks drive the public async API across a multi-threaded runtime, like a server embedding the engine.
+tokio = { workspace = true, features = ["time", "rt-multi-thread"] }
 # Every test runs the engine over the durable backends in throwaway directories: the only backends are the
 # real ones, so a test exercises what production reads and writes.
 spica-logstream-rocksdb.workspace = true
@@ -37,3 +40,7 @@ spica-storage-rocksdb.workspace = true
 rocksdb.workspace = true
 tempfile.workspace = true
 tracing-subscriber.workspace = true
+
+[[bench]]
+name = "perf"
+harness = false
