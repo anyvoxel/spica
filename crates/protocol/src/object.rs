@@ -18,8 +18,11 @@ pub(crate) const DEFAULT_TENANT: &str = "default";
 pub(crate) const DEFAULT_NAMESPACE: &str = "default";
 
 /// What kind of object a key names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 pub enum ObjectKind {
+    #[default]
     Flow,
     FlowVersion,
     Execution,
@@ -269,6 +272,12 @@ pub enum ObjectName {
     Generated(GeneratedName),
 }
 
+impl Default for ObjectName {
+    fn default() -> Self {
+        Self::Plain(PlainName("0".to_string()))
+    }
+}
+
 impl ObjectName {
     /// Parse a caller-chosen plain name, refusing anything that is not a DNS-1123 label.
     pub fn new(name: impl Into<String>) -> Result<Self, ExecutionError> {
@@ -414,6 +423,12 @@ impl<'de> Deserialize<'de> for ObjectName {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ObjectUid(ulid::Ulid);
 
+impl Default for ObjectUid {
+    fn default() -> Self {
+        Self::from(0u128)
+    }
+}
+
 impl ObjectUid {
     pub fn new(uid: ulid::Ulid) -> Self {
         Self(uid)
@@ -507,10 +522,25 @@ impl fmt::Display for ObjectKey {
 ///
 /// The wire and boundary between typed and erased references speak this form; fields whose kind is
 /// fixed by their meaning use [`ObjectRef`] instead, so reading a runtime kind is not possible there.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    bilrost::Message,
+)]
 pub struct RawObjectRef {
+    #[bilrost(1)]
     pub kind: ObjectKind,
+    #[bilrost(2)]
     pub name: ObjectName,
+    #[bilrost(3)]
     pub uid: ObjectUid,
 }
 
@@ -577,6 +607,12 @@ impl<K: ObjectKindMarker> std::hash::Hash for ObjectRef<K> {
 impl<K: ObjectKindMarker> fmt::Display for ObjectRef<K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.raw, f)
+    }
+}
+
+impl<K: ObjectKindMarker> Default for ObjectRef<K> {
+    fn default() -> Self {
+        Self::new(ObjectName::default(), ObjectUid::default())
     }
 }
 
@@ -689,7 +725,7 @@ impl<'de, K: ObjectKindMarker> Deserialize<'de> for KindTag<K> {
 /// The address fields sit here directly, as §5.2 spells the meta out; an [`ObjectKey`] is derived on
 /// demand by [`key`](Self::key), so the two can never disagree about which object they describe.
 /// `K` fixes the object's kind and the type of its owner slot.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bilrost::Message)]
 #[serde(try_from = "MetaRepr<K>")]
 #[serde(bound(
     serialize = "K::OwnedBy: Serialize",
@@ -697,29 +733,59 @@ impl<'de, K: ObjectKindMarker> Deserialize<'de> for KindTag<K> {
 ))]
 pub struct ObjectMeta<K: ObjectKindMarker> {
     /// The tenant the object belongs to. Standalone pins every object to `"default"` (§5.2).
+    #[bilrost(1)]
     pub tenant: String,
     /// The namespace within the tenant. Standalone pins every object to `"default"` (§5.2).
+    #[bilrost(2)]
     pub namespace: String,
     /// The kind, emitted as `K::KIND` and validated against `K` on read.
+    #[bilrost(ignore = "KindTag(std::marker::PhantomData)")]
     kind: KindTag<K>,
     /// The object's name, unique within the tenant, namespace and kind.
+    #[bilrost(3)]
     pub name: ObjectName,
     /// The engine-minted id of this incarnation: deleting and recreating the same name yields a new
     /// uid, so a stale reference cannot resolve to the replacement.
+    #[bilrost(4)]
     pub uid: ObjectUid,
     /// Unix seconds the object was created at; unlike [`updated_at`](Self::updated_at) it never moves.
+    #[bilrost(5)]
     pub created_at: i64,
     /// Unix seconds of the last recorded update.
+    #[bilrost(6)]
     pub updated_at: i64,
     /// Opaque revision assigned by the applier from the log entry's LSN; an observer compares it against
     /// the view's cursor to tell whether its view is behind. Writers never set it.
+    #[bilrost(7)]
     pub resource_version: String,
     /// Unix seconds at which deletion was *requested*, not when it completed; `None` means the object
     /// is not being deleted.
+    #[bilrost(8)]
     pub deletion_timestamp: Option<i64>,
     /// The object this one belongs to. Its uid is pinned, so a recreated owner is never mistaken for
     /// the one this object was attached to; a root object's slot is [`NoOwner`].
+    #[bilrost(9)]
     pub owner: K::OwnedBy,
+}
+
+impl<K: ObjectKindMarker> Default for ObjectMeta<K>
+where
+    K::OwnedBy: Default,
+{
+    fn default() -> Self {
+        Self {
+            tenant: String::new(),
+            namespace: String::new(),
+            kind: KindTag(PhantomData),
+            name: ObjectName::default(),
+            uid: ObjectUid::default(),
+            created_at: 0,
+            updated_at: 0,
+            resource_version: String::new(),
+            deletion_timestamp: None,
+            owner: K::OwnedBy::default(),
+        }
+    }
 }
 
 #[derive(Deserialize)]

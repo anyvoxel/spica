@@ -1,10 +1,11 @@
-//! A durable [`Storage`] on RocksDB: one column family per kind, typed rows encoded as JSON, and the
-//! applier's cursor and generated-name high-water stored beside them.
+//! A durable [`Storage`] on RocksDB: one column family per kind, typed rows encoded as JSON except
+//! Jobs use bilrost, and the applier's cursor and generated-name high-water stored beside them.
 
 use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use bilrost::{Message as BilrostMessage, OwnedMessage as BilrostOwnedMessage};
 use rocksdb::{
     ColumnFamily, Direction, IteratorMode, OptimisticTransactionDB, Options, ReadOptions,
     SnapshotWithThreadMode, Transaction as RocksTransaction,
@@ -136,27 +137,64 @@ impl RocksDbStorage {
         Ok(rows)
     }
 
+    fn list_job_rows(&self) -> Result<Vec<Job>, ExecutionError> {
+        let mut rows = Vec::new();
+        for entry in self.db.iterator_cf(self.cf(JOBS), IteratorMode::Start) {
+            let (_, bytes) = entry
+                .map_err(|error| ExecutionError::Storage(format!("scanning rows: {error}")))?;
+            rows.push(decode_job(&bytes)?);
+        }
+        Ok(rows)
+    }
+
+    fn list_job_children(&self, parent: Option<&RawObjectRef>) -> Result<Vec<Job>, ExecutionError> {
+        let Some(parent) = parent else {
+            return self.list_job_rows();
+        };
+        let prefix = child_index_prefix(parent, ObjectKind::Job)?;
+        let mut child_keys = Vec::new();
+        for entry in self.db.iterator_cf(
+            self.cf(CHILDREN),
+            IteratorMode::From(&prefix, Direction::Forward),
+        ) {
+            let (key, _) = entry
+                .map_err(|error| ExecutionError::Storage(format!("scanning children: {error}")))?;
+            if !key.starts_with(&prefix) {
+                break;
+            }
+            child_keys.push(key[prefix.len()..].to_vec());
+        }
+        let primary = self.cf(JOBS);
+        let mut rows = Vec::with_capacity(child_keys.len());
+        for child_key in child_keys {
+            let bytes = self
+                .db
+                .get_cf(primary, &child_key)
+                .map_err(|error| ExecutionError::Storage(format!("reading a child: {error}")))?
+                .ok_or_else(|| {
+                    ExecutionError::Storage(
+                        "a child index entry points at a missing row".to_string(),
+                    )
+                })?;
+            rows.push(decode_job(&bytes)?);
+        }
+        Ok(rows)
+    }
+
     #[cfg(feature = "bench")]
-    fn list_rows_scoped<T: DeserializeOwned>(
-        &self,
-        kind: &str,
-        prefix: Option<&[u8]>,
-    ) -> Result<Vec<T>, ExecutionError> {
+    fn list_job_rows_scoped(&self, prefix: Option<&[u8]>) -> Result<Vec<Job>, ExecutionError> {
         let mode = match prefix {
             Some(prefix) => IteratorMode::From(prefix, Direction::Forward),
             None => IteratorMode::Start,
         };
         let mut rows = Vec::new();
-        for entry in self.db.iterator_cf(self.cf(kind), mode) {
+        for entry in self.db.iterator_cf(self.cf(JOBS), mode) {
             let (key, bytes) = entry
                 .map_err(|error| ExecutionError::Storage(format!("scanning rows: {error}")))?;
             if prefix.is_some_and(|prefix| !key.starts_with(prefix)) {
                 break;
             }
-            rows.push(
-                serde_json::from_slice(&bytes)
-                    .map_err(|error| ExecutionError::Storage(format!("decoding a row: {error}")))?,
-            );
+            rows.push(decode_job(&bytes)?);
         }
         Ok(rows)
     }
@@ -169,7 +207,7 @@ impl RocksDbStorage {
     ) -> Result<Vec<Job>, ExecutionError> {
         let prefix = job_prefix(&filter)?;
         let mut jobs: Vec<Job> = self
-            .list_rows_scoped(JOBS, prefix.as_deref())?
+            .list_job_rows_scoped(prefix.as_deref())?
             .into_iter()
             .filter(|job| filter.matches(job))
             .collect();
@@ -197,6 +235,16 @@ fn column<'a>(db: &'a OptimisticTransactionDB, name: &str) -> &'a ColumnFamily {
 fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, ExecutionError> {
     serde_json::to_vec(value)
         .map_err(|error| ExecutionError::Storage(format!("encoding a row: {error}")))
+}
+
+/// Job rows carry dynamic JSON, so bilrost's reverse encoding keeps that JSON to one serialization.
+fn encode_job(job: &Job) -> Vec<u8> {
+    BilrostMessage::encode_fast(job).into_vec()
+}
+
+fn decode_job(bytes: &[u8]) -> Result<Job, ExecutionError> {
+    <Job as BilrostOwnedMessage>::decode(bytes)
+        .map_err(|error| ExecutionError::Storage(format!("decoding a job row: {error}")))
 }
 
 fn decode_row<T: DeserializeOwned>(
@@ -404,13 +452,16 @@ impl Storage for RocksDbStorage {
     }
 
     async fn get_job(&self, key: &ObjectKey) -> Result<Option<Job>, ExecutionError> {
-        self.read_row(JOBS, key)
+        let Some(bytes) = read_encoded(&self.db, self.cf(JOBS), key)? else {
+            return Ok(None);
+        };
+        decode_job(&bytes).map(Some)
     }
 
     async fn list_jobs(&self, filter: JobFilter) -> Result<Vec<Job>, ExecutionError> {
         let parent = job_child_parent(&filter);
         let mut jobs: Vec<Job> = self
-            .list_children(parent.as_ref(), ObjectKind::Job, JOBS)?
+            .list_job_children(parent.as_ref())?
             .into_iter()
             .filter(|job| filter.matches(job))
             .collect();
@@ -501,6 +552,18 @@ impl RocksDbTransaction<'_> {
         decode_row(key, bytes)
     }
 
+    fn read_job_row(&mut self, key: &ObjectKey) -> Result<Option<Job>, ExecutionError> {
+        let options = self.read_options();
+        let Some(bytes) = self
+            .transaction
+            .get_cf_opt(self.cf(JOBS), encode(key)?, &options)
+            .map_err(|error| ExecutionError::Storage(format!("reading {key}: {error}")))?
+        else {
+            return Ok(None);
+        };
+        decode_job(&bytes).map(Some)
+    }
+
     fn list_rows<T: DeserializeOwned>(&mut self, kind: &str) -> Result<Vec<T>, ExecutionError> {
         let mut rows = Vec::new();
         for entry in self.transaction.iterator_cf_opt(
@@ -562,6 +625,65 @@ impl RocksDbTransaction<'_> {
         Ok(rows)
     }
 
+    fn list_job_rows(&mut self) -> Result<Vec<Job>, ExecutionError> {
+        let mut rows = Vec::new();
+        for entry in self.transaction.iterator_cf_opt(
+            self.cf(JOBS),
+            self.read_options(),
+            IteratorMode::Start,
+        ) {
+            let (_, bytes) = entry
+                .map_err(|error| ExecutionError::Storage(format!("scanning rows: {error}")))?;
+            rows.push(decode_job(&bytes)?);
+        }
+        Ok(rows)
+    }
+
+    fn list_job_children(
+        &mut self,
+        parent: Option<&RawObjectRef>,
+    ) -> Result<Vec<Job>, ExecutionError> {
+        let Some(parent) = parent else {
+            return self.list_job_rows();
+        };
+        let prefix = child_index_prefix(parent, ObjectKind::Job)?;
+        let mut child_keys = Vec::new();
+        for entry in self.transaction.iterator_cf_opt(
+            self.cf(CHILDREN),
+            self.read_options(),
+            IteratorMode::From(&prefix, Direction::Forward),
+        ) {
+            let (key, _) = entry
+                .map_err(|error| ExecutionError::Storage(format!("scanning children: {error}")))?;
+            if !key.starts_with(&prefix) {
+                break;
+            }
+            child_keys.push(key[prefix.len()..].to_vec());
+        }
+        let options = self.read_options();
+        let primary = self.cf(JOBS);
+        let mut rows = Vec::with_capacity(child_keys.len());
+        for child_key in child_keys {
+            let bytes = self
+                .transaction
+                .get_cf_opt(primary, &child_key, &options)
+                .map_err(|error| ExecutionError::Storage(format!("reading a child: {error}")))?
+                .ok_or_else(|| {
+                    ExecutionError::Storage(
+                        "a child index entry points at a missing row".to_string(),
+                    )
+                })?;
+            rows.push(decode_job(&bytes)?);
+        }
+        Ok(rows)
+    }
+
+    fn put_job_row(&mut self, job: &Job, key: &ObjectKey) -> Result<(), ExecutionError> {
+        self.transaction
+            .put_cf(self.cf(JOBS), encode(key)?, encode_job(job))
+            .map_err(|error| ExecutionError::Storage(format!("staging {key}: {error}")))
+    }
+
     fn put_row<T: Serialize>(
         &mut self,
         kind: &str,
@@ -601,6 +723,25 @@ impl RocksDbTransaction<'_> {
                 })?;
         }
         Ok(())
+    }
+
+    fn put_indexed_job(&mut self, job: &Job, key: &ObjectKey) -> Result<(), ExecutionError> {
+        let old_keys = match self.read_job_row(key)? {
+            Some(old) => job_index_keys(&old)?,
+            None => Vec::new(),
+        };
+        let new_keys = job_index_keys(job)?;
+        self.stage_child_index_changes(&old_keys, &new_keys)?;
+        self.put_job_row(job, key)
+    }
+
+    fn delete_indexed_job(&mut self, key: &ObjectKey) -> Result<(), ExecutionError> {
+        let old_keys = match self.read_job_row(key)? {
+            Some(old) => job_index_keys(&old)?,
+            None => Vec::new(),
+        };
+        self.stage_child_index_changes(&old_keys, &[])?;
+        self.delete_row(JOBS, key)
     }
 
     fn put_indexed_row<T: Serialize + DeserializeOwned>(
@@ -706,13 +847,13 @@ impl Transaction for RocksDbTransaction<'_> {
     }
 
     async fn get_job(&mut self, key: &ObjectKey) -> Result<Option<Job>, ExecutionError> {
-        self.read_row(JOBS, key)
+        self.read_job_row(key)
     }
 
     async fn list_jobs(&mut self, filter: JobFilter) -> Result<Vec<Job>, ExecutionError> {
         let parent = job_child_parent(&filter);
         let mut jobs: Vec<Job> = self
-            .list_children(parent.as_ref(), ObjectKind::Job, JOBS)?
+            .list_job_children(parent.as_ref())?
             .into_iter()
             .filter(|job| filter.matches(job))
             .collect();
@@ -791,11 +932,11 @@ impl Transaction for RocksDbTransaction<'_> {
 
     fn put_job(&mut self, job: Job) -> Result<(), ExecutionError> {
         let key = job.meta.key();
-        self.put_indexed_row(JOBS, &job, &key, job_index_keys)
+        self.put_indexed_job(&job, &key)
     }
 
     fn delete_job(&mut self, key: &ObjectKey) -> Result<(), ExecutionError> {
-        self.delete_indexed_row(JOBS, key, job_index_keys)
+        self.delete_indexed_job(key)
     }
 
     async fn commit(
@@ -843,9 +984,9 @@ mod tests {
     use spica_asl::{CompiledPassState, CompiledState, CompiledTransition, StatePath};
     use spica_protocol::{
         ActivityKind, ActivitySpec, ActivityState, ActivityStatus, ExecutionKind, ExecutionSpec,
-        ExecutionState, ExecutionStatus, FiberKind, FiberOwner, FiberSpec, FiberStatus, JobKind,
-        JobSpec, JobState, JobStatus, NoOwner, ObjectKind, ObjectMeta, ObjectName, ObjectRef,
-        ObjectUid,
+        ExecutionState, ExecutionStatus, FiberKind, FiberOwner, FiberSpec, FiberStatus, JobClaim,
+        JobKind, JobSpec, JobState, JobStatus, NoOwner, ObjectKind, ObjectMeta, ObjectName,
+        ObjectRef, ObjectUid, StopCause, Termination, TerminationCode,
     };
 
     fn key(name: &str) -> ObjectKey {
@@ -1561,6 +1702,77 @@ mod tests {
                 .is_empty()
         );
         transaction.commit(4, 0).await.expect("the commit succeeds");
+    }
+
+    /// Every Job state and its dynamic JSON payload survives a bilrost row round-trip and reopen.
+    #[tokio::test]
+    async fn job_states_and_dynamic_json_round_trip_through_storage() {
+        let dir = tempfile::tempdir().expect("a temporary directory is available");
+        let storage = RocksDbStorage::open(dir.path()).expect("the projection opens");
+        let owner = ObjectRef::<ActivityKind>::new(generated("run-1", 1), ObjectUid::from(1u128));
+        let execution = run_execution(1);
+
+        let mut pending = named_job(&owner, execution.clone(), generated("run-1", 10), 10);
+        pending.spec.arguments =
+            json!({"order": {"id": "ord-1", "items": [1, 2, 3]}, "express": true});
+        pending.spec.heartbeat_seconds = Some(30);
+
+        let mut running = named_job(&owner, execution.clone(), generated("run-1", 11), 11);
+        running.status.state = JobState::Running {
+            claim: JobClaim {
+                worker: "workers-a".to_string(),
+                lease_until: Some(200),
+            },
+        };
+
+        let mut completed = named_job(&owner, execution.clone(), generated("run-1", 12), 12);
+        completed.enter_completed(json!({"result": {"ok": true, "items": [1, 2, 3]}}));
+        completed.spec.stop = Some(StopCause::Terminate(Termination::cleanup(
+            "the Map exceeded its tolerated failures",
+        )));
+
+        let mut failed = named_job(&owner, execution.clone(), generated("run-1", 13), 13);
+        failed.enter_failed(
+            "States.TaskFailed".to_string(),
+            Some("the worker timed out".to_string()),
+        );
+
+        let mut cancelled = named_job(&owner, execution.clone(), generated("run-1", 14), 14);
+        cancelled.enter_cancelled();
+
+        let mut terminated = named_job(&owner, execution.clone(), generated("run-1", 15), 15);
+        terminated.enter_terminated(Termination {
+            code: TerminationCode::Inconsistent,
+            reason: "the definition is not runnable".to_string(),
+        });
+
+        let jobs = vec![pending, running, completed, failed, cancelled, terminated];
+        let mut transaction = storage.begin_write().expect("the transaction opens");
+        for job in &jobs {
+            transaction
+                .put_job(job.clone())
+                .expect("the stage succeeds");
+        }
+        transaction.commit(1, 0).await.expect("the commit succeeds");
+        drop(storage);
+
+        let storage = RocksDbStorage::open(dir.path()).expect("the projection reopens");
+        assert_eq!(
+            storage
+                .list_jobs(JobFilter::owned_by(owner))
+                .await
+                .expect("the read succeeds"),
+            jobs
+        );
+        for job in &jobs {
+            assert_eq!(
+                storage
+                    .get_job(&job.meta.key())
+                    .await
+                    .expect("the read succeeds"),
+                Some(job.clone())
+            );
+        }
     }
 
     async fn read(storage: &RocksDbStorage, name: &str) -> Option<Execution> {

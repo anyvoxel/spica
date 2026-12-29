@@ -6,6 +6,7 @@
 //! they share. Nothing here decides what a change means — behaviour over these rows stays in the engine.
 
 pub mod activity;
+mod bilrost_encoding;
 pub mod error;
 pub mod execution;
 pub mod fiber;

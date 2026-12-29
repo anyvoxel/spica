@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+bilrost.workspace = true
 bytes.workspace = true
 # Rows carry caller data as-is (an Execution's input, an Activity's output), so the value type is JSON.
 serde_json.workspace = true

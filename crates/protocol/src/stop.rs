@@ -7,12 +7,16 @@
 use serde::{Deserialize, Serialize};
 
 /// The stop an owner asks of the objects it owns.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, bilrost::Oneof, bilrost::Message,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum StopCause {
     /// The caller asked; the affected subtree ends `Cancelled`.
+    #[default]
     Cancel,
     /// The engine decided the affected subtree cannot go on; it ends `Terminated`, carrying the reason.
+    #[bilrost(1)]
     Terminate(Termination),
 }
 
@@ -20,9 +24,11 @@ pub enum StopCause {
 ///
 /// `code` is what the engine and a caller branch on; `reason` is for people to read and travels with the
 /// terminal `Terminated` state.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, bilrost::Message)]
 pub struct Termination {
+    #[bilrost(1)]
     pub code: TerminationCode,
+    #[bilrost(2)]
     pub reason: String,
 }
 
@@ -46,10 +52,11 @@ impl Termination {
 }
 
 /// The kinds of engine-decided stop the protocol can express.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TerminationCode {
     /// A deadline the run or one of its steps was given passed.
+    #[default]
     Timeout,
     /// The recorded state cannot be reconciled. See [`Termination::inconsistent`].
     Inconsistent,
