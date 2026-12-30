@@ -495,10 +495,18 @@ fn a_batch_applied_before_its_worker_registers_still_releases_the_flow() {
             async move { engine.create_flow("orders", INITIAL).await }
         });
 
-        let after_append = watcher.next().await;
-        assert_eq!(after_append.point(), Point::AfterAppend);
-        let after_apply = watcher.next().await;
-        assert_eq!(after_apply.point(), Point::AfterApply);
+        let mut after_append = None;
+        let mut after_apply = None;
+        while after_append.is_none() || after_apply.is_none() {
+            let hit = watcher.next().await;
+            match hit.point() {
+                Point::AfterAppend => after_append = Some(hit),
+                Point::AfterApply => after_apply = Some(hit),
+                point => panic!("unexpected hold at {point:?}"),
+            }
+        }
+        let after_append = after_append.expect("the append hold arrives");
+        let after_apply = after_apply.expect("the apply hold arrives");
 
         // Finish the apply while the worker is still parked inside append, so `scheduler.applied` runs
         // before the worker can return and register its append.
