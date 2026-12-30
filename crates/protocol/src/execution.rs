@@ -24,8 +24,8 @@ impl ObjectKindMarker for ExecutionKind {
 /// Input is the run's data boundary on the way in, and the output on the way out: the input is what the first
 /// Activity is started with, and the output is read back from the Activity that ended the run — a completed
 /// run does not re-derive a result its last state already produced.
-// TODO(execution): only Pass states run, and a run cannot revisit a state: loops, choices, retries and
-// timeouts are still absent.
+// TODO(execution): only Pass states run, and a run cannot revisit a state: loops, choices, retries are
+// still absent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Execution {
     pub meta: ObjectMeta<ExecutionKind>,
@@ -33,12 +33,16 @@ pub struct Execution {
     pub status: ExecutionStatus,
 }
 
-/// What the caller asked this run to do: the definition it pins, the data it starts with, and the stop the
-/// caller or the engine has asked for.
+/// What the caller asked this run to do: the definition it pins, the data it starts with, the limit it
+/// must finish within, and the stop the caller or the engine has asked for.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionSpec {
     pub flow_version: ObjectRef<FlowVersionKind>,
     pub input: Value,
+    /// The longest the run may take, snapshotted from the pinned version's definition. The engine derives
+    /// the deadline from this and the run's creation time and records it in the run's status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<i64>,
     /// The stop this run was asked for. A request only records the intent; moving the run — and everything
     /// it owns — to its end is the run's own reconcile.
     pub stop: Option<StopCause>,
@@ -53,6 +57,10 @@ pub struct ExecutionSpec {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionStatus {
     pub state: ExecutionState,
+    /// The instant the run must finish by, derived by the reconciler from the run's creation time and the
+    /// limit its spec declared. Absent when there is no timeout, and before the first reconcile records it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<i64>,
 }
 
 /// Where a run stands. A run only moves forward, and reaches exactly one terminal state.
@@ -112,6 +120,45 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::object::{ObjectName, ObjectUid};
+
+    /// The run's timeout is part of its spec: present when the definition declared one, and omitted from
+    /// the encoded row when it did not.
+    #[test]
+    fn a_run_spec_round_trips_its_timeout() {
+        let base = ObjectName::new("orders").expect("a fixture flow name");
+        let flow_version = ObjectRef::<FlowVersionKind>::new(
+            ObjectName::generated_version(base.base(), 1),
+            ObjectUid::from(1u128),
+        );
+        let spec = ExecutionSpec {
+            flow_version,
+            input: json!({}),
+            timeout_seconds: Some(30),
+            stop: None,
+        };
+
+        let encoded = serde_json::to_value(&spec).expect("the spec encodes");
+        assert_eq!(encoded["timeout_seconds"], json!(30));
+        assert_eq!(
+            serde_json::from_value::<ExecutionSpec>(encoded).expect("the spec decodes"),
+            spec
+        );
+
+        let unlimited = ExecutionSpec {
+            timeout_seconds: None,
+            ..spec
+        };
+        let encoded = serde_json::to_value(&unlimited).expect("the spec encodes");
+        assert!(
+            encoded.get("timeout_seconds").is_none(),
+            "an absent timeout is omitted from the row"
+        );
+        assert_eq!(
+            serde_json::from_value::<ExecutionSpec>(encoded).expect("the spec decodes"),
+            unlimited
+        );
+    }
 
     /// The state says the definition ran to its end and the completion says what it produced, so a caller
     /// reads whether the run succeeded and its result from the one row.
@@ -121,6 +168,7 @@ mod tests {
             state: ExecutionState::Completed(Completion::Succeeded {
                 output: json!({"total": 3}),
             }),
+            deadline: None,
         };
 
         let encoded = serde_json::to_value(&status).expect("the status encodes");
@@ -149,6 +197,7 @@ mod tests {
                 error: Some("ErrorA".to_string()),
                 cause: Some("Invalid response.".to_string()),
             }),
+            deadline: None,
         };
 
         let encoded = serde_json::to_value(&status).expect("the status encodes");

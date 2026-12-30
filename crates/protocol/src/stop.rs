@@ -42,6 +42,14 @@ impl Termination {
         }
     }
 
+    /// A deadline the run or one of its steps was given passed.
+    pub fn timeout(reason: impl Into<String>) -> Self {
+        Self {
+            code: TerminationCode::Timeout,
+            reason: reason.into(),
+        }
+    }
+
     /// An ancestor no longer needs this subtree and is cleaning it up.
     pub fn cleanup(reason: impl Into<String>) -> Self {
         Self {

@@ -46,6 +46,7 @@ impl TaskDispatcher for FiberTaskDispatcher {
             | Request::CreateExecution { .. }
             | Request::DeleteExecution { .. }
             | Request::CancelExecution { .. }
+            | Request::InternalWakeExecution { .. }
             | Request::InternalWakeActivity { .. }
             | Request::ClaimJob { .. }
             | Request::RenewJobClaim { .. }
@@ -518,10 +519,12 @@ mod tests {
             spec: ExecutionSpec {
                 flow_version: version.meta.reference(),
                 input,
+                timeout_seconds: None,
                 stop: None,
             },
             status: ExecutionStatus {
                 state: ExecutionState::Running,
+                deadline: None,
             },
         }
     }

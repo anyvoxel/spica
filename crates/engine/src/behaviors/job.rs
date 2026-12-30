@@ -97,6 +97,7 @@ impl TaskDispatcher for JobTaskDispatcher {
             | Request::CreateExecution { .. }
             | Request::DeleteExecution { .. }
             | Request::CancelExecution { .. }
+            | Request::InternalWakeExecution { .. }
             | Request::InternalWakeActivity { .. } => false,
         }
     }

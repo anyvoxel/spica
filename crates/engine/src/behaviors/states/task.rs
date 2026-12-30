@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use serde_json::{Map, Value};
 use spica_asl::{
     CompiledCatcher, CompiledRetrier, CompiledTaskHeartbeatSeconds, CompiledTaskState,
-    CompiledTaskTimeoutSeconds, MAX_TASK_SECONDS,
+    CompiledTaskTimeoutSeconds, MAX_TIMEOUT_SECONDS,
 };
 use spica_protocol::{
     Activity, ActivityRuntime, ActivityState, Continuation, Ending, Job, JobKind, JobSpec,
@@ -668,16 +668,16 @@ impl TaskStateReconciler {
                         &Value::String(expression.as_str().to_string()),
                     )
                     .map_err(DeadlineError::Evaluation)?;
-                evaluated_seconds(&value, 1, MAX_TASK_SECONDS).ok_or_else(|| {
+                evaluated_seconds(&value, 1, MAX_TIMEOUT_SECONDS).ok_or_else(|| {
                     DeadlineError::Evaluation(format!(
-                        "{description} evaluated to {value}, which is not a positive integer no greater than {MAX_TASK_SECONDS}"
+                        "{description} evaluated to {value}, which is not a positive integer no greater than {MAX_TIMEOUT_SECONDS}"
                     ))
                 })?
             }
         };
-        if !(1..=MAX_TASK_SECONDS).contains(&seconds) {
+        if !(1..=MAX_TIMEOUT_SECONDS).contains(&seconds) {
             return Err(DeadlineError::Runtime(format!(
-                "{description} is {seconds}, which is not a positive integer no greater than {MAX_TASK_SECONDS}"
+                "{description} is {seconds}, which is not a positive integer no greater than {MAX_TIMEOUT_SECONDS}"
             )));
         }
         Ok(Some(seconds))
@@ -705,16 +705,16 @@ impl TaskStateReconciler {
                         &Value::String(expression.as_str().to_string()),
                     )
                     .map_err(DeadlineError::Evaluation)?;
-                evaluated_seconds(&value, 1, MAX_TASK_SECONDS).ok_or_else(|| {
+                evaluated_seconds(&value, 1, MAX_TIMEOUT_SECONDS).ok_or_else(|| {
                     DeadlineError::Evaluation(format!(
-                        "{description} evaluated to {value}, which is not a positive integer no greater than {MAX_TASK_SECONDS}"
+                        "{description} evaluated to {value}, which is not a positive integer no greater than {MAX_TIMEOUT_SECONDS}"
                     ))
                 })?
             }
         };
-        if !(1..=MAX_TASK_SECONDS).contains(&seconds) {
+        if !(1..=MAX_TIMEOUT_SECONDS).contains(&seconds) {
             return Err(DeadlineError::Runtime(format!(
-                "{description} is {seconds}, which is not a positive integer no greater than {MAX_TASK_SECONDS}"
+                "{description} is {seconds}, which is not a positive integer no greater than {MAX_TIMEOUT_SECONDS}"
             )));
         }
         Ok(Some(seconds))

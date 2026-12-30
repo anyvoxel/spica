@@ -91,6 +91,12 @@ const WAIT_EXPRESSION: &str = r#"{"StartAt":"Init","States":{"Init":{
 const WAIT_LONG: &str =
     r#"{"StartAt":"Init","States":{"Init":{"Type":"Wait","Seconds":60,"End":true}}}"#;
 
+/// A state machine whose run outlives its one-second timeout while waiting.
+const EXECUTION_TIMEOUT: &str = r#"{"StartAt":"Init","TimeoutSeconds":1,"States":{"Init":{"Type":"Wait","Seconds":60,"End":true}}}"#;
+
+/// A state machine whose two-second timeout is still ahead when a restart happens while it waits.
+const EXECUTION_TIMEOUT_ACROSS_RESTART: &str = r#"{"StartAt":"Init","TimeoutSeconds":2,"States":{"Init":{"Type":"Wait","Seconds":60,"End":true}}}"#;
+
 /// A Wait long enough for a restart to happen while its deadline is still ahead.
 const WAIT_ACROSS_RESTART: &str =
     r#"{"StartAt":"Init","States":{"Init":{"Type":"Wait","Seconds":2,"End":true}}}"#;
@@ -1153,6 +1159,93 @@ async fn a_task_timeout_fails_the_attempt_even_while_a_worker_holds_the_job() {
         panic!("the run failed: {:?}", failed.status.state);
     };
     assert_eq!(error.as_deref(), Some("States.Timeout"));
+}
+
+/// A definition's TimeoutSeconds bounds the whole run: a Wait still suspended when the deadline passes is
+/// stopped and the Execution ends Terminated with the timeout code.
+#[tokio::test]
+async fn a_state_machine_timeout_terminates_the_run() {
+    let (engine, _, _dirs) = engine().await;
+    engine
+        .create_flow("orders", EXECUTION_TIMEOUT)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+    engine
+        .create_execution("run-1", "orders", None, Some(json!({"order": "a"})))
+        .await
+        .expect("the request is accepted");
+    activity_until(&engine, "run-1", "Init", |activity| {
+        matches!(activity.status.runtime, Some(ActivityRuntime::Wait(_)))
+    })
+    .await;
+
+    let terminated = execution_until(&engine, "run-1", |execution| {
+        execution.status.state.is_terminal()
+    })
+    .await;
+    let ExecutionState::Terminated { termination } = &terminated.status.state else {
+        panic!("the run ended terminated: {:?}", terminated.status.state);
+    };
+    assert_eq!(termination.code, TerminationCode::Timeout);
+    assert!(
+        termination.reason.contains("deadline"),
+        "the reason names the deadline: {}",
+        termination.reason
+    );
+
+    let activity = engine
+        .activity("run-1", "Init")
+        .await
+        .expect("the read succeeds")
+        .expect("the wait ran");
+    let ActivityState::Terminated { termination } = &activity.status.state else {
+        panic!("the activity was terminated: {:?}", activity.status.state);
+    };
+    assert_eq!(termination.code, TerminationCode::Timeout);
+}
+
+/// A restart re-derives the deadline from the run's row and re-arms the timer, so a run whose deadline
+/// is still ahead is terminated once it passes.
+#[tokio::test]
+async fn a_restart_rearms_a_run_from_its_deadline() {
+    let log_dir = tempfile::tempdir().expect("a temporary directory is available");
+    let storage_dir = tempfile::tempdir().expect("a temporary directory is available");
+    let recovered_storage_dir = tempfile::tempdir().expect("a temporary directory is available");
+    let logstream = open_log(&log_dir);
+    let engine = EngineBuilder::new(Arc::clone(&logstream), open_storage(&storage_dir))
+        .build()
+        .await
+        .expect("the engine builds");
+    engine
+        .create_flow("orders", EXECUTION_TIMEOUT_ACROSS_RESTART)
+        .await
+        .expect("the request is accepted");
+    flow_once_at(&engine, "orders", 1).await;
+    engine
+        .create_execution("run-1", "orders", None, Some(json!({"order": "a"})))
+        .await
+        .expect("the request is accepted");
+    activity_until(&engine, "run-1", "Init", |activity| {
+        matches!(activity.status.runtime, Some(ActivityRuntime::Wait(_)))
+    })
+    .await;
+    drop(engine);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let recovered =
+        EngineBuilder::new(Arc::clone(&logstream), open_storage(&recovered_storage_dir))
+            .build()
+            .await
+            .expect("the engine rebuilds from the log");
+    let terminated = execution_until(&recovered, "run-1", |execution| {
+        execution.status.state.is_terminal()
+    })
+    .await;
+    let ExecutionState::Terminated { termination } = &terminated.status.state else {
+        panic!("the run ended terminated: {:?}", terminated.status.state);
+    };
+    assert_eq!(termination.code, TerminationCode::Timeout);
 }
 
 /// A Wait suspends its Activity until the deadline, then continues to the next state with its evaluated
