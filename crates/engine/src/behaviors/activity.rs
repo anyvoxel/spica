@@ -5762,12 +5762,18 @@ mod tests {
         let batch = stage(&reconcile(activity.meta.key()), &deps).await;
 
         let events = batch.events();
-        assert_eq!(events.len(), 1, "settling the step is one entry");
+        assert_eq!(
+            events.len(),
+            2,
+            "settling the step and deleting its consumed job are two entries"
+        );
         let Object::Activity(activity) = &events[0].object else {
-            panic!("the entry carries the Activity");
+            panic!("the first entry carries the Activity");
         };
         assert_eq!(completed(activity).0, &json!({"total": 3}));
         assert_eq!(completed(activity).1, &Continuation::End(Ending::Succeed));
+        assert_eq!(events[1].kind, ChangeKind::Deleted);
+        assert!(matches!(events[1].object, Object::Job(_)));
     }
 
     /// A task owning more than one job waits rather than guessing or terminating.
@@ -6004,11 +6010,72 @@ mod tests {
         let batch = stage(&reconcile(activity.meta.key()), &deps).await;
 
         let events = batch.events();
-        assert_eq!(events.len(), 1, "settling the step is one entry");
+        assert_eq!(
+            events.len(),
+            2,
+            "settling the step and deleting its consumed job are two entries"
+        );
         let Object::Activity(activity) = &events[0].object else {
-            panic!("the entry carries the Activity");
+            panic!("the first entry carries the Activity");
         };
         assert_eq!(activity.status.state, ActivityState::Cancelled);
+        assert_eq!(events[1].kind, ChangeKind::Deleted);
+        assert!(matches!(events[1].object, Object::Job(_)));
+    }
+
+    /// A completing Task whose job is still running marks it to stop and waits for its terminal event.
+    #[tokio::test]
+    async fn a_completing_task_stops_and_waits_for_its_running_job() {
+        let version = version("orders", TASK_END);
+        let (run, frame, mut activity) = started(&version, json!({}), "Work");
+        activity.enter_completing(Value::Null, Continuation::End(Ending::Succeed), None);
+        let job = job(&activity, 6, JobState::Pending);
+        let (deps, _clock) =
+            seeded_with_jobs_at(&version, &run, &frame, &activity, vec![job.clone()], 100).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "asking the job to stop is one entry");
+        let Object::Job(stopping) = &events[0].object else {
+            panic!("the entry carries the Job");
+        };
+        assert_eq!(stopping.meta.key(), job.meta.key());
+        assert!(matches!(
+            stopping.spec.stop,
+            Some(StopCause::Terminate(ref termination))
+                if termination.code == TerminationCode::Cleanup
+        ));
+    }
+
+    /// A completing Task settles and deletes its terminal job in one batch once the job has ended.
+    #[tokio::test]
+    async fn a_completing_task_deletes_its_terminal_job_as_it_settles() {
+        let version = version("orders", TASK_END);
+        let (run, frame, mut activity) = started(&version, json!({}), "Work");
+        activity.enter_completing(
+            json!({"total": 3}),
+            Continuation::End(Ending::Succeed),
+            None,
+        );
+        let job = job(&activity, 6, JobState::Cancelled);
+        let (deps, _clock) =
+            seeded_with_jobs_at(&version, &run, &frame, &activity, vec![job], 100).await;
+
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            2,
+            "settling the step and deleting its consumed job are two entries"
+        );
+        let Object::Activity(activity) = &events[0].object else {
+            panic!("the first entry carries the Activity");
+        };
+        assert_eq!(completed(activity).0, &json!({"total": 3}));
+        assert_eq!(events[1].kind, ChangeKind::Deleted);
+        assert!(matches!(events[1].object, Object::Job(_)));
     }
 
     /// A marked Task marks the Job it created for deletion and stays until the Job is removed.
@@ -6384,13 +6451,15 @@ mod tests {
         let events = batch.events();
         assert_eq!(
             events.len(),
-            1,
-            "entering Completing for the catcher is one entry"
+            2,
+            "entering Completing for the catcher and deleting the consumed job are two entries"
         );
         let Object::Activity(completing) = &events[0].object else {
-            panic!("the entry carries the Activity");
+            panic!("the first entry carries the Activity");
         };
         assert_eq!(completing.status.runtime, None);
+        assert_eq!(events[1].kind, ChangeKind::Deleted);
+        assert!(matches!(events[1].object, Object::Job(_)));
         let ActivityState::Completing {
             output,
             continuation,
@@ -6475,13 +6544,15 @@ mod tests {
         let events = batch.events();
         assert_eq!(
             events.len(),
-            1,
-            "the exhausted retrier goes straight to the catcher"
+            2,
+            "the exhausted retrier goes straight to the catcher and deletes the consumed job"
         );
         let Object::Activity(completing) = &events[0].object else {
-            panic!("the entry carries the Activity");
+            panic!("the first entry carries the Activity");
         };
         assert_eq!(completing.status.runtime, None);
+        assert_eq!(events[1].kind, ChangeKind::Deleted);
+        assert!(matches!(events[1].object, Object::Job(_)));
         let ActivityState::Completing {
             output,
             continuation,
@@ -6681,13 +6752,15 @@ mod tests {
         let events = batch.events();
         assert_eq!(
             events.len(),
-            1,
-            "entering Completing for the catcher is one entry"
+            2,
+            "entering Completing for the catcher and deleting the consumed job are two entries"
         );
         let Object::Activity(completing) = &events[0].object else {
-            panic!("the entry carries the Activity");
+            panic!("the first entry carries the Activity");
         };
         assert_eq!(completing.status.runtime, None);
+        assert_eq!(events[1].kind, ChangeKind::Deleted);
+        assert!(matches!(events[1].object, Object::Job(_)));
         let ActivityState::Completing {
             output,
             continuation,
@@ -6803,11 +6876,17 @@ mod tests {
 
         let batch = stage(&reconcile(activity.meta.key()), &deps).await;
         let events = batch.events();
-        assert_eq!(events.len(), 1, "entering Completing is one entry");
+        assert_eq!(
+            events.len(),
+            2,
+            "entering Completing and deleting the consumed job are two entries"
+        );
         let Object::Activity(completing) = &events[0].object else {
-            panic!("the entry carries the Activity");
+            panic!("the first entry carries the Activity");
         };
         assert_eq!(completing.status.runtime, None);
+        assert_eq!(events[1].kind, ChangeKind::Deleted);
+        assert!(matches!(events[1].object, Object::Job(_)));
         let (error, cause) = failing_completing(completing);
         assert_eq!(error.as_deref(), Some("States.QueryEvaluationError"));
         let cause = cause.as_deref().expect("the failure explains itself");
