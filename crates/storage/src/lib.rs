@@ -8,7 +8,7 @@ use async_trait::async_trait;
 
 use spica_protocol::{
     Activity, ActivityKind, Execution, ExecutionError, ExecutionKind, Fiber, FiberKind, FiberOwner,
-    Flow, FlowVersion, Job, ObjectKey, ObjectRef,
+    Flow, FlowVersion, Job, JobState, ObjectKey, ObjectRef,
 };
 
 /// What a Fiber listing keeps. Every criterion that is set must match; no criteria means every row.
@@ -90,10 +90,14 @@ impl ActivityFilter {
 }
 
 /// What a Job listing keeps. Every criterion that is set must match; no criteria means every row.
+/// `limit` bounds how many matching rows the storage needs to produce, in address order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct JobFilter {
     owner: Option<ObjectRef<ActivityKind>>,
     execution: Option<ObjectRef<ExecutionKind>>,
+    resource: Option<String>,
+    pending: bool,
+    limit: Option<usize>,
 }
 
 impl JobFilter {
@@ -118,12 +122,35 @@ impl JobFilter {
         }
     }
 
+    /// Keep only Pending Jobs a worker polling `resource` may claim.
+    pub fn pending_for(resource: String) -> Self {
+        Self {
+            resource: Some(resource),
+            pending: true,
+            ..Self::default()
+        }
+    }
+
+    /// Stop once `limit` matching rows have been returned.
+    pub fn with_limit(mut self, limit: usize) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+
     pub fn owner(&self) -> Option<&ObjectRef<ActivityKind>> {
         self.owner.as_ref()
     }
 
     pub fn execution(&self) -> Option<&ObjectRef<ExecutionKind>> {
         self.execution.as_ref()
+    }
+
+    pub fn resource(&self) -> Option<&str> {
+        self.resource.as_deref()
+    }
+
+    pub fn limit(&self) -> Option<usize> {
+        self.limit
     }
 
     /// Whether `job` satisfies every criterion this filter sets.
@@ -135,6 +162,11 @@ impl JobFilter {
                 .execution
                 .as_ref()
                 .is_none_or(|execution| &job.spec.execution == execution)
+            && self
+                .resource
+                .as_deref()
+                .is_none_or(|resource| job.spec.resource == resource)
+            && (!self.pending || matches!(job.status.state, JobState::Pending))
     }
 }
 

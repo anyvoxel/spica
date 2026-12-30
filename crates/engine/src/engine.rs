@@ -6,8 +6,8 @@ use tracing::info;
 
 use spica_logstream::LogStream;
 use spica_protocol::{
-    Activity, Execution, Fiber, Flow, FlowVersion, GeneratedSuffix, Job, JobState, ObjectKey,
-    ObjectKind, ObjectName, PlainName,
+    Activity, Execution, Fiber, Flow, FlowVersion, GeneratedSuffix, Job, ObjectKey, ObjectKind,
+    ObjectName, PlainName,
 };
 use spica_storage::{ActivityFilter, JobFilter, Storage};
 
@@ -326,11 +326,9 @@ impl Engine {
     ) -> Result<Vec<Job>, ExecutionError> {
         let candidates = self
             .storage
-            .list_jobs(JobFilter::all())
+            .list_jobs(JobFilter::pending_for(resource.to_string()).with_limit(max_jobs))
             .await?
             .into_iter()
-            .filter(|job| job.spec.resource == resource && job.status.state == JobState::Pending)
-            .take(max_jobs)
             .map(|job| job.meta.key())
             .collect::<Vec<_>>();
         let mut claimed = Vec::new();

@@ -169,12 +169,14 @@ impl StateReconciler for TaskStateReconciler {
             ctx.txn().update_activity(activity.clone()).await;
         }
         let mut moving = false;
+        let mut terminal_jobs = Vec::new();
         let jobs = ctx
             .txn()
             .list_jobs(JobFilter::owned_by(activity.meta.reference()))
             .await?;
         for mut job in jobs {
             if job.status.state.is_terminal() {
+                terminal_jobs.push(job);
                 continue;
             }
             moving = true;
@@ -200,6 +202,53 @@ impl StateReconciler for TaskStateReconciler {
             }
         }
         ctx.txn().update_activity(activity).await;
+        for job in terminal_jobs {
+            delete_consumed_job(ctx, Some(job)).await;
+        }
+        Ok(())
+    }
+
+    /// A completing Task settles once its owned Job is terminal, removing the Job in the same batch; a Job
+    /// still running after a timeout is stopped first and keeps the Activity waiting.
+    async fn reconcile_completing(
+        &self,
+        ctx: &mut ReconcileCtx<'_>,
+        mut activity: Activity,
+    ) -> Result<(), ExecutionError> {
+        let ActivityState::Completing {
+            output,
+            continuation,
+            assigned,
+        } = activity.status.state.clone()
+        else {
+            return Ok(());
+        };
+        let mut jobs = ctx
+            .txn()
+            .list_jobs(JobFilter::owned_by(activity.meta.reference()))
+            .await?;
+        if jobs.iter().any(|job| !job.status.state.is_terminal()) {
+            for mut job in jobs {
+                if job.status.state.is_terminal() || job.spec.stop.is_some() {
+                    continue;
+                }
+                let reason = format!(
+                    "the task state {:?} is completing and no longer needs its job",
+                    activity.spec.state.state_name()
+                );
+                job.spec.stop = Some(StopCause::Terminate(Termination::cleanup(reason)));
+                info!(activity = %activity.meta.key(), job = %job.meta.key(), "a completing task asked its job to stop");
+                ctx.txn().update_job(job).await;
+            }
+            return Ok(());
+        }
+        jobs.sort_by_key(|job| job.meta.key());
+        info!(activity = %activity.meta.key(), "a completing task settled after its job ended");
+        activity.enter_completed(output, continuation, assigned);
+        ctx.txn().update_activity(activity).await;
+        for job in jobs {
+            delete_consumed_job(ctx, Some(job)).await;
+        }
         Ok(())
     }
 }
@@ -234,6 +283,7 @@ impl TaskStateReconciler {
                             ctx,
                             activity,
                             runtime,
+                            job,
                             Some(QUERY_EVALUATION_ERROR.to_string()),
                             Some(cause),
                         )
@@ -259,6 +309,7 @@ impl TaskStateReconciler {
                         ctx,
                         activity,
                         runtime,
+                        job,
                         Some(code.to_string()),
                         Some(cause),
                     )
@@ -353,11 +404,11 @@ impl TaskStateReconciler {
                     .await
             }
             JobState::Completed { output } => {
-                self.complete_with_result(ctx, activity, &output, continuation, runtime)
+                self.complete_with_result(ctx, activity, job, &output, continuation, runtime)
                     .await
             }
             JobState::Failed { error, cause } => {
-                self.process_failed_attempt(ctx, activity, runtime, Some(error), cause)
+                self.process_failed_attempt(ctx, activity, runtime, Some(job), Some(error), cause)
                     .await
             }
             JobState::Terminated { termination } => {
@@ -410,6 +461,7 @@ impl TaskStateReconciler {
             ctx,
             activity,
             runtime,
+            None,
             Some(TIMEOUT_ERROR.to_string()),
             Some(cause),
         )
@@ -424,6 +476,7 @@ impl TaskStateReconciler {
         &self,
         ctx: &mut ReconcileCtx<'_>,
         mut activity: Activity,
+        job: Job,
         result: &Value,
         continuation: Continuation,
         runtime: TaskActivityRuntime,
@@ -443,6 +496,7 @@ impl TaskStateReconciler {
                         ctx,
                         activity,
                         runtime,
+                        Some(job),
                         Some(QUERY_EVALUATION_ERROR.to_string()),
                         Some(cause),
                     )
@@ -463,6 +517,7 @@ impl TaskStateReconciler {
                         ctx,
                         activity,
                         runtime,
+                        Some(job),
                         Some(QUERY_EVALUATION_ERROR.to_string()),
                         Some(cause),
                     )
@@ -472,6 +527,7 @@ impl TaskStateReconciler {
         info!(activity = %activity.meta.key(), "a task completed");
         activity.enter_completed(output, continuation, assigned);
         ctx.txn().update_activity(activity).await;
+        delete_consumed_job(ctx, Some(job)).await;
         Ok(())
     }
 
@@ -483,6 +539,7 @@ impl TaskStateReconciler {
         ctx: &mut ReconcileCtx<'_>,
         mut activity: Activity,
         mut runtime: TaskActivityRuntime,
+        mut job: Option<Job>,
         error: Option<String>,
         cause: Option<String>,
     ) -> Result<(), ExecutionError> {
@@ -540,6 +597,7 @@ impl TaskStateReconciler {
                     return enter_failure_after_cleanup(
                         ctx,
                         activity,
+                        job.take(),
                         QUERY_EVALUATION_ERROR,
                         cause,
                     )
@@ -557,6 +615,7 @@ impl TaskStateReconciler {
                     return enter_failure_after_cleanup(
                         ctx,
                         activity,
+                        job.take(),
                         QUERY_EVALUATION_ERROR,
                         cause,
                     )
@@ -570,6 +629,7 @@ impl TaskStateReconciler {
             );
             activity.enter_completing(output, Continuation::Next(catcher.next.clone()), assigned);
             ctx.txn().update_activity(activity).await;
+            delete_consumed_job(ctx, job.take()).await;
             return Ok(());
         }
 
@@ -584,6 +644,7 @@ impl TaskStateReconciler {
             None,
         );
         ctx.txn().update_activity(activity).await;
+        delete_consumed_job(ctx, job.take()).await;
         Ok(())
     }
 
@@ -779,6 +840,7 @@ fn failure_detail(error: &Option<String>, cause: &Option<String>) -> String {
 async fn enter_failure_after_cleanup(
     ctx: &mut ReconcileCtx<'_>,
     mut activity: Activity,
+    job: Option<Job>,
     error: &str,
     cause: String,
 ) -> Result<(), ExecutionError> {
@@ -796,7 +858,19 @@ async fn enter_failure_after_cleanup(
         None,
     );
     ctx.txn().update_activity(activity).await;
+    delete_consumed_job(ctx, job).await;
     Ok(())
+}
+
+async fn delete_consumed_job(ctx: &mut ReconcileCtx<'_>, job: Option<Job>) {
+    let Some(job) = job else {
+        return;
+    };
+    if !job.status.state.is_terminal() {
+        return;
+    }
+    debug!(job = %job.meta.key(), "a task deleted its consumed job");
+    ctx.txn().delete_job(job).await;
 }
 
 #[cfg(test)]

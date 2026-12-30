@@ -137,22 +137,34 @@ impl RocksDbStorage {
         Ok(rows)
     }
 
-    fn list_job_rows(&self) -> Result<Vec<Job>, ExecutionError> {
+    fn list_job_rows(&self, filter: &JobFilter) -> Result<Vec<Job>, ExecutionError> {
         let mut rows = Vec::new();
         for entry in self.db.iterator_cf(self.cf(JOBS), IteratorMode::Start) {
             let (_, bytes) = entry
                 .map_err(|error| ExecutionError::Storage(format!("scanning rows: {error}")))?;
-            rows.push(decode_job(&bytes)?);
+            let job = decode_job(&bytes)?;
+            if !filter.matches(&job) {
+                continue;
+            }
+            rows.push(job);
+            if filter.limit().is_some_and(|limit| rows.len() >= limit) {
+                break;
+            }
         }
         Ok(rows)
     }
 
-    fn list_job_children(&self, parent: Option<&RawObjectRef>) -> Result<Vec<Job>, ExecutionError> {
+    fn list_job_children(
+        &self,
+        parent: Option<&RawObjectRef>,
+        filter: &JobFilter,
+    ) -> Result<Vec<Job>, ExecutionError> {
         let Some(parent) = parent else {
-            return self.list_job_rows();
+            return self.list_job_rows(filter);
         };
         let prefix = child_index_prefix(parent, ObjectKind::Job)?;
-        let mut child_keys = Vec::new();
+        let primary = self.cf(JOBS);
+        let mut rows = Vec::new();
         for entry in self.db.iterator_cf(
             self.cf(CHILDREN),
             IteratorMode::From(&prefix, Direction::Forward),
@@ -162,21 +174,23 @@ impl RocksDbStorage {
             if !key.starts_with(&prefix) {
                 break;
             }
-            child_keys.push(key[prefix.len()..].to_vec());
-        }
-        let primary = self.cf(JOBS);
-        let mut rows = Vec::with_capacity(child_keys.len());
-        for child_key in child_keys {
             let bytes = self
                 .db
-                .get_cf(primary, &child_key)
+                .get_cf(primary, &key[prefix.len()..])
                 .map_err(|error| ExecutionError::Storage(format!("reading a child: {error}")))?
                 .ok_or_else(|| {
                     ExecutionError::Storage(
                         "a child index entry points at a missing row".to_string(),
                     )
                 })?;
-            rows.push(decode_job(&bytes)?);
+            let job = decode_job(&bytes)?;
+            if !filter.matches(&job) {
+                continue;
+            }
+            rows.push(job);
+            if filter.limit().is_some_and(|limit| rows.len() >= limit) {
+                break;
+            }
         }
         Ok(rows)
     }
@@ -459,12 +473,11 @@ impl Storage for RocksDbStorage {
     }
 
     async fn list_jobs(&self, filter: JobFilter) -> Result<Vec<Job>, ExecutionError> {
+        if filter.limit() == Some(0) {
+            return Ok(Vec::new());
+        }
         let parent = job_child_parent(&filter);
-        let mut jobs: Vec<Job> = self
-            .list_job_children(parent.as_ref())?
-            .into_iter()
-            .filter(|job| filter.matches(job))
-            .collect();
+        let mut jobs = self.list_job_children(parent.as_ref(), &filter)?;
         jobs.sort_by_key(|job| job.meta.key());
         Ok(jobs)
     }
@@ -625,7 +638,7 @@ impl RocksDbTransaction<'_> {
         Ok(rows)
     }
 
-    fn list_job_rows(&mut self) -> Result<Vec<Job>, ExecutionError> {
+    fn list_job_rows(&mut self, filter: &JobFilter) -> Result<Vec<Job>, ExecutionError> {
         let mut rows = Vec::new();
         for entry in self.transaction.iterator_cf_opt(
             self.cf(JOBS),
@@ -634,7 +647,14 @@ impl RocksDbTransaction<'_> {
         ) {
             let (_, bytes) = entry
                 .map_err(|error| ExecutionError::Storage(format!("scanning rows: {error}")))?;
-            rows.push(decode_job(&bytes)?);
+            let job = decode_job(&bytes)?;
+            if !filter.matches(&job) {
+                continue;
+            }
+            rows.push(job);
+            if filter.limit().is_some_and(|limit| rows.len() >= limit) {
+                break;
+            }
         }
         Ok(rows)
     }
@@ -642,15 +662,19 @@ impl RocksDbTransaction<'_> {
     fn list_job_children(
         &mut self,
         parent: Option<&RawObjectRef>,
+        filter: &JobFilter,
     ) -> Result<Vec<Job>, ExecutionError> {
         let Some(parent) = parent else {
-            return self.list_job_rows();
+            return self.list_job_rows(filter);
         };
         let prefix = child_index_prefix(parent, ObjectKind::Job)?;
-        let mut child_keys = Vec::new();
+        let iterator_options = self.read_options();
+        let options = self.read_options();
+        let primary = self.cf(JOBS);
+        let mut rows = Vec::new();
         for entry in self.transaction.iterator_cf_opt(
             self.cf(CHILDREN),
-            self.read_options(),
+            iterator_options,
             IteratorMode::From(&prefix, Direction::Forward),
         ) {
             let (key, _) = entry
@@ -658,22 +682,23 @@ impl RocksDbTransaction<'_> {
             if !key.starts_with(&prefix) {
                 break;
             }
-            child_keys.push(key[prefix.len()..].to_vec());
-        }
-        let options = self.read_options();
-        let primary = self.cf(JOBS);
-        let mut rows = Vec::with_capacity(child_keys.len());
-        for child_key in child_keys {
             let bytes = self
                 .transaction
-                .get_cf_opt(primary, &child_key, &options)
+                .get_cf_opt(primary, &key[prefix.len()..], &options)
                 .map_err(|error| ExecutionError::Storage(format!("reading a child: {error}")))?
                 .ok_or_else(|| {
                     ExecutionError::Storage(
                         "a child index entry points at a missing row".to_string(),
                     )
                 })?;
-            rows.push(decode_job(&bytes)?);
+            let job = decode_job(&bytes)?;
+            if !filter.matches(&job) {
+                continue;
+            }
+            rows.push(job);
+            if filter.limit().is_some_and(|limit| rows.len() >= limit) {
+                break;
+            }
         }
         Ok(rows)
     }
@@ -851,12 +876,11 @@ impl Transaction for RocksDbTransaction<'_> {
     }
 
     async fn list_jobs(&mut self, filter: JobFilter) -> Result<Vec<Job>, ExecutionError> {
+        if filter.limit() == Some(0) {
+            return Ok(Vec::new());
+        }
         let parent = job_child_parent(&filter);
-        let mut jobs: Vec<Job> = self
-            .list_job_children(parent.as_ref())?
-            .into_iter()
-            .filter(|job| filter.matches(job))
-            .collect();
+        let mut jobs = self.list_job_children(parent.as_ref(), &filter)?;
         jobs.sort_by_key(|job| job.meta.key());
         Ok(jobs)
     }
@@ -1253,6 +1277,113 @@ mod tests {
                 .expect("the read succeeds"),
             vec![first, second, staged],
             "a staged row of the owner is visible to the filtered list"
+        );
+    }
+
+    /// Pending resource filtering and limit early-return the same address-ordered rows as a full list.
+    #[tokio::test]
+    async fn pending_jobs_can_be_listed_for_a_resource_with_a_limit() {
+        let dir = tempfile::tempdir().expect("a temporary directory is available");
+        let storage = RocksDbStorage::open(dir.path()).expect("the projection opens");
+        let owner = ObjectRef::<ActivityKind>::new(
+            ObjectName::new("activity-1").expect("the fixture name is valid"),
+            ObjectUid::from(1u128),
+        );
+        let pool = "pool".to_string();
+        let first = named_job(
+            &owner,
+            run_execution(1),
+            ObjectName::new("job-1").expect("the fixture name is valid"),
+            1,
+        );
+        let mut claimed = named_job(
+            &owner,
+            run_execution(1),
+            ObjectName::new("job-2").expect("the fixture name is valid"),
+            2,
+        );
+        claimed.status.state = JobState::Running {
+            claim: JobClaim {
+                worker: "worker-1".to_string(),
+                lease_until: None,
+            },
+        };
+        let mut foreign = named_job(
+            &owner,
+            run_execution(1),
+            ObjectName::new("job-3").expect("the fixture name is valid"),
+            3,
+        );
+        foreign.spec.resource = "other".to_string();
+        let second = named_job(
+            &owner,
+            run_execution(1),
+            ObjectName::new("job-4").expect("the fixture name is valid"),
+            4,
+        );
+        let mut failed = named_job(
+            &owner,
+            run_execution(1),
+            ObjectName::new("job-5").expect("the fixture name is valid"),
+            5,
+        );
+        failed.status.state = JobState::Failed {
+            error: "Boom".to_string(),
+            cause: None,
+        };
+        let mut transaction = storage.begin_write().expect("the transaction opens");
+        for job in [&second, &failed, &foreign, &claimed, &first] {
+            transaction
+                .put_job(job.clone())
+                .expect("the stage succeeds");
+        }
+        transaction.commit(1, 0).await.expect("the commit succeeds");
+
+        let full = storage
+            .list_jobs(JobFilter::pending_for(pool.clone()))
+            .await
+            .expect("the read succeeds");
+        assert_eq!(full, vec![first.clone(), second.clone()]);
+        assert_eq!(
+            storage
+                .list_jobs(JobFilter::pending_for(pool.clone()).with_limit(1))
+                .await
+                .expect("the read succeeds"),
+            vec![first.clone()],
+            "the limit stops after the first matching row in address order"
+        );
+        assert!(
+            storage
+                .list_jobs(JobFilter::pending_for(pool.clone()).with_limit(0))
+                .await
+                .expect("the read succeeds")
+                .is_empty()
+        );
+        assert_eq!(
+            storage
+                .list_jobs(JobFilter::all().with_limit(2))
+                .await
+                .expect("the read succeeds"),
+            vec![first.clone(), claimed.clone()]
+        );
+
+        let staged = named_job(
+            &owner,
+            run_execution(1),
+            ObjectName::new("job-6").expect("the fixture name is valid"),
+            6,
+        );
+        let mut transaction = storage.begin_write().expect("the transaction opens");
+        transaction
+            .put_job(staged.clone())
+            .expect("the stage succeeds");
+        assert_eq!(
+            transaction
+                .list_jobs(JobFilter::pending_for(pool).with_limit(3))
+                .await
+                .expect("the read succeeds"),
+            vec![first, second, staged],
+            "a staged pending job participates in the filtered limited list"
         );
     }
 
