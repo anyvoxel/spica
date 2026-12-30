@@ -4,7 +4,7 @@ use tracing::debug;
 
 use spica_logstream::{LogEntry, LogReadStream, LogStream, Lsn, ReadEnd, TailState};
 use spica_protocol::{Batch, BatchHeader, Event, GeneratedSuffix, decode_event};
-use spica_storage::Storage;
+use spica_storage::{Storage, Transaction};
 
 use crate::error::ExecutionError;
 use crate::runtime::deps::Deps;
@@ -12,7 +12,31 @@ use crate::runtime::informer::Informer;
 use crate::runtime::scheduler::Scheduler;
 use crate::runtime::txn::apply_event;
 
+/// How many complete batches one projection transaction folds together. Bounds the work a single apply
+/// step can hold back from shutdown and keeps a group transaction from growing unbounded.
+const MAX_GROUP_BATCHES: usize = 64;
+/// How many events one projection transaction stages, for the same bound when batches are large.
+const MAX_GROUP_EVENTS: usize = 1024;
+
+/// Fold one batch's events into a transaction, raising the generated-name high-water for any sequence it names.
+fn fold_events<T: Transaction + ?Sized>(
+    transaction: &mut T,
+    events: &[Event],
+    sequence: &mut u64,
+) -> Result<(), ExecutionError> {
+    for event in events {
+        apply_event(transaction, event)?;
+    }
+    for event in events {
+        if let Some(GeneratedSuffix::Sequence(value)) = event.object.name().suffix() {
+            *sequence = (*sequence).max(value);
+        }
+    }
+    Ok(())
+}
+
 /// Fold one batch's events into rows, the cursor and the generated-name high-water in one atomic commit.
+#[cfg(test)]
 pub(crate) async fn apply_events(
     storage: &Arc<dyn Storage>,
     events: &[Event],
@@ -20,15 +44,25 @@ pub(crate) async fn apply_events(
 ) -> Result<(), ExecutionError> {
     let mut sequence = storage.last_generated_sequence().await?;
     let mut transaction = storage.begin_write()?;
-    for event in events {
-        apply_event(transaction.as_mut(), event)?;
-    }
-    for event in events {
-        if let Some(GeneratedSuffix::Sequence(value)) = event.object.name().suffix() {
-            sequence = sequence.max(value);
-        }
-    }
+    fold_events(transaction.as_mut(), events, &mut sequence)?;
     transaction.commit(cursor, sequence).await
+}
+
+/// Fold several complete batches into one projection transaction, landing every row, the last batch's cursor
+/// and the highest generated-name sequence together.
+async fn apply_group(
+    storage: &Arc<dyn Storage>,
+    batches: &[CompletedBatch],
+) -> Result<(), ExecutionError> {
+    let Some(last) = batches.last() else {
+        return Ok(());
+    };
+    let mut sequence = storage.last_generated_sequence().await?;
+    let mut transaction = storage.begin_write()?;
+    for batch in batches {
+        fold_events(transaction.as_mut(), &batch.events, &mut sequence)?;
+    }
+    transaction.commit(last.last_lsn.as_u64(), sequence).await
 }
 
 /// §5.3 item 1's applier: what turns durable log records into the object view, and — only once a whole
@@ -86,8 +120,25 @@ impl<L: LogStream + ?Sized + 'static> EventApplier<L> {
             .logstream
             .read_stream(from, ReadEnd::Inclusive(tail.prev()))
             .await?;
-        while let Some(entry) = reader.next().await? {
-            self.buffer_and_commit(entry).await?;
+        loop {
+            let mut group = Vec::new();
+            let mut group_events = 0usize;
+            while group.len() < MAX_GROUP_BATCHES && group_events < MAX_GROUP_EVENTS {
+                let Some(entry) = reader.next().await? else {
+                    break;
+                };
+                if let Some(batch) = self.buffer.push(entry)? {
+                    group_events += batch.events.len();
+                    group.push(batch);
+                }
+            }
+            if group.is_empty() {
+                break;
+            }
+            self.commit_group(&group).await?;
+            for batch in &group {
+                self.deps.committer.applied(batch.last_lsn);
+            }
         }
         if self.buffer.has_pending() {
             return Err(ExecutionError::Log(
@@ -97,8 +148,9 @@ impl<L: LogStream + ?Sized + 'static> EventApplier<L> {
         Ok(())
     }
 
-    /// §5.3 item 1: apply the next record from the tailing stream. A batch becomes visible to the
-    /// projection, then dispatchers, and only then are the objects its writer held released.
+    /// §5.3 item 1: apply the next record from the tailing stream and every complete batch already durable
+    /// behind it, in one projection transaction. A batch becomes visible to the projection, then dispatchers,
+    /// and only then are the objects its writer held released, batch by batch in log order.
     ///
     /// The order carries the invariants. Committing first is what lets a task read the change that raised
     /// it; releasing last is what keeps an object occupied until that change is visible, so no task can
@@ -111,47 +163,61 @@ impl<L: LogStream + ?Sized + 'static> EventApplier<L> {
                     .await?,
             );
         }
-        let entry = self
-            .live
-            .as_mut()
-            .expect("the live stream was just opened")
-            .next()
-            .await?
-            .ok_or_else(|| {
+        let live = self.live.as_mut().expect("the live stream was just opened");
+        let entry = live.next().await?.ok_or_else(|| {
+            ExecutionError::Log("the tailing log stream ended unexpectedly".to_string())
+        })?;
+        let mut next_lsn = entry.lsn.next();
+        let mut group = Vec::new();
+        let mut group_events = 0usize;
+        if let Some(batch) = self.buffer.push(entry)? {
+            group_events += batch.events.len();
+            group.push(batch);
+        }
+        // Only entries below the tail are durable, and the tail snapshot bounds the drain so a writer that
+        // keeps appending cannot hold this step open.
+        let TailState::Open(tail) = self.logstream.find_tail().await?;
+        while next_lsn < tail && group.len() < MAX_GROUP_BATCHES && group_events < MAX_GROUP_EVENTS
+        {
+            let entry = live.next().await?.ok_or_else(|| {
                 ExecutionError::Log("the tailing log stream ended unexpectedly".to_string())
             })?;
-        if let Some((events, last_lsn)) = self.buffer_and_commit(entry).await? {
-            self.informer.broadcast(&Batch::new(events));
-            self.scheduler.applied(last_lsn);
+            next_lsn = entry.lsn.next();
+            if let Some(batch) = self.buffer.push(entry)? {
+                group_events += batch.events.len();
+                group.push(batch);
+            }
+        }
+        if group.is_empty() {
+            return Ok(());
+        }
+        self.commit_group(&group).await?;
+        for batch in group {
+            // Handing on a whole group's notifications in one burst would dispatch hundreds of tasks before
+            // executors drain any; yielding after each batch keeps the scheduler queue as short as per-batch apply.
+            tokio::task::yield_now().await;
+            self.deps.committer.applied(batch.last_lsn);
+            self.informer.broadcast(&Batch::new(batch.events));
+            self.scheduler.applied(batch.last_lsn);
         }
         Ok(())
     }
 
-    async fn buffer_and_commit(
-        &mut self,
-        entry: LogEntry,
-    ) -> Result<Option<(Vec<Event>, Lsn)>, ExecutionError> {
-        let Some((events, last_lsn)) = self.buffer.push(entry)? else {
-            return Ok(None);
-        };
-        self.commit_batch(&events, last_lsn).await?;
-        Ok(Some((events, last_lsn)))
-    }
-
-    /// Make one whole batch visible, and move the cursor with it: the rows and the LSN they came from
-    /// land in the same write, so the projection can never claim to have applied further than it has.
-    async fn commit_batch(
-        &mut self,
-        events: &[Event],
-        last_lsn: Lsn,
-    ) -> Result<(), ExecutionError> {
-        apply_events(&self.deps.storage, events, last_lsn.as_u64()).await?;
+    /// Land one group's batches in the projection and move the cursor to the group's last batch: the rows
+    /// and the LSN they came from land in the same write, so the projection can never claim to have applied
+    /// further than it has.
+    async fn commit_group(&mut self, group: &[CompletedBatch]) -> Result<(), ExecutionError> {
+        let last_lsn = group
+            .last()
+            .expect("a committed group is never empty")
+            .last_lsn;
+        apply_group(&self.deps.storage, group).await?;
         self.cursor = last_lsn;
-        self.deps.committer.applied(last_lsn);
         debug!(
             last_lsn = %last_lsn,
-            events = events.len(),
-            "committed a batch"
+            batches = group.len(),
+            events = group.iter().map(|batch| batch.events.len()).sum::<usize>(),
+            "committed a batch group"
         );
         Ok(())
     }
@@ -164,7 +230,7 @@ struct BatchBuffer {
 
 // TODO：在 apply 的时候，其实不要求必须按照 batch 来应用？
 impl BatchBuffer {
-    fn push(&mut self, entry: LogEntry) -> Result<Option<(Vec<Event>, Lsn)>, ExecutionError> {
+    fn push(&mut self, entry: LogEntry) -> Result<Option<CompletedBatch>, ExecutionError> {
         let lsn = entry.lsn;
         let header = BatchHeader::decode(&entry.record)
             .map_err(|error| ExecutionError::Log(format!("reading batch metadata: {error}")))?;
@@ -210,7 +276,10 @@ impl BatchBuffer {
         pending.events.push(event);
         if pending.events.len() == pending.count as usize {
             let completed = self.pending.take().expect("a pending batch was open");
-            return Ok(Some((completed.events, completed.last_lsn)));
+            return Ok(Some(CompletedBatch {
+                events: completed.events,
+                last_lsn: completed.last_lsn,
+            }));
         }
         Ok(None)
     }
@@ -218,6 +287,11 @@ impl BatchBuffer {
     fn has_pending(&self) -> bool {
         self.pending.is_some()
     }
+}
+
+struct CompletedBatch {
+    events: Vec<Event>,
+    last_lsn: Lsn,
 }
 
 struct PendingBatch {
@@ -570,20 +644,21 @@ mod tests {
 
         let first = flow("first", 100);
         let second = flow("second", 100);
-        let last_lsn = append_events(
-            &seams.logstream,
-            vec![
-                Event::created(first.clone(), 100),
-                Event::created(second.clone(), 100),
-            ],
-        )
-        .await;
-        seams.scheduler.appended(last_lsn, &flow_key("first"));
+        let records = encode_batch(&Batch::new(vec![
+            Event::created(first.clone(), 100),
+            Event::created(second.clone(), 100),
+        ]))
+        .expect("the batch encodes");
+        seams
+            .logstream
+            .append_batch(vec![records[0].clone()])
+            .await
+            .expect("the first record appends");
 
         applier
             .apply_next()
             .await
-            .expect("the first record applies");
+            .expect("the first record is buffered");
         assert!(
             seams
                 .storage
@@ -599,6 +674,13 @@ mod tests {
             "the cursor advances only after the whole batch commits"
         );
 
+        let last_lsn = seams
+            .logstream
+            .append_batch(vec![records[1].clone()])
+            .await
+            .expect("the second record appends")
+            .last();
+        seams.scheduler.appended(last_lsn, &flow_key("first"));
         applier
             .apply_next()
             .await
@@ -631,6 +713,57 @@ mod tests {
         assert!(
             handed_out(&seams.runnable_tasks).is_some(),
             "the writing task is released once the whole batch is visible"
+        );
+    }
+
+    /// Complete batches already durable when the applier wakes are folded into one projection transaction,
+    /// advancing the cursor and the generated-name high-water to the group's last batch.
+    #[tokio::test]
+    async fn durable_batches_are_committed_as_one_group() {
+        let (mut applier, seams) = applier();
+        let first = flow("first", 100);
+        let job = generated_job(9);
+        let first_lsn = append(&seams.logstream, first.clone()).await;
+        let last_lsn = append(&seams.logstream, job.clone()).await;
+
+        applier
+            .apply_next()
+            .await
+            .expect("one apply folds both batches");
+
+        assert_eq!(
+            seams.storage.cursor().await.expect("the read succeeds"),
+            last_lsn.as_u64(),
+            "the cursor covers the whole group"
+        );
+        assert_eq!(
+            seams
+                .storage
+                .last_generated_sequence()
+                .await
+                .expect("the read succeeds"),
+            9,
+            "the group's highest sequence is folded"
+        );
+        let mut expected_flow = first;
+        expected_flow.meta.resource_version = first_lsn.as_u64().to_string();
+        assert_eq!(
+            seams
+                .storage
+                .get_flow(&flow_key("first"))
+                .await
+                .expect("the read succeeds"),
+            Some(expected_flow)
+        );
+        let mut expected_job = job;
+        expected_job.meta.resource_version = last_lsn.as_u64().to_string();
+        assert_eq!(
+            seams
+                .storage
+                .get_job(&expected_job.meta.key())
+                .await
+                .expect("the read succeeds"),
+            Some(expected_job)
         );
     }
 }
