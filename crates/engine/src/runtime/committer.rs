@@ -271,9 +271,9 @@ impl Committer {
         self: Arc<Self>,
         mut active: ActiveTransaction,
     ) -> Result<Reservation, Conflict> {
-        let id = active.id;
+        let mut id = active.id;
         let snapshot = active.snapshot;
-        let signal = Arc::clone(&active.signal);
+        let mut signal = Arc::clone(&active.signal);
         let reads = std::mem::take(&mut active.read_set);
         let writes = std::mem::take(&mut active.write_set);
         active.disarm();
@@ -283,12 +283,32 @@ impl Committer {
             .chain(reads.keys().iter())
             .next()
             .cloned();
-        match self.reserve_now(id, snapshot, &reads, &writes, &signal, fallback) {
-            ReserveOutcome::Ready(reservation) => Ok(reservation),
-            ReserveOutcome::Conflict(conflict) => Err(conflict),
-            ReserveOutcome::Wait { key, signal } => {
-                let retry_after = signal.wait_resolution().await.unwrap_or(Lsn::INVALID);
-                Err(Conflict { key, retry_after })
+        loop {
+            match self.reserve_now(id, snapshot, &reads, &writes, &signal, fallback.clone()) {
+                ReserveOutcome::Ready(reservation) => return Ok(reservation),
+                ReserveOutcome::Conflict(conflict) => return Err(conflict),
+                ReserveOutcome::Wait {
+                    key,
+                    signal: other_signal,
+                } => {
+                    let retry_after = other_signal.wait_resolution().await.unwrap_or(Lsn::INVALID);
+                    if retry_after == Lsn::INVALID || retry_after > snapshot {
+                        return Err(Conflict { key, retry_after });
+                    }
+                    // The pending commit is already visible in this transaction's snapshot, so the
+                    // reconcile read rows that include it; reserve again under a fresh tracker entry.
+                    let mut retry = self.track(snapshot);
+                    retry.set_sets(reads.clone(), writes.clone());
+                    id = retry.id;
+                    signal = Arc::clone(&retry.signal);
+                    retry.disarm();
+                    debug!(
+                        txn = id,
+                        %key,
+                        %retry_after,
+                        "pending commit already lies within the snapshot; reserving again"
+                    );
+                }
             }
         }
     }
@@ -818,6 +838,46 @@ mod tests {
             }
             Ok(_) => panic!("the later write must wait for the pending commit"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_pending_commit_within_the_waiters_snapshot_does_not_conflict() {
+        let committer = Arc::new(Committer::new());
+        let flow = key(ObjectKind::Flow, "orders");
+        let first = track_with(
+            &committer,
+            Lsn::new(1),
+            ReadSet::default(),
+            writes(std::slice::from_ref(&flow)),
+        );
+        let first = committer
+            .clone()
+            .reserve(first)
+            .await
+            .expect("the first write reserves");
+        let later = track_with(
+            &committer,
+            Lsn::new(7),
+            ReadSet::default(),
+            writes(std::slice::from_ref(&flow)),
+        );
+        let waiting = tokio::spawn({
+            let committer = Arc::clone(&committer);
+            async move { committer.reserve(later).await }
+        });
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !waiting.is_finished(),
+            "the later write waits for the pending commit"
+        );
+        first.commit(Lsn::new(7));
+        let reservation = waiting
+            .await
+            .expect("the waiter finishes")
+            .expect("a pending commit already visible in the snapshot does not conflict");
+        reservation.commit(Lsn::new(8));
     }
 
     #[tokio::test]

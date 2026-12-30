@@ -1,13 +1,17 @@
-//! A durable [`LogStream`] on RocksDB: records are keyed by LSN, and one batch lands in one write.
+//! A durable [`LogStream`] on RocksDB: records are keyed by LSN, and concurrent batches commit together
+//! through one writer thread, sharing one synced write when they arrive within a short linger window.
 
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use rocksdb::{ColumnFamily, DB, IteratorMode, Options, WriteBatch, WriteOptions};
-use tokio::sync::watch;
-use tracing::info;
+use tokio::sync::{oneshot, watch};
+use tracing::{error, info};
 
 use spica_logstream::{
     LogEntry, LogError, LogReadStream, LogStream, Lsn, LsnRange, ReadEnd, Record, RecordHeader,
@@ -15,14 +19,34 @@ use spica_logstream::{
 };
 
 const ENTRIES: &str = "entries";
+const GROUP_LINGER: Duration = Duration::from_micros(100);
+const MAX_GROUP_REQUESTS: usize = 64;
 
 pub struct RocksDbLogStream {
     db: Arc<DB>,
-    /// The highest committed LSN. Holding this lock across allocation and the write keeps concurrent
-    /// batches from interleaving their ranges.
-    last: Mutex<Lsn>,
+    commits: Option<Sender<CommitRequest>>,
     /// The first LSN not yet written. Readers watch it instead of polling.
     tail: watch::Sender<Lsn>,
+    writer: Option<JoinHandle<()>>,
+}
+
+/// One batch waiting for the writer thread to give it its LSN range and make it durable.
+struct CommitRequest {
+    encoded: Vec<Vec<u8>>,
+    reply: oneshot::Sender<Result<LsnRange, LogError>>,
+}
+
+impl Drop for RocksDbLogStream {
+    fn drop(&mut self) {
+        // Closing the queue lets the writer finish what was already accepted and then exit, so no
+        // thread outlives the database it writes to.
+        self.commits.take();
+        if let Some(writer) = self.writer.take()
+            && writer.join().is_err()
+        {
+            error!("the log writer thread panicked");
+        }
+    }
 }
 
 impl RocksDbLogStream {
@@ -36,13 +60,133 @@ impl RocksDbLogStream {
         })?;
         let last = last_lsn(&db)?;
         let (tail, _) = watch::channel(last.next());
+        let db = Arc::new(db);
+        let writer_tail = tail.clone();
+        let (commits, requests) = mpsc::channel();
+        let writer_db = Arc::clone(&db);
+        let writer = thread::Builder::new()
+            .name("spica-log-writer".to_string())
+            .spawn(move || run_writer(writer_db, last, writer_tail, requests))
+            .map_err(|error| LogError::Unavailable(format!("starting the log writer: {error}")))?;
         info!(last = last.as_u64(), path = %path.display(), "opened the log");
         Ok(Self {
-            db: Arc::new(db),
-            last: Mutex::new(last),
+            db,
+            commits: Some(commits),
             tail,
+            writer: Some(writer),
         })
     }
+}
+
+fn run_writer(
+    db: Arc<DB>,
+    mut last: Lsn,
+    tail: watch::Sender<Lsn>,
+    requests: Receiver<CommitRequest>,
+) {
+    let cf = cf(&db);
+    let mut write_options = WriteOptions::default();
+    write_options.set_sync(true);
+    while let Some(group) = next_group(&requests, GROUP_LINGER, MAX_GROUP_REQUESTS) {
+        commit_group(&db, cf, &write_options, &tail, &mut last, group);
+    }
+}
+
+/// Take the first request, then keep collecting until the linger window closes or the group reaches its
+/// cap. The window bounds the extra latency a lone request pays for a chance to share its write.
+fn next_group(
+    requests: &Receiver<CommitRequest>,
+    linger: Duration,
+    max_requests: usize,
+) -> Option<Vec<CommitRequest>> {
+    let first = requests.recv().ok()?;
+    let mut group = vec![first];
+    let deadline = Instant::now() + linger;
+    while group.len() < max_requests {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match requests.recv_timeout(remaining) {
+            Ok(request) => group.push(request),
+            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    Some(group)
+}
+
+/// Commit every request in the group in one synced write. Each keeps its own contiguous LSN range and
+/// gets its answer once the shared write is durable; a failed write advances neither the last LSN nor
+/// the tail.
+fn commit_group(
+    db: &DB,
+    cf: &ColumnFamily,
+    write_options: &WriteOptions,
+    tail: &watch::Sender<Lsn>,
+    last: &mut Lsn,
+    group: Vec<CommitRequest>,
+) {
+    let mut write_batch = WriteBatch::default();
+    let mut accepted = Vec::with_capacity(group.len());
+    let mut candidate = *last;
+    for request in group {
+        let range = match range_for(candidate, request.encoded.len()) {
+            Ok(range) => range,
+            Err(error) => {
+                let _ = request.reply.send(Err(error));
+                continue;
+            }
+        };
+        for (offset, bytes) in (range.first().as_u64()..=range.last().as_u64()).zip(request.encoded)
+        {
+            write_batch.put_cf(cf, offset.to_be_bytes(), bytes);
+        }
+        candidate = range.last();
+        accepted.push((range, request.reply));
+    }
+    let Some((first_range, _)) = accepted.first() else {
+        return;
+    };
+    let first_range = *first_range;
+    let last_range = accepted
+        .last()
+        .expect("accepted is non-empty when its first is present")
+        .0;
+    if let Err(error) = db.write_opt(write_batch, write_options) {
+        error!(
+            %error,
+            first = %first_range.first(),
+            last = %last_range.last(),
+            "appending a log group failed"
+        );
+        let message = format!(
+            "appending LSNs {}..={}: {error}",
+            first_range.first(),
+            last_range.last()
+        );
+        for (_, reply) in accepted {
+            let _ = reply.send(Err(LogError::Unavailable(message.clone())));
+        }
+        return;
+    }
+    *last = candidate;
+    tail.send_replace(candidate.next());
+    for (range, reply) in accepted {
+        let _ = reply.send(Ok(range));
+    }
+}
+
+fn range_for(last: Lsn, count: usize) -> Result<LsnRange, LogError> {
+    let first = last
+        .as_u64()
+        .checked_add(1)
+        .ok_or_else(|| LogError::InvalidRequest("the log has reached its last LSN".to_string()))?;
+    let count = u64::try_from(count)
+        .map_err(|_| LogError::InvalidRequest("the batch is too large".to_string()))?;
+    let final_value = first
+        .checked_add(count - 1)
+        .ok_or_else(|| LogError::InvalidRequest("the batch exceeds the LSN space".to_string()))?;
+    Ok(LsnRange::new(Lsn::new(first), Lsn::new(final_value)))
 }
 
 // TODO：不要是自由函数，修改为 RocksDbLogStream 的方法？
@@ -70,8 +214,8 @@ fn last_lsn(db: &DB) -> Result<Lsn, LogError> {
 struct StoredHeader {
     #[prost(string, tag = "1")]
     key: String,
-    #[prost(bytes = "vec", tag = "2")]
-    value: Vec<u8>,
+    #[prost(bytes = "bytes", tag = "2")]
+    value: Bytes,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -80,8 +224,8 @@ struct StoredRecord {
     created_at: i64,
     #[prost(message, repeated, tag = "2")]
     headers: Vec<StoredHeader>,
-    #[prost(bytes = "vec", tag = "3")]
-    payload: Vec<u8>,
+    #[prost(bytes = "bytes", tag = "3")]
+    payload: Bytes,
 }
 
 impl From<Record> for StoredRecord {
@@ -93,10 +237,10 @@ impl From<Record> for StoredRecord {
                 .into_iter()
                 .map(|header| StoredHeader {
                     key: header.key,
-                    value: header.value.to_vec(),
+                    value: header.value,
                 })
                 .collect(),
-            payload: record.payload.to_vec(),
+            payload: record.payload,
         }
     }
 }
@@ -110,10 +254,10 @@ impl From<StoredRecord> for Record {
                 .into_iter()
                 .map(|header| RecordHeader {
                     key: header.key,
-                    value: Bytes::from(header.value),
+                    value: header.value,
                 })
                 .collect(),
-            payload: Bytes::from(record.payload),
+            payload: record.payload,
         }
     }
 }
@@ -130,31 +274,17 @@ impl LogStream for RocksDbLogStream {
             .into_iter()
             .map(|record| prost::Message::encode_to_vec(&StoredRecord::from(record)))
             .collect::<Vec<_>>();
-
-        let mut last = self.last.lock().expect("the append lock is never poisoned");
-        let first = last.as_u64().checked_add(1).ok_or_else(|| {
-            LogError::InvalidRequest("the log has reached its last LSN".to_string())
-        })?;
-        let count = u64::try_from(encoded.len())
-            .map_err(|_| LogError::InvalidRequest("the batch is too large".to_string()))?;
-        let final_value = first.checked_add(count - 1).ok_or_else(|| {
-            LogError::InvalidRequest("the batch exceeds the LSN space".to_string())
-        })?;
-
-        let mut batch = WriteBatch::default();
-        for (offset, bytes) in (first..=final_value).zip(encoded) {
-            batch.put_cf(cf(&self.db), offset.to_be_bytes(), bytes);
-        }
-        let mut write_options = WriteOptions::default();
-        write_options.set_sync(true);
-        self.db.write_opt(batch, &write_options).map_err(|error| {
-            LogError::Unavailable(format!("appending LSNs {first}..={final_value}: {error}"))
-        })?;
-
-        let end = Lsn::new(final_value);
-        *last = end;
-        self.tail.send_replace(end.next());
-        Ok(LsnRange::new(Lsn::new(first), end))
+        let (reply, response) = oneshot::channel();
+        let commits = self
+            .commits
+            .as_ref()
+            .ok_or_else(|| LogError::Unavailable("the log is closing".to_string()))?;
+        commits
+            .send(CommitRequest { encoded, reply })
+            .map_err(|_| LogError::Unavailable("the log writer is not running".to_string()))?;
+        response.await.map_err(|_| {
+            LogError::Unavailable("the log writer stopped before answering".to_string())
+        })?
     }
 
     async fn find_tail(&self) -> Result<TailState, LogError> {
@@ -265,6 +395,61 @@ mod tests {
             entries.push(entry);
         }
         entries
+    }
+
+    fn commit_request() -> (CommitRequest, oneshot::Receiver<Result<LsnRange, LogError>>) {
+        let (reply, response) = oneshot::channel();
+        (
+            CommitRequest {
+                encoded: vec![vec![1]],
+                reply,
+            },
+            response,
+        )
+    }
+
+    #[test]
+    fn next_group_collects_requests_that_arrive_within_the_linger_window() {
+        let (sender, requests) = mpsc::channel();
+        let (first, _response) = commit_request();
+        sender
+            .send(first)
+            .expect("the queue accepts the first request");
+        let producer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            let (second, _response) = commit_request();
+            sender
+                .send(second)
+                .expect("the queue accepts the later request");
+        });
+
+        let group = next_group(&requests, Duration::from_millis(100), 8)
+            .expect("a group is collected")
+            .len();
+        producer.join().expect("the producer finishes");
+        assert_eq!(group, 2);
+        assert!(
+            next_group(&requests, Duration::from_millis(100), 8).is_none(),
+            "a closed empty queue ends the writer"
+        );
+    }
+
+    #[test]
+    fn next_group_stops_at_its_request_cap_without_waiting_for_the_linger_window() {
+        let (sender, requests) = mpsc::channel();
+        let mut responses = Vec::new();
+        for _ in 0..3 {
+            let (request, response) = commit_request();
+            responses.push(response);
+            sender.send(request).expect("the queue accepts a request");
+        }
+        let started = Instant::now();
+        let group = next_group(&requests, Duration::from_secs(10), 3)
+            .expect("a group is collected")
+            .len();
+        assert_eq!(group, 3);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(sender);
     }
 
     #[tokio::test]
@@ -409,5 +594,19 @@ mod tests {
             stream.find_tail().await.expect("the tail reads"),
             TailState::Open(Lsn::new(17))
         );
+        for range in &ranges {
+            let entries = read_bounded(&stream, range.first(), range.last()).await;
+            assert_eq!(entries.len(), 2, "each range holds one request's records");
+            let first = std::str::from_utf8(&entries[0].record.payload)
+                .expect("the fixture record is text");
+            let second = std::str::from_utf8(&entries[1].record.payload)
+                .expect("the fixture record is text");
+            assert!(first.ends_with("-a") && second.ends_with("-b"));
+            assert_eq!(
+                &first[..first.len() - 2],
+                &second[..second.len() - 2],
+                "one request's records stay together in its range"
+            );
+        }
     }
 }
