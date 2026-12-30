@@ -390,8 +390,81 @@ impl PartialOrd for ObjectName {
 
 impl Ord for ObjectName {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.as_str().cmp(&other.as_str())
+        match (self, other) {
+            (Self::Plain(left), Self::Plain(right)) => left.as_str().cmp(right.as_str()),
+            (Self::Plain(left), Self::Generated(right)) => {
+                cmp_plain_generated(left.as_str(), right)
+            }
+            (Self::Generated(left), Self::Plain(right)) => {
+                cmp_plain_generated(right.as_str(), left).reverse()
+            }
+            (Self::Generated(left), Self::Generated(right)) => cmp_generated_generated(left, right),
+        }
     }
+}
+
+/// Compare a plain name with a generated one as their canonical strings, without allocating either.
+fn cmp_plain_generated(plain: &str, generated: &GeneratedName) -> std::cmp::Ordering {
+    let plain = plain.as_bytes();
+    let base = generated.base().as_str().as_bytes();
+    let common = plain.len().min(base.len());
+    match plain[..common].cmp(&base[..common]) {
+        std::cmp::Ordering::Equal if plain.len() <= base.len() => std::cmp::Ordering::Less,
+        std::cmp::Ordering::Equal => plain[base.len()].cmp(&b'.'),
+        ordering => ordering,
+    }
+}
+
+fn cmp_generated_generated(left: &GeneratedName, right: &GeneratedName) -> std::cmp::Ordering {
+    let left_base = left.base().as_str().as_bytes();
+    let right_base = right.base().as_str().as_bytes();
+    let common = left_base.len().min(right_base.len());
+    let base_ordering = match left_base[..common].cmp(&right_base[..common]) {
+        std::cmp::Ordering::Equal if left_base.len() == right_base.len() => {
+            std::cmp::Ordering::Equal
+        }
+        std::cmp::Ordering::Equal if left_base.len() < right_base.len() => {
+            b'.'.cmp(&right_base[left_base.len()])
+        }
+        std::cmp::Ordering::Equal => left_base[right_base.len()].cmp(&b'.'),
+        ordering => ordering,
+    };
+    if base_ordering != std::cmp::Ordering::Equal {
+        return base_ordering;
+    }
+    match (left.suffix(), right.suffix()) {
+        (GeneratedSuffix::Sequence(left), GeneratedSuffix::Sequence(right)) => {
+            cmp_decimal(left, right)
+        }
+        (GeneratedSuffix::Version(left), GeneratedSuffix::Version(right)) => {
+            cmp_decimal(left, right)
+        }
+        (GeneratedSuffix::Sequence(_), GeneratedSuffix::Version(_)) => std::cmp::Ordering::Less,
+        (GeneratedSuffix::Version(_), GeneratedSuffix::Sequence(_)) => std::cmp::Ordering::Greater,
+    }
+}
+
+fn cmp_decimal(left: u64, right: u64) -> std::cmp::Ordering {
+    if left == right {
+        return std::cmp::Ordering::Equal;
+    }
+    let left = decimal_digits(left);
+    let right = decimal_digits(right);
+    left.0[left.1..].cmp(&right.0[right.1..])
+}
+
+fn decimal_digits(mut value: u64) -> ([u8; 20], usize) {
+    let mut digits = [0; 20];
+    let mut index = digits.len();
+    loop {
+        index -= 1;
+        digits[index] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    (digits, index)
 }
 
 impl Serialize for ObjectName {
@@ -1385,5 +1458,31 @@ mod tests {
             ordered,
             ["orders", "orders.10", "orders.2", "orders.v10", "orders.v2"]
         );
+    }
+
+    #[test]
+    fn object_name_ordering_matches_canonical_strings_pairwise() {
+        let long = "a".repeat(63);
+        let bases = [
+            "a", "a-b", "a0", "aa", "ab", "orders", "orders-a", "orders0", "ordersa", "z", &long,
+        ];
+        let mut names = Vec::new();
+        for base in bases {
+            let plain = PlainName::new(base).expect("the base is valid");
+            names.push(ObjectName::Plain(plain.clone()));
+            for suffix in [0, 1, 2, 9, 10, 99, 100, u64::MAX] {
+                names.push(ObjectName::generated_sequence(&plain, suffix));
+                names.push(ObjectName::generated_version(&plain, suffix));
+            }
+        }
+        for left in &names {
+            for right in &names {
+                assert_eq!(
+                    left.cmp(right),
+                    left.as_str().cmp(&right.as_str()),
+                    "{left} vs {right}"
+                );
+            }
+        }
     }
 }
