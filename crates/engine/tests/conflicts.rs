@@ -219,11 +219,14 @@ async fn wait_until_terminal(
             let mut rows = Vec::with_capacity(names.len());
             let mut all_terminal = true;
             for name in names {
-                let row = engine
+                let Some(row) = engine
                     .get_execution(name)
                     .await
                     .expect("the read succeeds")
-                    .expect("the execution exists");
+                else {
+                    all_terminal = false;
+                    continue;
+                };
                 if !row.status.state.is_terminal() {
                     all_terminal = false;
                 }
