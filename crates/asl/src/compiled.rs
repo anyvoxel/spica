@@ -17,8 +17,8 @@ use crate::{
 /// The upper bound ASL places on a relative Wait duration, in seconds.
 pub const MAX_WAIT_SECONDS: i64 = 99_999_999;
 
-/// The upper bound ASL places on a Task timeout, in seconds.
-pub const MAX_TASK_SECONDS: i64 = 99_999_999;
+/// The upper bound ASL places on a timeout, in seconds.
+pub const MAX_TIMEOUT_SECONDS: i64 = 99_999_999;
 
 /// A state machine compiled for execution: every transition already points at the full path of its
 /// target, and every nested scope is flattened into `states`.
@@ -246,6 +246,16 @@ impl StateMachine {
     /// own `States` table and flattening nested scopes.
     pub fn compile(&self) -> Result<CompiledStateMachine, CompileError> {
         let root = StatePath::root();
+        if let Some(seconds) = self.timeout_seconds
+            && !(1..=MAX_TIMEOUT_SECONDS).contains(&seconds)
+        {
+            return Err(CompileError::new(
+                root.clone(),
+                format!(
+                    "the TimeoutSeconds of the state machine is {seconds}, which is not a positive integer no greater than {MAX_TIMEOUT_SECONDS}"
+                ),
+            ));
+        }
         if !self.states.contains_key(&self.start_at) {
             return Err(CompileError::new(
                 root,
@@ -617,11 +627,11 @@ fn compile_task_timeout(
     };
     match timeout {
         IntOrExpr::Int(seconds) => {
-            if !(1..=MAX_TASK_SECONDS).contains(seconds) {
+            if !(1..=MAX_TIMEOUT_SECONDS).contains(seconds) {
                 return Err(CompileError::new(
                     path.clone(),
                     format!(
-                        "the TimeoutSeconds of {name:?} is {seconds}, which is not a positive integer no greater than {MAX_TASK_SECONDS}"
+                        "the TimeoutSeconds of {name:?} is {seconds}, which is not a positive integer no greater than {MAX_TIMEOUT_SECONDS}"
                     ),
                 ));
             }
@@ -644,11 +654,11 @@ fn compile_task_heartbeat(
     };
     match heartbeat {
         IntOrExpr::Int(seconds) => {
-            if !(1..=MAX_TASK_SECONDS).contains(seconds) {
+            if !(1..=MAX_TIMEOUT_SECONDS).contains(seconds) {
                 return Err(CompileError::new(
                     path.clone(),
                     format!(
-                        "the HeartbeatSeconds of {name:?} is {seconds}, which is not a positive integer no greater than {MAX_TASK_SECONDS}"
+                        "the HeartbeatSeconds of {name:?} is {seconds}, which is not a positive integer no greater than {MAX_TIMEOUT_SECONDS}"
                     ),
                 ));
             }
@@ -1034,6 +1044,28 @@ mod tests {
                 .expect("an older compiled map reads");
         assert_eq!(restored.tolerated_failure_count, None);
         assert_eq!(restored.tolerated_failure_percentage, None);
+    }
+
+    #[test]
+    fn a_state_machine_timeout_is_compiled_and_validated() {
+        let compiled = compile(
+            r#"{"StartAt": "P", "TimeoutSeconds": 30, "States": {"P": {"Type": "Pass", "End": true}}}"#,
+        )
+        .expect("a positive state machine timeout compiles");
+        assert_eq!(compiled.timeout_seconds, Some(30));
+
+        for seconds in [0, -1, MAX_TIMEOUT_SECONDS + 1] {
+            let error = compile(&format!(
+                r#"{{"StartAt": "P", "TimeoutSeconds": {seconds}, "States": {{"P": {{"Type": "Pass", "End": true}}}}}}"#
+            ))
+            .expect_err("a timeout outside the positive range is refused");
+            assert!(
+                error
+                    .message()
+                    .contains("not a positive integer no greater than 99999999"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

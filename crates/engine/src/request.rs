@@ -61,6 +61,10 @@ pub enum Request {
         reply: Reply<Execution>,
     },
 
+    /// An internal wake-up: a running Execution's deadline has passed, so the timer asks for it to be
+    /// reconciled again. The timer is the only sender, so there is no caller to answer.
+    InternalWakeExecution { execution: ObjectKey },
+
     /// An internal wake-up: a waiting Activity's deadline has passed, so the timer asks for it to be
     /// reconciled again. The timer is the only sender, so there is no caller to answer.
     InternalWakeActivity { activity: ObjectKey },
@@ -121,7 +125,9 @@ impl Request {
             Self::RenewJobClaim { reply, .. } => reply.reject(error),
             Self::CompleteJob { reply, .. } => reply.reject(error),
             Self::FailJob { reply, .. } => reply.reject(error),
-            Self::InternalWakeActivity { .. } | Self::InternalWakeJob { .. } => {}
+            Self::InternalWakeExecution { .. }
+            | Self::InternalWakeActivity { .. }
+            | Self::InternalWakeJob { .. } => {}
         }
     }
 }

@@ -1,11 +1,11 @@
 use async_trait::async_trait;
 use serde_json::{Map, Value};
-use tracing::{debug, info};
+use tracing::{debug, error, info};
 
 use spica_protocol::{
     ChangeKind, Event, Execution, ExecutionKind, ExecutionSpec, ExecutionState, ExecutionStatus,
     Fiber, FiberOwner, FiberSpec, FiberStatus, NoOwner, Object, ObjectKey, ObjectKind, ObjectMeta,
-    ObjectName, ObjectRef, StopCause,
+    ObjectName, ObjectRef, StopCause, Termination,
 };
 
 use crate::error::ExecutionError;
@@ -71,6 +71,12 @@ impl TaskDispatcher for ExecutionTaskDispatcher {
                 queue.enqueue(Box::new(CancelExecution {
                     key: ObjectKey::new(ObjectKind::Execution, name.clone()),
                     reply: reply.clone(),
+                }));
+                true
+            }
+            Request::InternalWakeExecution { execution } => {
+                queue.enqueue(Box::new(ExecutionReconciler {
+                    key: execution.clone(),
                 }));
                 true
             }
@@ -150,10 +156,12 @@ impl Task for CreateExecution {
             spec: ExecutionSpec {
                 flow_version: flow_version.meta.reference(),
                 input: self.input.clone(),
+                timeout_seconds: flow_version.spec.compiled.timeout_seconds,
                 stop: None,
             },
             status: ExecutionStatus {
                 state: ExecutionState::Running,
+                deadline: None,
             },
         };
         let execution = ctx.txn().create_execution(execution);
@@ -293,23 +301,87 @@ impl Task for ExecutionReconciler {
         if let Some(cause) = execution.spec.stop.clone() {
             return self.reconcile_stop(ctx, execution, fiber, cause).await;
         }
-        let Some(fiber) = fiber else {
-            return self.create_root_fiber(ctx, execution).await;
-        };
-        if fiber.meta.deletion_timestamp.is_some() {
+        if let Some(fiber) = &fiber
+            && fiber.meta.deletion_timestamp.is_some()
+        {
             // The frame is on its way out, so copying its state would record an outcome the deletion is
             // about to take away.
             debug!(execution = %self.key, fiber = %fiber_key, "the occupying fiber is being deleted");
             return Ok(());
         }
-        if fiber.status.state.is_terminal() {
-            return self.update_state(ctx, execution, fiber.status.state).await;
+        // A frame that already reached an outcome settles the run: the timeout belongs to a run that is
+        // still going, and a result that landed before the deadline is not turned into a termination.
+        if let Some(fiber) = &fiber
+            && fiber.status.state.is_terminal()
+        {
+            return self
+                .update_state(ctx, execution, fiber.status.state.clone())
+                .await;
+        }
+        if matches!(execution.status.state, ExecutionState::Running) {
+            let execution = self.record_deadline(ctx, execution).await?;
+            if let Some(deadline) = execution.status.deadline {
+                if ctx.now() >= deadline {
+                    return self.terminate_for_timeout(ctx, execution, deadline).await;
+                }
+                // Registering on every look re-arms the in-memory timer after a restart, since the
+                // recorded deadline is what says when the wake is due.
+                ctx.schedule_execution_wakeup(self.key.clone(), deadline);
+                debug!(execution = %self.key, deadline, "an execution is waiting for its deadline");
+            }
+            if fiber.is_none() {
+                return self.create_root_fiber(ctx, execution).await;
+            }
         }
         Ok(())
     }
 }
 
 impl ExecutionReconciler {
+    /// Record the instant the run must finish by once its definition declared a limit. The row keeps the
+    /// derived instant, so later looks and a restart read the same deadline instead of re-deriving it.
+    async fn record_deadline(
+        &self,
+        ctx: &mut ReconcileCtx<'_>,
+        mut execution: Execution,
+    ) -> Result<Execution, ExecutionError> {
+        if execution.status.deadline.is_some() {
+            return Ok(execution);
+        }
+        let Some(timeout_seconds) = execution.spec.timeout_seconds else {
+            return Ok(execution);
+        };
+        let Some(deadline) = execution.meta.created_at.checked_add(timeout_seconds) else {
+            error!(
+                execution = %self.key,
+                timeout_seconds,
+                "the execution deadline leaves the clock's range"
+            );
+            return Ok(execution);
+        };
+        debug!(execution = %self.key, deadline, "recorded the execution deadline");
+        execution.status.deadline = Some(deadline);
+        Ok(ctx.txn().update_execution(execution).await)
+    }
+
+    /// The run outlived its deadline: record the engine's verdict as the stop, and the next look carries it
+    /// out through the same path a caller's stop takes, so the frame and every Activity it owns end on the
+    /// same cause.
+    async fn terminate_for_timeout(
+        &self,
+        ctx: &mut ReconcileCtx<'_>,
+        mut execution: Execution,
+        deadline: i64,
+    ) -> Result<(), ExecutionError> {
+        let cause = StopCause::Terminate(Termination::timeout(format!(
+            "the execution exceeded its deadline at {deadline}"
+        )));
+        info!(execution = %self.key, deadline, "an execution passed its deadline");
+        execution.spec.stop = Some(cause);
+        ctx.txn().update_execution(execution).await;
+        Ok(())
+    }
+
     /// Carry out a stop on the run: hand the cause to the frame that is still running, or record the end
     /// the cause implies once there is nothing left to stop — the frame already ended, or was never opened.
     async fn reconcile_stop(
@@ -460,14 +532,21 @@ impl ExecutionReconciler {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
     use serde_json::{Map, json};
+    use tokio::sync::{mpsc, watch};
 
     use super::*;
 
-    use crate::testing::{TestSeams, flow, handed_out, queue, stage_with_effects};
+    use crate::request::Request;
+    use crate::testing::{
+        FixedClock, TestSeams, flow, handed_out, queue, stage, stage_with_effects,
+    };
     use spica_protocol::{
         ActivityKind, Completion, FiberKind, Flow, FlowKind, FlowVersion, FlowVersionKind,
-        ObjectUid, Termination,
+        ObjectUid, Termination, TerminationCode,
     };
 
     /// A projection holding the rows a test starts from.
@@ -495,6 +574,23 @@ mod tests {
         let batch = txn.into_batch();
         crate::testing::apply_events(&deps.storage(), batch.events()).await;
         deps
+    }
+
+    async fn seeded_with_clock(
+        version: FlowVersion,
+        run: Execution,
+        frame: Option<Fiber>,
+        now: i64,
+    ) -> (TestSeams, Arc<FixedClock>) {
+        let mut deps = seeded(
+            vec![flow("orders", 100)],
+            vec![version],
+            vec![run],
+            frame.into_iter().collect(),
+        )
+        .await;
+        let clock = deps.use_fixed_clock(now);
+        (deps, clock)
     }
 
     fn flow_name(name: &str) -> ObjectName {
@@ -553,10 +649,12 @@ mod tests {
             spec: ExecutionSpec {
                 flow_version: version.meta.reference(),
                 input,
+                timeout_seconds: None,
                 stop: None,
             },
             status: ExecutionStatus {
                 state: ExecutionState::Running,
+                deadline: None,
             },
         }
     }
@@ -641,6 +739,10 @@ mod tests {
         assert_eq!(execution.status.state, ExecutionState::Running);
         assert_eq!(execution.spec.input, json!({"order": "a"}));
         assert_eq!(
+            execution.spec.timeout_seconds, None,
+            "a definition without a timeout snapshots none"
+        );
+        assert_eq!(
             execution.spec.flow_version.name().as_str(),
             "orders.v1",
             "without a version, the create pins the one the flow names"
@@ -655,6 +757,32 @@ mod tests {
         side_effects.flush();
         let answered = answer.try_recv().expect("the caller is answered");
         assert_eq!(answered.expect("the create was accepted"), *execution);
+    }
+
+    /// A create snapshots the pinned definition's TimeoutSeconds into the run's spec, so the reconciler
+    /// derives the deadline from the row instead of reading the version on every look.
+    #[tokio::test]
+    async fn creating_snapshots_the_definition_timeout_into_the_spec() {
+        let version = version_with(
+            "orders",
+            1,
+            r#"{"StartAt":"Init","TimeoutSeconds":30,"States":{"Init":{"Type":"Pass","End":true}}}"#,
+            100,
+        );
+        let deps = seeded(
+            vec![flow("orders", 100)],
+            vec![version],
+            Vec::new(),
+            Vec::new(),
+        )
+        .await;
+
+        let (batch, _) = stage_with_effects(&create("run-1", "orders", None), &deps).await;
+
+        let Object::Execution(execution) = &batch.events()[0].object else {
+            panic!("the entry carries the Execution");
+        };
+        assert_eq!(execution.spec.timeout_seconds, Some(30));
     }
 
     #[tokio::test]
@@ -930,6 +1058,7 @@ mod tests {
             state: ExecutionState::Completed(Completion::Succeeded {
                 output: json!({"total": 3}),
             }),
+            deadline: None,
         };
         let mut frame = fiber(&run);
         frame.status.state = ExecutionState::Completed(Completion::Succeeded {
@@ -1533,5 +1662,188 @@ mod tests {
             answer.try_recv(),
             Ok(Err(ExecutionError::InvalidRequest(_)))
         ));
+    }
+
+    /// The first look at a run with a timeout records the derived deadline in its status, so later looks
+    /// and a restart read the same instant instead of deriving it again.
+    #[tokio::test]
+    async fn a_running_execution_records_its_derived_deadline() {
+        let version = version("orders", 1, 100);
+        let mut run = execution("run-1", &version, json!({}), 100);
+        run.spec.timeout_seconds = Some(10);
+        let frame = fiber(&run);
+        let (deps, _clock) = seeded_with_clock(version, run, Some(frame), 100).await;
+
+        let (batch, side_effects) = stage_with_effects(&reconcile("run-1"), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "the look only records the deadline");
+        let Object::Execution(execution) = &events[0].object else {
+            panic!("the entry carries the Execution");
+        };
+        assert_eq!(execution.status.deadline, Some(110));
+        assert_eq!(execution.status.state, ExecutionState::Running);
+        assert_eq!(execution.spec.stop, None);
+        side_effects.flush();
+    }
+
+    /// A run whose deadline is already recorded and still ahead writes nothing: it registers the wake with
+    /// the timer, and the due request is what brings it back to record the timeout.
+    #[tokio::test]
+    async fn a_running_execution_registers_its_deadline_wakeup_without_writing() {
+        let version = version("orders", 1, 100);
+        let mut run = execution("run-1", &version, json!({}), 100);
+        run.spec.timeout_seconds = Some(10);
+        run.status.deadline = Some(110);
+        let frame = fiber(&run);
+        let (mut deps, clock) = seeded_with_clock(version, run, Some(frame), 100).await;
+        let (sender, mut requests) = mpsc::unbounded_channel();
+        deps.request_sender = Some(sender);
+        let (stop, stopping) = watch::channel(false);
+        let timer = Arc::clone(&deps.timer);
+        let running = tokio::spawn(timer.run(stopping));
+
+        let (batch, side_effects) = stage_with_effects(&reconcile("run-1"), &deps).await;
+        assert!(
+            batch.events().is_empty(),
+            "waiting is not a change the run records"
+        );
+        side_effects.flush();
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            requests.try_recv().is_err(),
+            "a wake before its deadline asks for nothing"
+        );
+
+        clock.set(110);
+        let request = tokio::time::timeout(Duration::from_secs(1), requests.recv())
+            .await
+            .expect("the timer wakes in time")
+            .expect("the request channel stays open");
+        assert!(
+            matches!(request, Request::InternalWakeExecution { execution } if execution == execution_key("run-1")),
+            "the due wake names the run"
+        );
+
+        let _ = stop.send(true);
+        running.await.expect("the timer loop stops cleanly");
+    }
+
+    /// A run that reached its deadline records the engine's timeout as its stop; the next look carries the
+    /// stop out, and the frame is not touched by the look that only records it.
+    #[tokio::test]
+    async fn a_run_that_reached_its_deadline_records_the_timeout_stop() {
+        let version = version("orders", 1, 100);
+        let mut run = execution("run-1", &version, json!({}), 100);
+        run.spec.timeout_seconds = Some(10);
+        run.status.deadline = Some(110);
+        let frame = fiber(&run);
+        let (deps, _clock) = seeded_with_clock(version, run, Some(frame), 110).await;
+
+        let batch = stage(&reconcile("run-1"), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "the look only records the stop");
+        let Object::Execution(execution) = &events[0].object else {
+            panic!("the entry carries the Execution");
+        };
+        let Some(StopCause::Terminate(termination)) = &execution.spec.stop else {
+            panic!("the run carries the timeout cause");
+        };
+        assert_eq!(termination.code, TerminationCode::Timeout);
+        assert_eq!(execution.status.state, ExecutionState::Running);
+    }
+
+    /// A run whose deadline passed before its frame was ever opened ends terminated once the recorded stop
+    /// is carried out: there is nothing to stop.
+    #[tokio::test]
+    async fn a_run_that_reached_its_deadline_without_a_fiber_ends_terminated() {
+        let version = version("orders", 1, 100);
+        let mut run = execution("run-1", &version, json!({}), 100);
+        run.spec.timeout_seconds = Some(10);
+        run.status.deadline = Some(110);
+        let (deps, _clock) = seeded_with_clock(version, run, None, 110).await;
+
+        let batch = stage(&reconcile("run-1"), &deps).await;
+        crate::testing::apply_events(&deps.storage(), batch.events()).await;
+
+        let batch = stage(&reconcile("run-1"), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "the run's end is one entry");
+        let Object::Execution(execution) = &events[0].object else {
+            panic!("the entry carries the Execution");
+        };
+        let ExecutionState::Terminated { termination } = &execution.status.state else {
+            panic!("the run ended terminated: {:?}", execution.status.state);
+        };
+        assert_eq!(termination.code, TerminationCode::Timeout);
+        assert_eq!(
+            execution.spec.stop,
+            Some(StopCause::Terminate(termination.clone()))
+        );
+    }
+
+    /// A frame that completed before the deadline keeps its outcome: a passed deadline does not turn a
+    /// finished run into a termination.
+    #[tokio::test]
+    async fn a_completed_fiber_wins_over_a_passed_deadline() {
+        let version = version("orders", 1, 100);
+        let mut run = execution("run-1", &version, json!({}), 100);
+        run.spec.timeout_seconds = Some(10);
+        run.status.deadline = Some(110);
+        let mut frame = fiber(&run);
+        frame.status.state = ExecutionState::Completed(Completion::Succeeded {
+            output: json!({"total": 3}),
+        });
+        let (deps, _clock) = seeded_with_clock(version, run, Some(frame), 200).await;
+
+        let batch = stage(&reconcile("run-1"), &deps).await;
+
+        let Object::Execution(execution) = &batch.events()[0].object else {
+            panic!("the entry carries the Execution");
+        };
+        assert_eq!(
+            execution.status.state,
+            ExecutionState::Completed(Completion::Succeeded {
+                output: json!({"total": 3}),
+            })
+        );
+        assert_eq!(execution.spec.stop, None);
+    }
+
+    /// A stop the caller already asked for wins over the deadline: the run is cancelling, not timed out.
+    #[tokio::test]
+    async fn a_caller_cancel_is_not_overwritten_by_the_deadline() {
+        let version = version("orders", 1, 100);
+        let mut run = execution("run-1", &version, json!({}), 100);
+        run.spec.timeout_seconds = Some(10);
+        run.status.deadline = Some(110);
+        run.spec.stop = Some(StopCause::Cancel);
+        let frame = fiber(&run);
+        let (deps, _clock) = seeded_with_clock(version, run, Some(frame), 200).await;
+
+        let batch = stage(&reconcile("run-1"), &deps).await;
+
+        let Object::Execution(execution) = &batch.events()[1].object else {
+            panic!("the entry carries the Execution");
+        };
+        assert_eq!(execution.status.state, ExecutionState::Cancelling);
+        assert_eq!(execution.spec.stop, Some(StopCause::Cancel));
+    }
+
+    /// The timer's wake for a run is answered by the execution dispatcher and queues that run's reconciler.
+    #[tokio::test]
+    async fn an_internal_wake_for_an_execution_queues_its_reconciler() {
+        let (queue, runnable_tasks, _seams) = queue();
+
+        assert!(ExecutionTaskDispatcher.requested(
+            &Request::InternalWakeExecution {
+                execution: execution_key("run-1"),
+            },
+            &queue,
+        ));
+        assert_eq!(handed_out(&runnable_tasks), Some(execution_key("run-1")));
     }
 }

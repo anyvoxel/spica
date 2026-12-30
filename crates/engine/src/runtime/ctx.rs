@@ -88,6 +88,20 @@ impl<'a> ReconcileCtx<'a> {
         self.side_effects.append(Box::new(effect));
     }
 
+    /// Ask the runtime timer to wake this Execution again once `until` has passed: re-registering on every
+    /// look re-arms it after a restart, since the run's creation time and timeout are the durable record.
+    pub(crate) fn schedule_execution_wakeup(&mut self, execution: ObjectKey, until: i64) {
+        let timer = Arc::clone(&self.timer);
+        let Some(request_sender) = self.request_sender.clone() else {
+            return;
+        };
+        self.append_side_effect(move || {
+            timer.schedule_at(until, move || {
+                let _ = request_sender.send(Request::InternalWakeExecution { execution });
+            });
+        });
+    }
+
     /// Ask the runtime timer to wake this Activity again once `until` has passed. Registration waits for
     /// the reconcile's outcome, so a failed or uncommitted step never schedules a wake-up.
     pub(crate) fn schedule_activity_wakeup(&mut self, activity: ObjectKey, until: i64) {

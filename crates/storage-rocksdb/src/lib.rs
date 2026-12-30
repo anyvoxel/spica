@@ -1010,10 +1010,12 @@ mod tests {
                     ObjectUid::from(2u128),
                 ),
                 input: json!({}),
+                timeout_seconds: None,
                 stop: None,
             },
             status: ExecutionStatus {
                 state: ExecutionState::Running,
+                deadline: None,
             },
         }
     }

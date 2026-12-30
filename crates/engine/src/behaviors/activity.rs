@@ -60,6 +60,7 @@ impl TaskDispatcher for ActivityTaskDispatcher {
             | Request::RenewJobClaim { .. }
             | Request::CompleteJob { .. }
             | Request::FailJob { .. }
+            | Request::InternalWakeExecution { .. }
             | Request::InternalWakeJob { .. } => false,
         }
     }
@@ -282,10 +283,12 @@ mod tests {
             spec: ExecutionSpec {
                 flow_version: version.meta.reference(),
                 input,
+                timeout_seconds: None,
                 stop: None,
             },
             status: ExecutionStatus {
                 state: ExecutionState::Running,
+                deadline: None,
             },
         }
     }

@@ -31,7 +31,7 @@ pub use compiled::{
     CompiledParallelState, CompiledPassState, CompiledRetrier, CompiledState, CompiledStateMachine,
     CompiledSucceedState, CompiledTaskHeartbeatSeconds, CompiledTaskState,
     CompiledTaskTimeoutSeconds, CompiledTransition, CompiledWaitDelay, CompiledWaitSeconds,
-    CompiledWaitState, CompiledWaitTimestamp, MAX_TASK_SECONDS, MAX_WAIT_SECONDS,
+    CompiledWaitState, CompiledWaitTimestamp, MAX_TIMEOUT_SECONDS, MAX_WAIT_SECONDS,
 };
 pub use fail::FailState;
 pub use map::{
