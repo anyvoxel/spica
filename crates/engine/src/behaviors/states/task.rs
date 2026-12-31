@@ -203,7 +203,7 @@ impl StateReconciler for TaskStateReconciler {
         }
         ctx.txn().update_activity(activity).await;
         for job in terminal_jobs {
-            delete_consumed_job(ctx, Some(job)).await;
+            mark_consumed_job_for_deletion(ctx, Some(job)).await;
         }
         Ok(())
     }
@@ -247,7 +247,7 @@ impl StateReconciler for TaskStateReconciler {
         activity.enter_completed(output, continuation, assigned);
         ctx.txn().update_activity(activity).await;
         for job in jobs {
-            delete_consumed_job(ctx, Some(job)).await;
+            mark_consumed_job_for_deletion(ctx, Some(job)).await;
         }
         Ok(())
     }
@@ -527,7 +527,7 @@ impl TaskStateReconciler {
         info!(activity = %activity.meta.key(), "a task completed");
         activity.enter_completed(output, continuation, assigned);
         ctx.txn().update_activity(activity).await;
-        delete_consumed_job(ctx, Some(job)).await;
+        mark_consumed_job_for_deletion(ctx, Some(job)).await;
         Ok(())
     }
 
@@ -629,7 +629,7 @@ impl TaskStateReconciler {
             );
             activity.enter_completing(output, Continuation::Next(catcher.next.clone()), assigned);
             ctx.txn().update_activity(activity).await;
-            delete_consumed_job(ctx, job.take()).await;
+            mark_consumed_job_for_deletion(ctx, job.take()).await;
             return Ok(());
         }
 
@@ -644,7 +644,7 @@ impl TaskStateReconciler {
             None,
         );
         ctx.txn().update_activity(activity).await;
-        delete_consumed_job(ctx, job.take()).await;
+        mark_consumed_job_for_deletion(ctx, job.take()).await;
         Ok(())
     }
 
@@ -858,19 +858,24 @@ async fn enter_failure_after_cleanup(
         None,
     );
     ctx.txn().update_activity(activity).await;
-    delete_consumed_job(ctx, job).await;
+    mark_consumed_job_for_deletion(ctx, job).await;
     Ok(())
 }
 
-async fn delete_consumed_job(ctx: &mut ReconcileCtx<'_>, job: Option<Job>) {
-    let Some(job) = job else {
+async fn mark_consumed_job_for_deletion(ctx: &mut ReconcileCtx<'_>, job: Option<Job>) {
+    let Some(mut job) = job else {
         return;
     };
     if !job.status.state.is_terminal() {
         return;
     }
-    debug!(job = %job.meta.key(), "a task deleted its consumed job");
-    ctx.txn().delete_job(job).await;
+    if job.meta.deletion_timestamp.is_some() {
+        return;
+    }
+    let now = ctx.now();
+    job.meta.deletion_timestamp = Some(now);
+    info!(job = %job.meta.key(), "marked a consumed job for deletion");
+    ctx.txn().update_job(job).await;
 }
 
 #[cfg(test)]
