@@ -61,10 +61,13 @@ impl<'de> Deserialize<'de> for FiberOwner {
 /// A run is not re-derived from its definition each time it wakes: the frame records which step it waits
 /// on (`current_activity`) and the scope that step reads (`spec.variables` overlaid with
 /// `status.variables`), so a wake-up reads only that step.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bilrost::Message)]
 pub struct Fiber {
+    #[bilrost(1)]
     pub meta: ObjectMeta<FiberKind>,
+    #[bilrost(2)]
     pub spec: FiberSpec,
+    #[bilrost(3)]
     pub status: FiberStatus,
 }
 
@@ -82,34 +85,41 @@ impl Fiber {
 }
 
 /// What the frame is attached to and what it starts with.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bilrost::Message)]
 pub struct FiberSpec {
     /// The run this frame belongs to. Resolution is by uid, so a recreated run is not followed.
+    #[bilrost(1)]
     pub execution: ObjectRef<ExecutionKind>,
     /// The input the frame's first step starts with. `None` means the run's own input: a child frame opened
     /// for a Map item overrides it with that item, so the same activation path serves a run and an item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[bilrost(tag(2), encoding(crate::bilrost_encoding::JsonValueEncoding))]
     pub input: Option<Value>,
     /// The variables in scope when the frame was created: what its states read before any `Assign` updates
     /// them. Updates the states make live in `status.variables`.
     #[serde(default)]
+    #[bilrost(tag(3), encoding(crate::bilrost_encoding::JsonMapEncoding))]
     pub variables: Map<String, Value>,
     /// The position of this frame in the array its owner assembles. Recorded on the frame rather than
     /// derived from its name, so results stay ordered however the children are read back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[bilrost(4)]
     pub index: Option<u64>,
 
     /// The compiled entry state of a child frame opened by a Map item or Parallel branch. A root frame
     /// leaves this unset and starts at the compiled machine's `start_at`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[bilrost(tag(5), encoding(crate::bilrost_encoding::StatePathEncoding))]
     pub start_at: Option<StatePath>,
     /// The owning state's attempt this frame belongs to. Frames from earlier attempts stay terminal and
     /// are excluded from the current attempt's results.
     #[serde(default)]
+    #[bilrost(6)]
     pub attempt: u32,
     /// The stop this frame is under: the owning run or frame asked for it, or a look of the frame itself
     /// decided to terminate. An owner's request overwrites a self-issued cause; the frame's own reconcile
     /// carries it out.
+    #[bilrost(7)]
     pub stop: Option<StopCause>,
 }
 
@@ -137,16 +147,19 @@ impl FiberSpec {
 pub type FiberState = ExecutionState;
 
 /// Where the frame stands: the state it reached, the step it points at, and what its states updated.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bilrost::Message)]
 pub struct FiberStatus {
     /// Where the frame is: running, stopping, or at an end.
+    #[bilrost(oneof(1, 2, 3, 4, 5))]
     pub state: FiberState,
     /// The step the frame is waiting on, or `None` while it still has to activate its first one. It pins
     /// the Activity's uid, so a recreated Activity is caught instead of waited on.
+    #[bilrost(6)]
     pub current_activity: Option<ObjectRef<ActivityKind>>,
     /// The variables the frame's states updated since it was created, merged over `spec.variables` when the
     /// next step is activated. Each frame carries updates here, so a nested frame's assignments stay its own.
     #[serde(default)]
+    #[bilrost(tag(7), encoding(crate::bilrost_encoding::JsonMapEncoding))]
     pub variables: Map<String, Value>,
 }
 

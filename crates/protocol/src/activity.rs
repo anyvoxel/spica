@@ -21,43 +21,54 @@ impl ObjectKindMarker for ActivityKind {
 /// The row carries `input` and `output` because those are the state's data boundary: the Execution hands
 /// its input in at activation, and what the state produced is what the Execution reads back out. `spec` is
 /// what activation decided, `status` is what running the state recorded.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bilrost::Message)]
 pub struct Activity {
+    #[bilrost(1)]
     pub meta: ObjectMeta<ActivityKind>,
+    #[bilrost(2)]
     pub spec: ActivitySpec,
+    #[bilrost(3)]
     pub status: ActivityStatus,
 }
 
 /// What activating the state decided: which state of the pinned version runs, with what data, and the stop
 /// it is under, if any.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bilrost::Message)]
 pub struct ActivitySpec {
     /// The full path of the state this Activity runs in the version's flattened state table.
+    #[bilrost(tag(1), encoding(crate::bilrost_encoding::StatePathEncoding))]
     pub state: StatePath,
     /// The compiled state definition this Activity runs: carried on the row so reconciling does not
     /// look the version up or parse its definition again.
+    #[bilrost(tag(2), encoding(crate::bilrost_encoding::CompiledStateEncoding))]
     pub definition: Box<CompiledState>,
     /// The input snapshot it was started with, taken from its Execution.
+    #[bilrost(tag(3), encoding(crate::bilrost_encoding::JsonValueEncoding))]
     pub input: Value,
     /// The Execution this Activity advances. Resolution is by uid, so a recreated run is not followed.
+    #[bilrost(4)]
     pub execution: ObjectRef<ExecutionKind>,
     /// The variables in scope when it was activated, snapshotted from its owning frame. Together with
     /// `input` this is everything the state's expressions can read, fixed at entry so the step never
     /// follows variables a later step assigns.
     #[serde(default)]
+    #[bilrost(tag(5), encoding(crate::bilrost_encoding::JsonMapEncoding))]
     pub variables: Map<String, Value>,
     /// The stop this step is under: the owning frame asked for it, or the step itself decided to terminate.
     /// An owner's request overwrites a self-issued cause; the step's own reconcile carries it out.
+    #[bilrost(6)]
     pub stop: Option<StopCause>,
 }
 
 /// Where the engine has taken the Activity: one state, carrying what that state produced.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bilrost::Message)]
 pub struct ActivityStatus {
+    #[bilrost(oneof(1, 2, 3, 4, 5, 6))]
     pub state: ActivityState,
     /// State-specific runtime data that must survive across looks; cleared when the Activity leaves
     /// `Running`, because stopping and terminal outcomes only act on the work already opened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[bilrost(oneof(7, 8, 9, 10))]
     pub runtime: Option<ActivityRuntime>,
 }
 
@@ -65,110 +76,139 @@ pub struct ActivityStatus {
 ///
 /// A tagged enum keeps only one state's data present and gives replay a concrete type to deserialize,
 /// instead of accumulating fields on `ActivityStatus` that every other state ignores.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bilrost::Oneof)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ActivityRuntime {
+    #[bilrost(7)]
     Wait(WaitActivityRuntime),
+    #[bilrost(8)]
     Task(TaskActivityRuntime),
+    #[bilrost(9)]
     Map(MapActivityRuntime),
+    #[bilrost(10)]
     Parallel(ParallelActivityRuntime),
 }
 
 /// What a running Wait needs across looks: the instant it can continue.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bilrost::Message)]
 pub struct WaitActivityRuntime {
+    #[bilrost(1)]
     pub until: i64,
 }
 
 /// What a running Task needs across looks: the deadline its current attempt must settle by and its retry
 /// state.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bilrost::Message)]
 pub struct TaskActivityRuntime {
     /// The current attempt's deadline, set when the task gave it a timeout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[bilrost(1)]
     pub deadline: Option<i64>,
     /// The Task attempt being prepared or executed.
     #[serde(default)]
+    #[bilrost(2)]
     pub attempt: u32,
     /// How many retries each `Retry` entry on the state has already used, indexed by entry position.
     #[serde(default)]
+    #[bilrost(3)]
     pub retrier_attempts: Vec<u32>,
     /// While set, the last attempt failed and the next attempt waits for this Unix second; the Job is
     /// re-armed only once the wait has elapsed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[bilrost(4)]
     pub next_attempt_at: Option<i64>,
 }
 
 /// What a running Map needs across looks: its iteration plan, progress, and retry state.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bilrost::Message)]
 pub struct MapActivityRuntime {
     /// The evaluated plan, or `None` until plan evaluation succeeds for this Activity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[bilrost(1)]
     pub plan: Option<MapActivityPlan>,
     /// The counters for the attempt recorded in `progress.attempt`.
+    #[bilrost(2)]
     pub progress: MapActivityProgress,
     /// The Map attempt being prepared or executed; item frames of earlier attempts have smaller values.
     #[serde(default)]
+    #[bilrost(3)]
     pub attempt: u32,
     /// How many retries each `Retry` entry on the state has already used, indexed by entry position.
     #[serde(default)]
+    #[bilrost(4)]
     pub retrier_attempts: Vec<u32>,
     /// While set, the last attempt failed and old item frames are being cleaned up; the next attempt may
     /// start once they are terminal and this Unix second has arrived.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[bilrost(5)]
     pub next_attempt_at: Option<i64>,
 }
 
 /// The Map iteration plan, evaluated once before any item frame opens.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bilrost::Message)]
 pub struct MapActivityPlan {
     /// Each original item after `ItemSelector`; the position is the item's original index.
+    #[bilrost(tag(1), encoding(crate::bilrost_encoding::JsonValueListEncoding))]
     pub selected_items: Vec<Value>,
     /// The evaluated `MaxConcurrency`; `None` runs every remaining item at once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[bilrost(2)]
     pub max_concurrency: Option<u64>,
     /// The number of failed items the Map tolerates, normalized once from `ToleratedFailureCount` and
     /// `ToleratedFailurePercentage` against the planned item count.
     #[serde(default)]
+    #[bilrost(3)]
     pub tolerated_failures: u64,
 }
 
 /// How far one Map attempt has progressed, kept as a durable snapshot of its item frames.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bilrost::Message)]
 pub struct MapActivityProgress {
     /// The attempt these counters belong to.
     #[serde(default)]
+    #[bilrost(1)]
     pub attempt: u32,
+    #[bilrost(2)]
     pub started: u64,
+    #[bilrost(3)]
     pub succeeded: u64,
+    #[bilrost(4)]
     pub failed: u64,
 }
 
 /// What a running Parallel needs across looks: its attempt progress and retry state.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bilrost::Message)]
 pub struct ParallelActivityRuntime {
     /// The counters for the attempt recorded in `progress.attempt`.
+    #[bilrost(1)]
     pub progress: ParallelActivityProgress,
     /// The Parallel attempt being prepared or executed; branch frames of earlier attempts have smaller values.
     #[serde(default)]
+    #[bilrost(2)]
     pub attempt: u32,
     /// How many retries each `Retry` entry on the state has already used, indexed by entry position.
     #[serde(default)]
+    #[bilrost(3)]
     pub retrier_attempts: Vec<u32>,
     /// While set, the last attempt failed and old branch frames are being cleaned up; the next attempt may
     /// start once they are terminal and this Unix second has arrived.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[bilrost(4)]
     pub next_attempt_at: Option<i64>,
 }
 
 /// How far one Parallel attempt has progressed, kept as a durable snapshot of its branch frames.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bilrost::Message)]
 pub struct ParallelActivityProgress {
     /// The attempt these counters belong to.
     #[serde(default)]
+    #[bilrost(1)]
     pub attempt: u32,
+    #[bilrost(2)]
     pub started: u64,
+    #[bilrost(3)]
     pub succeeded: u64,
+    #[bilrost(4)]
     pub failed: u64,
 }
 
@@ -177,40 +217,49 @@ pub struct ParallelActivityProgress {
 ///
 /// `Completed` carries what the state produced, so a failing state is a completed step whose path ends as
 /// a failure, not a failed step; only being stopped — by the caller or by the engine — is a state of its own.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, bilrost::Oneof)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ActivityState {
+    #[default]
     Running,
     /// The Activity accepted a caller's stop and is stopping: whatever the step has in flight is being
     /// ended, and the Activity records `Cancelled` once nothing is.
+    #[bilrost(tag(1), message)]
     Cancelling,
     /// The Activity accepted a stop the engine decided and is stopping its work. It records `Terminated`
     /// once nothing is left, carrying the termination it was stopped by.
-    Terminating {
-        termination: Termination,
-    },
+    #[bilrost(2)]
+    Terminating { termination: Termination },
     /// The Activity already decided what it will record as `Completed`, but still finishes owned work
     /// before it enters that terminal state.
+    #[bilrost(tag(3), message)]
     Completing {
+        #[bilrost(tag(1), encoding(crate::bilrost_encoding::JsonValueEncoding))]
         output: Value,
+        #[bilrost(tag(2), encoding(crate::bilrost_encoding::ContinuationEncoding))]
         continuation: Continuation,
+        #[bilrost(tag(3), encoding(crate::bilrost_encoding::JsonMapEncoding))]
         assigned: Option<Map<String, Value>>,
     },
+    #[bilrost(tag(4), message)]
     Completed {
+        #[bilrost(tag(1), encoding(crate::bilrost_encoding::JsonValueEncoding))]
         output: Value,
         /// What the frame does after this state.
         ///
         /// The continuation is recorded on the child because the child is what read the definition: the
         /// frame follows the row rather than parsing the machine a second time to learn where it goes next.
+        #[bilrost(tag(2), encoding(crate::bilrost_encoding::ContinuationEncoding))]
         continuation: Continuation,
         /// The variables the state assigned, for the frame to merge into its scope; `None` when the state
         /// assigned none.
+        #[bilrost(tag(3), encoding(crate::bilrost_encoding::JsonMapEncoding))]
         assigned: Option<Map<String, Value>>,
     },
+    #[bilrost(tag(5), message)]
     Cancelled,
-    Terminated {
-        termination: Termination,
-    },
+    #[bilrost(6)]
+    Terminated { termination: Termination },
 }
 
 impl ActivityState {
@@ -224,22 +273,28 @@ impl ActivityState {
 }
 
 /// What a completed state said happens after it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bilrost::Oneof)]
 #[serde(rename_all = "snake_case")]
 pub enum Continuation {
     /// The frame activates the state at this path next.
+    #[bilrost(tag(1), encoding(crate::bilrost_encoding::StatePathEncoding))]
     Next(StatePath),
     /// Nothing follows this state: the path ends, and the ending says how.
+    #[bilrost(2)]
     End(Ending),
 }
 
 /// How the path ended, as the state that reached its end declared it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, bilrost::Oneof, bilrost::Message,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Ending {
     /// The execution ends normally; the run's result is the state's output.
+    #[default]
     Succeed,
     /// The execution ends as a failure, with the error a `Fail` state declared or one nothing caught.
+    #[bilrost(tag(1), message)]
     Fail {
         error: Option<String>,
         cause: Option<String>,

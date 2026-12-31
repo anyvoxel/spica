@@ -26,25 +26,32 @@ impl ObjectKindMarker for ExecutionKind {
 /// run does not re-derive a result its last state already produced.
 // TODO(execution): only Pass states run, and a run cannot revisit a state: loops, choices, retries are
 // still absent.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bilrost::Message)]
 pub struct Execution {
+    #[bilrost(1)]
     pub meta: ObjectMeta<ExecutionKind>,
+    #[bilrost(2)]
     pub spec: ExecutionSpec,
+    #[bilrost(3)]
     pub status: ExecutionStatus,
 }
 
 /// What the caller asked this run to do: the definition it pins, the data it starts with, the limit it
 /// must finish within, and the stop the caller or the engine has asked for.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bilrost::Message)]
 pub struct ExecutionSpec {
+    #[bilrost(1)]
     pub flow_version: ObjectRef<FlowVersionKind>,
+    #[bilrost(tag(2), encoding(crate::bilrost_encoding::JsonValueEncoding))]
     pub input: Value,
     /// The longest the run may take, snapshotted from the pinned version's definition. The engine derives
     /// the deadline from this and the run's creation time and records it in the run's status.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[bilrost(3)]
     pub timeout_seconds: Option<i64>,
     /// The stop this run was asked for. A request only records the intent; moving the run — and everything
     /// it owns — to its end is the run's own reconcile.
+    #[bilrost(4)]
     pub stop: Option<StopCause>,
 }
 
@@ -54,12 +61,14 @@ pub struct ExecutionSpec {
 /// and the run reads its result from that frame when it converges.
 ///
 /// [`Fiber`]: crate::fiber::Fiber
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bilrost::Message)]
 pub struct ExecutionStatus {
+    #[bilrost(oneof(1, 2, 3, 4, 5))]
     pub state: ExecutionState,
     /// The instant the run must finish by, derived by the reconciler from the run's creation time and the
     /// limit its spec declared. Absent when there is no timeout, and before the first reconcile records it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[bilrost(6)]
     pub deadline: Option<i64>,
 }
 
@@ -68,24 +77,26 @@ pub struct ExecutionStatus {
 /// `Completed` is the definition reaching its end, and the completion says what that end was: the run adopts
 /// the definition's verdict rather than judging it. `Cancelled` is the caller's verdict and `Terminated` the
 /// engine's — a run stopped by either never completes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, bilrost::Oneof)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ExecutionState {
+    #[default]
     Running,
     /// The run accepted a cancel and is stopping its Activities: no new state is activated, and every
     /// running one is asked to stop. The run reaches `Cancelled` once none are left.
+    #[bilrost(tag(1), message)]
     Cancelling,
     /// The run accepted a stop the engine decided and is stopping its Activities. It reaches `Terminated`
     /// once none are left, carrying the termination it was stopped by.
-    Terminating {
-        termination: Termination,
-    },
+    #[bilrost(2)]
+    Terminating { termination: Termination },
+    #[bilrost(tag(3), message)]
     Cancelled,
     /// The definition reached its end; what it ended as is the run's result.
+    #[bilrost(tag(4), encoding(crate::bilrost_encoding::CompletionEncoding))]
     Completed(Completion),
-    Terminated {
-        termination: Termination,
-    },
+    #[bilrost(5)]
+    Terminated { termination: Termination },
 }
 
 impl ExecutionState {
@@ -103,12 +114,14 @@ impl ExecutionState {
 /// The two verdicts are the pair a step declares through [`Ending`](crate::activity::Ending), so a run and
 /// the step that ended it never disagree about how the path ended; each variant carries the result because
 /// the run is the row a caller reads it from.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bilrost::Oneof)]
 #[serde(rename_all = "snake_case")]
 pub enum Completion {
     /// The definition ended normally; the result is what its last state produced.
+    #[bilrost(tag(1), encoding(crate::bilrost_encoding::JsonValueEncoding))]
     Succeeded { output: Value },
     /// The definition ended as a failure, with the error a `Fail` state declared or one nothing caught.
+    #[bilrost(tag(2), message)]
     Failed {
         error: Option<String>,
         cause: Option<String>,
