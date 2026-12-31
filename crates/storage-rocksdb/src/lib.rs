@@ -1,6 +1,7 @@
 //! A durable [`Storage`] on RocksDB: one column family per kind, typed rows encoded as JSON except
 //! Jobs use bilrost, and the applier's cursor and generated-name high-water stored beside them.
 
+use std::fmt::Display;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -13,12 +14,12 @@ use rocksdb::{
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+#[cfg(feature = "bench")]
+use spica_protocol::PlainName;
 use spica_protocol::{
     Activity, Execution, ExecutionError, Fiber, FiberOwner, Flow, FlowVersion, Job, ObjectKey,
-    ObjectKind, RawObjectRef,
+    ObjectKind, ObjectName, RawObjectRef,
 };
-#[cfg(feature = "bench")]
-use spica_protocol::{ObjectName, PlainName};
 use spica_storage::{ActivityFilter, FiberFilter, JobFilter, Storage, Transaction};
 
 const FLOWS: &str = "flows";
@@ -225,7 +226,7 @@ impl RocksDbStorage {
             .into_iter()
             .filter(|job| filter.matches(job))
             .collect();
-        jobs.sort_by_key(|job| job.meta.key());
+        jobs.sort_by(|job, right| job.meta.key_parts().cmp(&right.meta.key_parts()));
         Ok(jobs)
     }
 
@@ -251,6 +252,38 @@ fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, ExecutionError> {
         .map_err(|error| ExecutionError::Storage(format!("encoding a row: {error}")))
 }
 
+/// A row address serialized in the same JSON shape as [`ObjectKey`], borrowing a row's meta fields so
+/// reads and writes need not clone the key first.
+#[derive(Serialize)]
+struct BorrowedObjectKey<'a> {
+    tenant: &'a str,
+    namespace: &'a str,
+    kind: ObjectKind,
+    name: &'a ObjectName,
+}
+
+impl<'a> BorrowedObjectKey<'a> {
+    fn new(parts: (&'a str, &'a str, ObjectKind, &'a ObjectName)) -> Self {
+        let (tenant, namespace, kind, name) = parts;
+        Self {
+            tenant,
+            namespace,
+            kind,
+            name,
+        }
+    }
+}
+
+impl Display for BorrowedObjectKey<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}/{}/{}/{}",
+            self.tenant, self.namespace, self.kind, self.name
+        )
+    }
+}
+
 /// Job rows carry dynamic JSON, so bilrost's reverse encoding keeps that JSON to one serialization.
 fn encode_job(job: &Job) -> Vec<u8> {
     BilrostMessage::encode_fast(job).into_vec()
@@ -261,8 +294,8 @@ fn decode_job(bytes: &[u8]) -> Result<Job, ExecutionError> {
         .map_err(|error| ExecutionError::Storage(format!("decoding a job row: {error}")))
 }
 
-fn decode_row<T: DeserializeOwned>(
-    key: &ObjectKey,
+fn decode_row<K: Display, T: DeserializeOwned>(
+    key: &K,
     bytes: Option<Vec<u8>>,
 ) -> Result<Option<T>, ExecutionError> {
     let Some(bytes) = bytes else {
@@ -319,10 +352,10 @@ fn child_index_prefix(
     Ok(prefix)
 }
 
-fn child_index_key(
+fn child_index_key<C: Serialize>(
     parent: &RawObjectRef,
     child_kind: ObjectKind,
-    child_key: &ObjectKey,
+    child_key: &C,
 ) -> Result<Vec<u8>, ExecutionError> {
     let mut key = child_index_prefix(parent, child_kind)?;
     key.extend_from_slice(&encode(child_key)?);
@@ -331,63 +364,55 @@ fn child_index_key(
 
 fn fiber_index_keys(fiber: &Fiber) -> Result<Vec<Vec<u8>>, ExecutionError> {
     let parent = match &fiber.meta.owner {
-        FiberOwner::Execution(owner) => owner.clone().into_raw(),
-        FiberOwner::Activity(owner) => owner.clone().into_raw(),
+        FiberOwner::Execution(owner) => owner.as_raw(),
+        FiberOwner::Activity(owner) => owner.as_raw(),
     };
     Ok(vec![child_index_key(
-        &parent,
+        parent,
         ObjectKind::Fiber,
-        &fiber.meta.key(),
+        &BorrowedObjectKey::new(fiber.meta.key_parts()),
     )?])
 }
 
 fn activity_index_keys(activity: &Activity) -> Result<Vec<Vec<u8>>, ExecutionError> {
-    let owner = activity.meta.owner.clone().into_raw();
-    let execution = activity.spec.execution.clone().into_raw();
-    let key = activity.meta.key();
+    let owner = activity.meta.owner.as_raw();
+    let execution = activity.spec.execution.as_raw();
+    let key = BorrowedObjectKey::new(activity.meta.key_parts());
     Ok(vec![
-        child_index_key(&owner, ObjectKind::Activity, &key)?,
-        child_index_key(&execution, ObjectKind::Activity, &key)?,
+        child_index_key(owner, ObjectKind::Activity, &key)?,
+        child_index_key(execution, ObjectKind::Activity, &key)?,
     ])
 }
 
 fn job_index_keys(job: &Job) -> Result<Vec<Vec<u8>>, ExecutionError> {
-    let owner = job.meta.owner.clone().into_raw();
-    let execution = job.spec.execution.clone().into_raw();
-    let key = job.meta.key();
+    let owner = job.meta.owner.as_raw();
+    let execution = job.spec.execution.as_raw();
+    let key = BorrowedObjectKey::new(job.meta.key_parts());
     Ok(vec![
-        child_index_key(&owner, ObjectKind::Job, &key)?,
-        child_index_key(&execution, ObjectKind::Job, &key)?,
+        child_index_key(owner, ObjectKind::Job, &key)?,
+        child_index_key(execution, ObjectKind::Job, &key)?,
     ])
 }
 
-fn fiber_child_parent(filter: &FiberFilter) -> Option<RawObjectRef> {
+fn fiber_child_parent(filter: &FiberFilter) -> Option<&RawObjectRef> {
     filter.owner().map(|owner| match owner {
-        FiberOwner::Execution(execution) => execution.clone().into_raw(),
-        FiberOwner::Activity(activity) => activity.clone().into_raw(),
+        FiberOwner::Execution(execution) => execution.as_raw(),
+        FiberOwner::Activity(activity) => activity.as_raw(),
     })
 }
 
-fn activity_child_parent(filter: &ActivityFilter) -> Option<RawObjectRef> {
+fn activity_child_parent(filter: &ActivityFilter) -> Option<&RawObjectRef> {
     filter
         .owner()
-        .map(|owner| owner.clone().into_raw())
-        .or_else(|| {
-            filter
-                .execution()
-                .map(|execution| execution.clone().into_raw())
-        })
+        .map(|owner| owner.as_raw())
+        .or_else(|| filter.execution().map(|execution| execution.as_raw()))
 }
 
-fn job_child_parent(filter: &JobFilter) -> Option<RawObjectRef> {
+fn job_child_parent(filter: &JobFilter) -> Option<&RawObjectRef> {
     filter
         .owner()
-        .map(|owner| owner.clone().into_raw())
-        .or_else(|| {
-            filter
-                .execution()
-                .map(|execution| execution.clone().into_raw())
-        })
+        .map(|owner| owner.as_raw())
+        .or_else(|| filter.execution().map(|execution| execution.as_raw()))
 }
 
 fn decode_counter(bytes: &[u8], what: &str) -> Result<u64, ExecutionError> {
@@ -405,7 +430,7 @@ impl Storage for RocksDbStorage {
 
     async fn list_flows(&self) -> Result<Vec<Flow>, ExecutionError> {
         let mut flows: Vec<Flow> = self.list_rows(FLOWS)?;
-        flows.sort_by_key(|flow| flow.meta.key());
+        flows.sort_by(|flow, right| flow.meta.key_parts().cmp(&right.meta.key_parts()));
         Ok(flows)
     }
 
@@ -418,7 +443,7 @@ impl Storage for RocksDbStorage {
 
     async fn list_flow_versions(&self) -> Result<Vec<FlowVersion>, ExecutionError> {
         let mut versions: Vec<FlowVersion> = self.list_rows(FLOW_VERSIONS)?;
-        versions.sort_by_key(|version| version.meta.key());
+        versions.sort_by(|version, right| version.meta.key_parts().cmp(&right.meta.key_parts()));
         Ok(versions)
     }
 
@@ -428,7 +453,8 @@ impl Storage for RocksDbStorage {
 
     async fn list_executions(&self) -> Result<Vec<Execution>, ExecutionError> {
         let mut executions: Vec<Execution> = self.list_rows(EXECUTIONS)?;
-        executions.sort_by_key(|execution| execution.meta.key());
+        executions
+            .sort_by(|execution, right| execution.meta.key_parts().cmp(&right.meta.key_parts()));
         Ok(executions)
     }
 
@@ -439,11 +465,11 @@ impl Storage for RocksDbStorage {
     async fn list_fibers(&self, filter: FiberFilter) -> Result<Vec<Fiber>, ExecutionError> {
         let parent = fiber_child_parent(&filter);
         let mut fibers: Vec<Fiber> = self
-            .list_children(parent.as_ref(), ObjectKind::Fiber, FIBERS)?
+            .list_children(parent, ObjectKind::Fiber, FIBERS)?
             .into_iter()
             .filter(|fiber| filter.matches(fiber))
             .collect();
-        fibers.sort_by_key(|fiber| fiber.meta.key());
+        fibers.sort_by(|fiber, right| fiber.meta.key_parts().cmp(&right.meta.key_parts()));
         Ok(fibers)
     }
 
@@ -457,11 +483,12 @@ impl Storage for RocksDbStorage {
     ) -> Result<Vec<Activity>, ExecutionError> {
         let parent = activity_child_parent(&filter);
         let mut activities: Vec<Activity> = self
-            .list_children(parent.as_ref(), ObjectKind::Activity, ACTIVITIES)?
+            .list_children(parent, ObjectKind::Activity, ACTIVITIES)?
             .into_iter()
             .filter(|activity| filter.matches(activity))
             .collect();
-        activities.sort_by_key(|activity| activity.meta.key());
+        activities
+            .sort_by(|activity, right| activity.meta.key_parts().cmp(&right.meta.key_parts()));
         Ok(activities)
     }
 
@@ -477,8 +504,8 @@ impl Storage for RocksDbStorage {
             return Ok(Vec::new());
         }
         let parent = job_child_parent(&filter);
-        let mut jobs = self.list_job_children(parent.as_ref(), &filter)?;
-        jobs.sort_by_key(|job| job.meta.key());
+        let mut jobs = self.list_job_children(parent, &filter)?;
+        jobs.sort_by(|job, right| job.meta.key_parts().cmp(&right.meta.key_parts()));
         Ok(jobs)
     }
 
@@ -552,20 +579,23 @@ impl RocksDbTransaction<'_> {
         snapshot_read_options(&self.base)
     }
 
-    fn read_row<T: DeserializeOwned>(
+    fn read_row<T: DeserializeOwned, K: Serialize + Display>(
         &mut self,
         kind: &str,
-        key: &ObjectKey,
+        key: &K,
     ) -> Result<Option<T>, ExecutionError> {
         let options = self.read_options();
         let bytes = self
             .transaction
             .get_cf_opt(self.cf(kind), encode(key)?, &options)
             .map_err(|error| ExecutionError::Storage(format!("reading {key}: {error}")))?;
-        decode_row(key, bytes)
+        decode_row::<K, T>(key, bytes)
     }
 
-    fn read_job_row(&mut self, key: &ObjectKey) -> Result<Option<Job>, ExecutionError> {
+    fn read_job_row<K: Serialize + Display>(
+        &mut self,
+        key: &K,
+    ) -> Result<Option<Job>, ExecutionError> {
         let options = self.read_options();
         let Some(bytes) = self
             .transaction
@@ -703,17 +733,21 @@ impl RocksDbTransaction<'_> {
         Ok(rows)
     }
 
-    fn put_job_row(&mut self, job: &Job, key: &ObjectKey) -> Result<(), ExecutionError> {
+    fn put_job_row<K: Serialize + Display>(
+        &mut self,
+        job: &Job,
+        key: &K,
+    ) -> Result<(), ExecutionError> {
         self.transaction
             .put_cf(self.cf(JOBS), encode(key)?, encode_job(job))
             .map_err(|error| ExecutionError::Storage(format!("staging {key}: {error}")))
     }
 
-    fn put_row<T: Serialize>(
+    fn put_row<T: Serialize, K: Serialize + Display>(
         &mut self,
         kind: &str,
         row: &T,
-        key: &ObjectKey,
+        key: &K,
     ) -> Result<(), ExecutionError> {
         self.transaction
             .put_cf(self.cf(kind), encode(key)?, encode(row)?)
@@ -750,7 +784,11 @@ impl RocksDbTransaction<'_> {
         Ok(())
     }
 
-    fn put_indexed_job(&mut self, job: &Job, key: &ObjectKey) -> Result<(), ExecutionError> {
+    fn put_indexed_job<K: Serialize + Display>(
+        &mut self,
+        job: &Job,
+        key: &K,
+    ) -> Result<(), ExecutionError> {
         let old_keys = match self.read_job_row(key)? {
             Some(old) => job_index_keys(&old)?,
             None => Vec::new(),
@@ -769,14 +807,14 @@ impl RocksDbTransaction<'_> {
         self.delete_row(JOBS, key)
     }
 
-    fn put_indexed_row<T: Serialize + DeserializeOwned>(
+    fn put_indexed_row<T: Serialize + DeserializeOwned, K: Serialize + Display>(
         &mut self,
         kind: &str,
         row: &T,
-        key: &ObjectKey,
+        key: &K,
         index_keys: fn(&T) -> Result<Vec<Vec<u8>>, ExecutionError>,
     ) -> Result<(), ExecutionError> {
-        let old_keys = match self.read_row::<T>(kind, key)? {
+        let old_keys = match self.read_row::<T, K>(kind, key)? {
             Some(old) => index_keys(&old)?,
             None => Vec::new(),
         };
@@ -791,7 +829,7 @@ impl RocksDbTransaction<'_> {
         key: &ObjectKey,
         index_keys: fn(&T) -> Result<Vec<Vec<u8>>, ExecutionError>,
     ) -> Result<(), ExecutionError> {
-        let old_keys = match self.read_row::<T>(kind, key)? {
+        let old_keys = match self.read_row::<T, ObjectKey>(kind, key)? {
             Some(old) => index_keys(&old)?,
             None => Vec::new(),
         };
@@ -808,7 +846,7 @@ impl Transaction for RocksDbTransaction<'_> {
 
     async fn list_flows(&mut self) -> Result<Vec<Flow>, ExecutionError> {
         let mut flows: Vec<Flow> = self.list_rows(FLOWS)?;
-        flows.sort_by_key(|flow| flow.meta.key());
+        flows.sort_by(|flow, right| flow.meta.key_parts().cmp(&right.meta.key_parts()));
         Ok(flows)
     }
 
@@ -821,7 +859,7 @@ impl Transaction for RocksDbTransaction<'_> {
 
     async fn list_flow_versions(&mut self) -> Result<Vec<FlowVersion>, ExecutionError> {
         let mut versions: Vec<FlowVersion> = self.list_rows(FLOW_VERSIONS)?;
-        versions.sort_by_key(|version| version.meta.key());
+        versions.sort_by(|version, right| version.meta.key_parts().cmp(&right.meta.key_parts()));
         Ok(versions)
     }
 
@@ -834,7 +872,8 @@ impl Transaction for RocksDbTransaction<'_> {
 
     async fn list_executions(&mut self) -> Result<Vec<Execution>, ExecutionError> {
         let mut executions: Vec<Execution> = self.list_rows(EXECUTIONS)?;
-        executions.sort_by_key(|execution| execution.meta.key());
+        executions
+            .sort_by(|execution, right| execution.meta.key_parts().cmp(&right.meta.key_parts()));
         Ok(executions)
     }
 
@@ -845,11 +884,11 @@ impl Transaction for RocksDbTransaction<'_> {
     async fn list_fibers(&mut self, filter: FiberFilter) -> Result<Vec<Fiber>, ExecutionError> {
         let parent = fiber_child_parent(&filter);
         let mut fibers: Vec<Fiber> = self
-            .list_children(parent.as_ref(), ObjectKind::Fiber, FIBERS)?
+            .list_children(parent, ObjectKind::Fiber, FIBERS)?
             .into_iter()
             .filter(|fiber| filter.matches(fiber))
             .collect();
-        fibers.sort_by_key(|fiber| fiber.meta.key());
+        fibers.sort_by(|fiber, right| fiber.meta.key_parts().cmp(&right.meta.key_parts()));
         Ok(fibers)
     }
 
@@ -863,11 +902,12 @@ impl Transaction for RocksDbTransaction<'_> {
     ) -> Result<Vec<Activity>, ExecutionError> {
         let parent = activity_child_parent(&filter);
         let mut activities: Vec<Activity> = self
-            .list_children(parent.as_ref(), ObjectKind::Activity, ACTIVITIES)?
+            .list_children(parent, ObjectKind::Activity, ACTIVITIES)?
             .into_iter()
             .filter(|activity| filter.matches(activity))
             .collect();
-        activities.sort_by_key(|activity| activity.meta.key());
+        activities
+            .sort_by(|activity, right| activity.meta.key_parts().cmp(&right.meta.key_parts()));
         Ok(activities)
     }
 
@@ -880,8 +920,8 @@ impl Transaction for RocksDbTransaction<'_> {
             return Ok(Vec::new());
         }
         let parent = job_child_parent(&filter);
-        let mut jobs = self.list_job_children(parent.as_ref(), &filter)?;
-        jobs.sort_by_key(|job| job.meta.key());
+        let mut jobs = self.list_job_children(parent, &filter)?;
+        jobs.sort_by(|job, right| job.meta.key_parts().cmp(&right.meta.key_parts()));
         Ok(jobs)
     }
 
@@ -909,54 +949,66 @@ impl Transaction for RocksDbTransaction<'_> {
         self.snapshot
     }
 
-    fn put_flow(&mut self, flow: Flow) -> Result<(), ExecutionError> {
-        let key = flow.meta.key();
-        self.put_row(FLOWS, &flow, &key)
+    fn put_flow(&mut self, flow: &Flow) -> Result<(), ExecutionError> {
+        self.put_row(FLOWS, flow, &BorrowedObjectKey::new(flow.meta.key_parts()))
     }
 
     fn delete_flow(&mut self, key: &ObjectKey) -> Result<(), ExecutionError> {
         self.delete_row(FLOWS, key)
     }
 
-    fn put_flow_version(&mut self, version: FlowVersion) -> Result<(), ExecutionError> {
-        let key = version.meta.key();
-        self.put_row(FLOW_VERSIONS, &version, &key)
+    fn put_flow_version(&mut self, version: &FlowVersion) -> Result<(), ExecutionError> {
+        self.put_row(
+            FLOW_VERSIONS,
+            version,
+            &BorrowedObjectKey::new(version.meta.key_parts()),
+        )
     }
 
     fn delete_flow_version(&mut self, key: &ObjectKey) -> Result<(), ExecutionError> {
         self.delete_row(FLOW_VERSIONS, key)
     }
 
-    fn put_execution(&mut self, execution: Execution) -> Result<(), ExecutionError> {
-        let key = execution.meta.key();
-        self.put_row(EXECUTIONS, &execution, &key)
+    fn put_execution(&mut self, execution: &Execution) -> Result<(), ExecutionError> {
+        self.put_row(
+            EXECUTIONS,
+            execution,
+            &BorrowedObjectKey::new(execution.meta.key_parts()),
+        )
     }
 
     fn delete_execution(&mut self, key: &ObjectKey) -> Result<(), ExecutionError> {
         self.delete_row(EXECUTIONS, key)
     }
 
-    fn put_fiber(&mut self, fiber: Fiber) -> Result<(), ExecutionError> {
-        let key = fiber.meta.key();
-        self.put_indexed_row(FIBERS, &fiber, &key, fiber_index_keys)
+    fn put_fiber(&mut self, fiber: &Fiber) -> Result<(), ExecutionError> {
+        self.put_indexed_row(
+            FIBERS,
+            fiber,
+            &BorrowedObjectKey::new(fiber.meta.key_parts()),
+            fiber_index_keys,
+        )
     }
 
     fn delete_fiber(&mut self, key: &ObjectKey) -> Result<(), ExecutionError> {
         self.delete_indexed_row(FIBERS, key, fiber_index_keys)
     }
 
-    fn put_activity(&mut self, activity: Activity) -> Result<(), ExecutionError> {
-        let key = activity.meta.key();
-        self.put_indexed_row(ACTIVITIES, &activity, &key, activity_index_keys)
+    fn put_activity(&mut self, activity: &Activity) -> Result<(), ExecutionError> {
+        self.put_indexed_row(
+            ACTIVITIES,
+            activity,
+            &BorrowedObjectKey::new(activity.meta.key_parts()),
+            activity_index_keys,
+        )
     }
 
     fn delete_activity(&mut self, key: &ObjectKey) -> Result<(), ExecutionError> {
         self.delete_indexed_row(ACTIVITIES, key, activity_index_keys)
     }
 
-    fn put_job(&mut self, job: Job) -> Result<(), ExecutionError> {
-        let key = job.meta.key();
-        self.put_indexed_job(&job, &key)
+    fn put_job(&mut self, job: &Job) -> Result<(), ExecutionError> {
+        self.put_indexed_job(job, &BorrowedObjectKey::new(job.meta.key_parts()))
     }
 
     fn delete_job(&mut self, key: &ObjectKey) -> Result<(), ExecutionError> {
@@ -1130,6 +1182,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn borrowed_object_keys_match_owned_key_encoding_and_order() {
+        let left = job(1);
+        let right = job(2);
+        assert_eq!(
+            encode(&BorrowedObjectKey::new(left.meta.key_parts()))
+                .expect("the borrowed key encodes"),
+            encode(&left.meta.key()).expect("the owned key encodes"),
+        );
+        assert_eq!(
+            BorrowedObjectKey::new(left.meta.key_parts()).to_string(),
+            left.meta.key().to_string(),
+        );
+        assert_eq!(
+            left.meta.key_parts().cmp(&right.meta.key_parts()),
+            left.meta.key().cmp(&right.meta.key()),
+        );
+    }
+
     fn job_owned_by(owner: &ObjectRef<ActivityKind>, uid: u64) -> Job {
         named_job(owner, run_execution(1), generated("run-1", uid), uid)
     }
@@ -1181,15 +1252,9 @@ mod tests {
         let foreign = fiber(&other, "fiber-2", 2);
         let second = fiber(&owner, "fiber-3", 3);
         let mut transaction = storage.begin_write().expect("the transaction opens");
-        transaction
-            .put_fiber(second.clone())
-            .expect("the stage succeeds");
-        transaction
-            .put_fiber(foreign.clone())
-            .expect("the stage succeeds");
-        transaction
-            .put_fiber(first.clone())
-            .expect("the stage succeeds");
+        transaction.put_fiber(&second).expect("the stage succeeds");
+        transaction.put_fiber(&foreign).expect("the stage succeeds");
+        transaction.put_fiber(&first).expect("the stage succeeds");
         transaction.commit(1, 0).await.expect("the commit succeeds");
 
         assert_eq!(
@@ -1209,9 +1274,7 @@ mod tests {
 
         let staged = fiber(&owner, "fiber-4", 4);
         let mut transaction = storage.begin_write().expect("the transaction opens");
-        transaction
-            .put_fiber(staged.clone())
-            .expect("the stage succeeds");
+        transaction.put_fiber(&staged).expect("the stage succeeds");
         assert_eq!(
             transaction
                 .list_fibers(FiberFilter::owned_by(owner))
@@ -1239,15 +1302,9 @@ mod tests {
         let foreign = job_owned_by(&recreated, 2);
         let second = job_owned_by(&owner, 3);
         let mut transaction = storage.begin_write().expect("the transaction opens");
-        transaction
-            .put_job(second.clone())
-            .expect("the stage succeeds");
-        transaction
-            .put_job(foreign.clone())
-            .expect("the stage succeeds");
-        transaction
-            .put_job(first.clone())
-            .expect("the stage succeeds");
+        transaction.put_job(&second).expect("the stage succeeds");
+        transaction.put_job(&foreign).expect("the stage succeeds");
+        transaction.put_job(&first).expect("the stage succeeds");
         transaction.commit(1, 0).await.expect("the commit succeeds");
 
         assert_eq!(
@@ -1267,9 +1324,7 @@ mod tests {
 
         let staged = job_owned_by(&owner, 4);
         let mut transaction = storage.begin_write().expect("the transaction opens");
-        transaction
-            .put_job(staged.clone())
-            .expect("the stage succeeds");
+        transaction.put_job(&staged).expect("the stage succeeds");
         assert_eq!(
             transaction
                 .list_jobs(JobFilter::owned_by(owner))
@@ -1333,9 +1388,7 @@ mod tests {
         };
         let mut transaction = storage.begin_write().expect("the transaction opens");
         for job in [&second, &failed, &foreign, &claimed, &first] {
-            transaction
-                .put_job(job.clone())
-                .expect("the stage succeeds");
+            transaction.put_job(job).expect("the stage succeeds");
         }
         transaction.commit(1, 0).await.expect("the commit succeeds");
 
@@ -1374,9 +1427,7 @@ mod tests {
             6,
         );
         let mut transaction = storage.begin_write().expect("the transaction opens");
-        transaction
-            .put_job(staged.clone())
-            .expect("the stage succeeds");
+        transaction.put_job(&staged).expect("the stage succeeds");
         assert_eq!(
             transaction
                 .list_jobs(JobFilter::pending_for(pool).with_limit(3))
@@ -1400,13 +1451,13 @@ mod tests {
         let second = activity(&owner, "activity-3", 3);
         let mut transaction = storage.begin_write().expect("the transaction opens");
         transaction
-            .put_activity(second.clone())
+            .put_activity(&second)
             .expect("the stage succeeds");
         transaction
-            .put_activity(foreign.clone())
+            .put_activity(&foreign)
             .expect("the stage succeeds");
         transaction
-            .put_activity(first.clone())
+            .put_activity(&first)
             .expect("the stage succeeds");
         transaction.commit(1, 0).await.expect("the commit succeeds");
 
@@ -1428,7 +1479,7 @@ mod tests {
         let staged = activity(&owner, "activity-4", 4);
         let mut transaction = storage.begin_write().expect("the transaction opens");
         transaction
-            .put_activity(staged.clone())
+            .put_activity(&staged)
             .expect("the stage succeeds");
         assert_eq!(
             transaction
@@ -1456,15 +1507,9 @@ mod tests {
         foreign.spec.execution = recreated;
         let second = job_owned_by(&owner, 3);
         let mut transaction = storage.begin_write().expect("the transaction opens");
-        transaction
-            .put_job(second.clone())
-            .expect("the stage succeeds");
-        transaction
-            .put_job(foreign.clone())
-            .expect("the stage succeeds");
-        transaction
-            .put_job(first.clone())
-            .expect("the stage succeeds");
+        transaction.put_job(&second).expect("the stage succeeds");
+        transaction.put_job(&foreign).expect("the stage succeeds");
+        transaction.put_job(&first).expect("the stage succeeds");
         transaction.commit(1, 0).await.expect("the commit succeeds");
 
         assert_eq!(
@@ -1477,9 +1522,7 @@ mod tests {
 
         let staged = job_owned_by(&owner, 4);
         let mut transaction = storage.begin_write().expect("the transaction opens");
-        transaction
-            .put_job(staged.clone())
-            .expect("the stage succeeds");
+        transaction.put_job(&staged).expect("the stage succeeds");
         assert_eq!(
             transaction
                 .list_jobs(JobFilter::in_execution(execution))
@@ -1509,13 +1552,13 @@ mod tests {
         second.meta.name = generated("run-1", 3);
         let mut transaction = storage.begin_write().expect("the transaction opens");
         transaction
-            .put_activity(second.clone())
+            .put_activity(&second)
             .expect("the stage succeeds");
         transaction
-            .put_activity(foreign.clone())
+            .put_activity(&foreign)
             .expect("the stage succeeds");
         transaction
-            .put_activity(first.clone())
+            .put_activity(&first)
             .expect("the stage succeeds");
         transaction.commit(1, 0).await.expect("the commit succeeds");
 
@@ -1531,7 +1574,7 @@ mod tests {
         staged.meta.name = generated("run-1", 4);
         let mut transaction = storage.begin_write().expect("the transaction opens");
         transaction
-            .put_activity(staged.clone())
+            .put_activity(&staged)
             .expect("the stage succeeds");
         assert_eq!(
             transaction
@@ -1584,7 +1627,7 @@ mod tests {
             first.clone(),
             foreign_incarnation,
         ] {
-            transaction.put_job(job).expect("the stage succeeds");
+            transaction.put_job(&job).expect("the stage succeeds");
         }
         transaction.commit(1, 0).await.expect("the commit succeeds");
 
@@ -1605,9 +1648,7 @@ mod tests {
 
         let staged = named_job(&owner, execution, generated("run-1", 5), 6);
         let mut transaction = storage.begin_write().expect("the transaction opens");
-        transaction
-            .put_job(staged.clone())
-            .expect("the stage succeeds");
+        transaction.put_job(&staged).expect("the stage succeeds");
         assert_eq!(
             transaction
                 .list_jobs(JobFilter::owned_by(owner))
@@ -1644,7 +1685,7 @@ mod tests {
 
         let mut transaction = storage.begin_write().expect("the transaction opens");
         for fiber in [second.clone(), foreign, first.clone()] {
-            transaction.put_fiber(fiber).expect("the stage succeeds");
+            transaction.put_fiber(&fiber).expect("the stage succeeds");
         }
         transaction.commit(1, 0).await.expect("the commit succeeds");
 
@@ -1658,9 +1699,7 @@ mod tests {
 
         let staged = named_fiber(&owner, generated("run-1", 4), 5);
         let mut transaction = storage.begin_write().expect("the transaction opens");
-        transaction
-            .put_fiber(staged.clone())
-            .expect("the stage succeeds");
+        transaction.put_fiber(&staged).expect("the stage succeeds");
         assert_eq!(
             transaction
                 .list_fibers(FiberFilter::owned_by(owner))
@@ -1690,9 +1729,7 @@ mod tests {
             3,
         );
         let mut transaction = storage.begin_write().expect("the transaction opens");
-        transaction
-            .put_job(first.clone())
-            .expect("the stage succeeds");
+        transaction.put_job(&first).expect("the stage succeeds");
         transaction.commit(1, 0).await.expect("the commit succeeds");
         drop(storage);
 
@@ -1721,9 +1758,7 @@ mod tests {
             3,
         );
         let mut transaction = storage.begin_write().expect("the transaction opens");
-        transaction
-            .put_job(updated.clone())
-            .expect("the stage succeeds");
+        transaction.put_job(&updated).expect("the stage succeeds");
         assert!(
             transaction
                 .list_jobs(JobFilter::owned_by(first_owner.clone()))
@@ -1813,9 +1848,7 @@ mod tests {
             4,
         );
         let mut transaction = storage.begin_write().expect("the transaction opens");
-        transaction
-            .put_job(staged.clone())
-            .expect("the stage succeeds");
+        transaction.put_job(&staged).expect("the stage succeeds");
         transaction
             .delete_job(&staged.meta.key())
             .expect("the stage succeeds");
@@ -1882,9 +1915,7 @@ mod tests {
         let jobs = vec![pending, running, completed, failed, cancelled, terminated];
         let mut transaction = storage.begin_write().expect("the transaction opens");
         for job in &jobs {
-            transaction
-                .put_job(job.clone())
-                .expect("the stage succeeds");
+            transaction.put_job(job).expect("the stage succeeds");
         }
         transaction.commit(1, 0).await.expect("the commit succeeds");
         drop(storage);
@@ -1931,10 +1962,8 @@ mod tests {
         );
         let row = execution("run-1", 1);
         let mut transaction = storage.begin_write().expect("the transaction opens");
-        transaction
-            .put_execution(row.clone())
-            .expect("the stage succeeds");
-        transaction.put_job(job(7)).expect("the stage succeeds");
+        transaction.put_execution(&row).expect("the stage succeeds");
+        transaction.put_job(&job(7)).expect("the stage succeeds");
         transaction
             .commit(7, 11)
             .await
@@ -1977,7 +2006,7 @@ mod tests {
         let storage = RocksDbStorage::open(dir.path()).expect("the projection opens");
         let mut transaction = storage.begin_write().expect("the transaction opens");
         transaction
-            .put_execution(execution("run-1", 1))
+            .put_execution(&execution("run-1", 1))
             .expect("the stage succeeds");
         transaction
             .commit(7, 11)
@@ -2014,7 +2043,7 @@ mod tests {
         let storage = RocksDbStorage::open(dir.path()).expect("the projection opens");
         let mut first_writer = storage.begin_write().expect("the transaction opens");
         first_writer
-            .put_execution(execution("run-1", 1))
+            .put_execution(&execution("run-1", 1))
             .expect("the stage succeeds");
         first_writer
             .commit(5, 0)
@@ -2025,7 +2054,7 @@ mod tests {
         assert_eq!(transaction.snapshot(), 5);
         let mut second_writer = storage.begin_write().expect("the transaction opens");
         second_writer
-            .put_execution(execution("run-2", 2))
+            .put_execution(&execution("run-2", 2))
             .expect("the stage succeeds");
         second_writer
             .commit(6, 0)
@@ -2074,13 +2103,13 @@ mod tests {
         let storage = RocksDbStorage::open(dir.path()).expect("the projection opens");
         let mut setup = storage.begin_write().expect("the transaction opens");
         setup
-            .put_execution(execution("run-1", 1))
+            .put_execution(&execution("run-1", 1))
             .expect("the stage succeeds");
         setup.commit(1, 0).await.expect("the commit succeeds");
 
         let mut transaction = storage.begin_write().expect("the transaction opens");
         transaction
-            .put_execution(execution("run-3", 3))
+            .put_execution(&execution("run-3", 3))
             .expect("the stage succeeds");
         transaction
             .delete_execution(&key("run-1"))
@@ -2129,10 +2158,10 @@ mod tests {
 
         let mut transaction = storage.begin_write().expect("the transaction opens");
         transaction
-            .put_execution(execution("run-2", 2))
+            .put_execution(&execution("run-2", 2))
             .expect("the stage succeeds");
         transaction
-            .put_execution(execution("run-2", 3))
+            .put_execution(&execution("run-2", 3))
             .expect("the stage succeeds");
         assert_eq!(
             transaction

@@ -97,7 +97,7 @@ impl Fixture {
                         state: JobState::Pending,
                     },
                 };
-                transaction.put_job(job).expect("the fixture job stages");
+                transaction.put_job(&job).expect("the fixture job stages");
             }
         }
         runtime

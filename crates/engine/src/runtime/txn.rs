@@ -17,23 +17,23 @@ pub(crate) fn apply_event<T: Transaction + ?Sized>(
 ) -> Result<(), ExecutionError> {
     match (&event.object, event.kind) {
         (Object::Flow(flow), ChangeKind::Deleted) => transaction.delete_flow(&flow.meta.key()),
-        (Object::Flow(flow), _) => transaction.put_flow(flow.clone()),
+        (Object::Flow(flow), _) => transaction.put_flow(flow),
         (Object::FlowVersion(version), ChangeKind::Deleted) => {
             transaction.delete_flow_version(&version.meta.key())
         }
-        (Object::FlowVersion(version), _) => transaction.put_flow_version(version.clone()),
+        (Object::FlowVersion(version), _) => transaction.put_flow_version(version),
         (Object::Execution(execution), ChangeKind::Deleted) => {
             transaction.delete_execution(&execution.meta.key())
         }
-        (Object::Execution(execution), _) => transaction.put_execution(execution.clone()),
+        (Object::Execution(execution), _) => transaction.put_execution(execution),
         (Object::Fiber(fiber), ChangeKind::Deleted) => transaction.delete_fiber(&fiber.meta.key()),
-        (Object::Fiber(fiber), _) => transaction.put_fiber(fiber.clone()),
+        (Object::Fiber(fiber), _) => transaction.put_fiber(fiber),
         (Object::Activity(activity), ChangeKind::Deleted) => {
             transaction.delete_activity(&activity.meta.key())
         }
-        (Object::Activity(activity), _) => transaction.put_activity(activity.clone()),
+        (Object::Activity(activity), _) => transaction.put_activity(activity),
         (Object::Job(job), ChangeKind::Deleted) => transaction.delete_job(&job.meta.key()),
-        (Object::Job(job), _) => transaction.put_job(job.clone()),
+        (Object::Job(job), _) => transaction.put_job(job),
     }
 }
 
@@ -380,8 +380,8 @@ impl<'a> Txn<'a> {
         match apply_event(self.transaction.as_mut(), event) {
             Ok(()) => {
                 let key = event.object.key();
-                if let Some((owner, owner_key)) = owner_lock_of(&event.object) {
-                    self.writes.record_owner(owner, owner_key);
+                if let Some(owner) = owner_lock_of(&event.object) {
+                    self.writes.record_owner(owner, key.clone());
                 }
                 self.writes.record(key);
                 true
@@ -401,23 +401,22 @@ fn record_list_read(reads: &mut ReadSet, kind: ObjectKind, owner: Option<RawObje
     }
 }
 
-fn owner_lock_of(object: &Object) -> Option<(OwnerLock, ObjectKey)> {
-    let key = object.key();
+fn owner_lock_of(object: &Object) -> Option<OwnerLock> {
     match object {
         Object::Fiber(fiber) => {
             let owner = match &fiber.meta.owner {
                 FiberOwner::Execution(owner) => owner.clone().into_raw(),
                 FiberOwner::Activity(owner) => owner.clone().into_raw(),
             };
-            Some((OwnerLock::new(ObjectKind::Fiber, owner), key))
+            Some(OwnerLock::new(ObjectKind::Fiber, owner))
         }
-        Object::Activity(activity) => Some((
-            OwnerLock::new(ObjectKind::Activity, activity.meta.owner.clone().into_raw()),
-            key,
+        Object::Activity(activity) => Some(OwnerLock::new(
+            ObjectKind::Activity,
+            activity.meta.owner.clone().into_raw(),
         )),
-        Object::Job(job) => Some((
-            OwnerLock::new(ObjectKind::Job, job.meta.owner.clone().into_raw()),
-            key,
+        Object::Job(job) => Some(OwnerLock::new(
+            ObjectKind::Job,
+            job.meta.owner.clone().into_raw(),
         )),
         Object::Flow(_) | Object::FlowVersion(_) | Object::Execution(_) => None,
     }

@@ -530,9 +530,13 @@ pub(crate) struct ActiveTransaction {
 }
 
 impl ActiveTransaction {
-    pub(crate) fn set_sets(&mut self, reads: ReadSet, writes: WriteSet) {
-        self.reads = Some(Arc::new(reads));
-        self.writes = Some(Arc::new(writes));
+    pub(crate) fn set_sets(
+        &mut self,
+        reads: impl Into<Arc<ReadSet>>,
+        writes: impl Into<Arc<WriteSet>>,
+    ) {
+        self.reads = Some(reads.into());
+        self.writes = Some(writes.into());
     }
 }
 

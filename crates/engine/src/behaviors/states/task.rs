@@ -242,7 +242,7 @@ impl StateReconciler for TaskStateReconciler {
             }
             return Ok(());
         }
-        jobs.sort_by_key(|job| job.meta.key());
+        jobs.sort_by(|job, right| job.meta.key_parts().cmp(&right.meta.key_parts()));
         info!(activity = %activity.meta.key(), "a completing task settled after its job ended");
         activity.enter_completed(output, continuation, assigned);
         ctx.txn().update_activity(activity).await;
