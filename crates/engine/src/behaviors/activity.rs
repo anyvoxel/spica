@@ -5833,15 +5833,21 @@ mod tests {
         assert_eq!(
             events.len(),
             2,
-            "settling the step and deleting its consumed job are two entries"
+            "settling the step and marking its consumed job for deletion are two entries"
         );
         let Object::Activity(activity) = &events[0].object else {
             panic!("the first entry carries the Activity");
         };
         assert_eq!(completed(activity).0, &json!({"total": 3}));
         assert_eq!(completed(activity).1, &Continuation::End(Ending::Succeed));
-        assert_eq!(events[1].kind, ChangeKind::Deleted);
-        assert!(matches!(events[1].object, Object::Job(_)));
+        assert_eq!(events[1].kind, ChangeKind::Modified);
+        let Object::Job(marked) = &events[1].object else {
+            panic!("the second entry carries the Job");
+        };
+        assert!(
+            marked.meta.deletion_timestamp.is_some(),
+            "the job is marked for its own reconciler to remove"
+        );
     }
 
     /// A task owning more than one job waits rather than guessing or terminating.
@@ -6081,14 +6087,21 @@ mod tests {
         assert_eq!(
             events.len(),
             2,
-            "settling the step and deleting its consumed job are two entries"
+            "settling the step and marking its consumed job for deletion are two entries"
         );
         let Object::Activity(activity) = &events[0].object else {
             panic!("the first entry carries the Activity");
         };
         assert_eq!(activity.status.state, ActivityState::Cancelled);
-        assert_eq!(events[1].kind, ChangeKind::Deleted);
-        assert!(matches!(events[1].object, Object::Job(_)));
+        assert_eq!(events[1].kind, ChangeKind::Modified);
+        let Object::Job(marked) = &events[1].object else {
+            panic!("the second entry carries the Job");
+        };
+        assert_eq!(
+            marked.meta.deletion_timestamp,
+            Some(100),
+            "the job is marked for its own reconciler to remove"
+        );
     }
 
     /// A completing Task whose job is still running marks it to stop and waits for its terminal event.
@@ -6116,9 +6129,9 @@ mod tests {
         ));
     }
 
-    /// A completing Task settles and deletes its terminal job in one batch once the job has ended.
+    /// A completing Task settles and marks its terminal job for deletion in one batch once the job has ended.
     #[tokio::test]
-    async fn a_completing_task_deletes_its_terminal_job_as_it_settles() {
+    async fn a_completing_task_marks_its_terminal_job_for_deletion_as_it_settles() {
         let version = version("orders", TASK_END);
         let (run, frame, mut activity) = started(&version, json!({}), "Work");
         activity.enter_completing(
@@ -6136,14 +6149,21 @@ mod tests {
         assert_eq!(
             events.len(),
             2,
-            "settling the step and deleting its consumed job are two entries"
+            "settling the step and marking its consumed job for deletion are two entries"
         );
         let Object::Activity(activity) = &events[0].object else {
             panic!("the first entry carries the Activity");
         };
         assert_eq!(completed(activity).0, &json!({"total": 3}));
-        assert_eq!(events[1].kind, ChangeKind::Deleted);
-        assert!(matches!(events[1].object, Object::Job(_)));
+        assert_eq!(events[1].kind, ChangeKind::Modified);
+        let Object::Job(marked) = &events[1].object else {
+            panic!("the second entry carries the Job");
+        };
+        assert_eq!(
+            marked.meta.deletion_timestamp,
+            Some(100),
+            "the job is marked for its own reconciler to remove"
+        );
     }
 
     /// A marked Task marks the Job it created for deletion and stays until the Job is removed.
@@ -6520,14 +6540,21 @@ mod tests {
         assert_eq!(
             events.len(),
             2,
-            "entering Completing for the catcher and deleting the consumed job are two entries"
+            "entering Completing for the catcher and marking the consumed job for deletion are two entries"
         );
         let Object::Activity(completing) = &events[0].object else {
             panic!("the first entry carries the Activity");
         };
         assert_eq!(completing.status.runtime, None);
-        assert_eq!(events[1].kind, ChangeKind::Deleted);
-        assert!(matches!(events[1].object, Object::Job(_)));
+        assert_eq!(events[1].kind, ChangeKind::Modified);
+        let Object::Job(marked) = &events[1].object else {
+            panic!("the second entry carries the Job");
+        };
+        assert_eq!(
+            marked.meta.deletion_timestamp,
+            Some(100),
+            "the job is marked for its own reconciler to remove"
+        );
         let ActivityState::Completing {
             output,
             continuation,
@@ -6613,14 +6640,21 @@ mod tests {
         assert_eq!(
             events.len(),
             2,
-            "the exhausted retrier goes straight to the catcher and deletes the consumed job"
+            "the exhausted retrier goes straight to the catcher and marks the consumed job for deletion"
         );
         let Object::Activity(completing) = &events[0].object else {
             panic!("the first entry carries the Activity");
         };
         assert_eq!(completing.status.runtime, None);
-        assert_eq!(events[1].kind, ChangeKind::Deleted);
-        assert!(matches!(events[1].object, Object::Job(_)));
+        assert_eq!(events[1].kind, ChangeKind::Modified);
+        let Object::Job(marked) = &events[1].object else {
+            panic!("the second entry carries the Job");
+        };
+        assert_eq!(
+            marked.meta.deletion_timestamp,
+            Some(100),
+            "the job is marked for its own reconciler to remove"
+        );
         let ActivityState::Completing {
             output,
             continuation,
@@ -6821,14 +6855,21 @@ mod tests {
         assert_eq!(
             events.len(),
             2,
-            "entering Completing for the catcher and deleting the consumed job are two entries"
+            "entering Completing for the catcher and marking the consumed job for deletion are two entries"
         );
         let Object::Activity(completing) = &events[0].object else {
             panic!("the first entry carries the Activity");
         };
         assert_eq!(completing.status.runtime, None);
-        assert_eq!(events[1].kind, ChangeKind::Deleted);
-        assert!(matches!(events[1].object, Object::Job(_)));
+        assert_eq!(events[1].kind, ChangeKind::Modified);
+        let Object::Job(marked) = &events[1].object else {
+            panic!("the second entry carries the Job");
+        };
+        assert_eq!(
+            marked.meta.deletion_timestamp,
+            Some(100),
+            "the job is marked for its own reconciler to remove"
+        );
         let ActivityState::Completing {
             output,
             continuation,
@@ -6947,14 +6988,21 @@ mod tests {
         assert_eq!(
             events.len(),
             2,
-            "entering Completing and deleting the consumed job are two entries"
+            "entering Completing and marking the consumed job for deletion are two entries"
         );
         let Object::Activity(completing) = &events[0].object else {
             panic!("the first entry carries the Activity");
         };
         assert_eq!(completing.status.runtime, None);
-        assert_eq!(events[1].kind, ChangeKind::Deleted);
-        assert!(matches!(events[1].object, Object::Job(_)));
+        assert_eq!(events[1].kind, ChangeKind::Modified);
+        let Object::Job(marked) = &events[1].object else {
+            panic!("the second entry carries the Job");
+        };
+        assert_eq!(
+            marked.meta.deletion_timestamp,
+            Some(100),
+            "the job is marked for its own reconciler to remove"
+        );
         let (error, cause) = failing_completing(completing);
         assert_eq!(error.as_deref(), Some("States.QueryEvaluationError"));
         let cause = cause.as_deref().expect("the failure explains itself");
