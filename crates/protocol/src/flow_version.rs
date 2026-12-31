@@ -19,19 +19,28 @@ impl ObjectKindMarker for FlowVersionKind {
 /// A version never changes once written — a new definition is a new version — so the row is the whole
 /// history: what the flow ran, and what it ran before, both read back from the same projection. It has no
 /// status: nothing about a version is observed over time, so everything a caller supplied is its spec.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bilrost::Message)]
 pub struct FlowVersion {
+    #[bilrost(1)]
     pub meta: ObjectMeta<FlowVersionKind>,
+    #[bilrost(2)]
     pub spec: FlowVersionSpec,
 }
 
 /// The definition a caller published, as the version records it, together with the compiled state machine
 /// produced when the version was published.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bilrost::Message)]
 pub struct FlowVersionSpec {
+    #[bilrost(1)]
     pub version: u64,
+    #[bilrost(2)]
     pub definition: String,
+    #[bilrost(3)]
     pub checksum: u64,
+    #[bilrost(
+        tag(4),
+        encoding(crate::bilrost_encoding::CompiledStateMachineEncoding)
+    )]
     pub compiled: CompiledStateMachine,
 }
 

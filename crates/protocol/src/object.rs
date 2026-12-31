@@ -121,8 +121,8 @@ impl std::error::Error for MissingOwner {}
 ///
 /// The absence is the slot's type rather than an empty `Option`, so reading a root's owner is
 /// impossible by construction instead of unwrapping to learn there is none.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub struct NoOwner(());
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, bilrost::Message)]
+pub struct NoOwner(#[bilrost(ignore)] ());
 
 impl NoOwner {
     pub fn new() -> Self {

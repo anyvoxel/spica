@@ -1,5 +1,5 @@
-//! A durable [`Storage`] on RocksDB: one column family per kind, typed rows encoded as JSON except
-//! Jobs use bilrost, and the applier's cursor and generated-name high-water stored beside them.
+//! A durable [`Storage`] on RocksDB: one column family per kind, typed rows encoded with bilrost,
+//! and the applier's cursor and generated-name high-water stored beside them.
 
 use std::fmt::Display;
 use std::path::Path;
@@ -12,7 +12,6 @@ use rocksdb::{
     SnapshotWithThreadMode, Transaction as RocksTransaction,
 };
 use serde::Serialize;
-use serde::de::DeserializeOwned;
 
 #[cfg(feature = "bench")]
 use spica_protocol::PlainName;
@@ -75,28 +74,25 @@ impl RocksDbStorage {
         column(&self.db, name)
     }
 
-    fn read_row<T: DeserializeOwned>(
+    fn read_row<T: BilrostOwnedMessage>(
         &self,
         kind: &str,
         key: &ObjectKey,
     ) -> Result<Option<T>, ExecutionError> {
-        decode_row(key, read_encoded(&self.db, self.cf(kind), key)?)
+        decode_row_opt(key, read_encoded(&self.db, self.cf(kind), key)?)
     }
 
-    fn list_rows<T: DeserializeOwned>(&self, kind: &str) -> Result<Vec<T>, ExecutionError> {
+    fn list_rows<T: BilrostOwnedMessage>(&self, kind: &str) -> Result<Vec<T>, ExecutionError> {
         let mut rows = Vec::new();
         for entry in self.db.iterator_cf(self.cf(kind), IteratorMode::Start) {
             let (_, bytes) = entry
                 .map_err(|error| ExecutionError::Storage(format!("scanning rows: {error}")))?;
-            rows.push(
-                serde_json::from_slice(&bytes)
-                    .map_err(|error| ExecutionError::Storage(format!("decoding a row: {error}")))?,
-            );
+            rows.push(decode_row(&bytes, "a row")?);
         }
         Ok(rows)
     }
 
-    fn list_children<T: DeserializeOwned>(
+    fn list_children<T: BilrostOwnedMessage>(
         &self,
         parent: Option<&RawObjectRef>,
         child_kind: ObjectKind,
@@ -130,10 +126,7 @@ impl RocksDbStorage {
                         "a child index entry points at a missing row".to_string(),
                     )
                 })?;
-            rows.push(
-                serde_json::from_slice(&bytes)
-                    .map_err(|error| ExecutionError::Storage(format!("decoding a row: {error}")))?,
-            );
+            rows.push(decode_row(&bytes, "a row")?);
         }
         Ok(rows)
     }
@@ -143,7 +136,7 @@ impl RocksDbStorage {
         for entry in self.db.iterator_cf(self.cf(JOBS), IteratorMode::Start) {
             let (_, bytes) = entry
                 .map_err(|error| ExecutionError::Storage(format!("scanning rows: {error}")))?;
-            let job = decode_job(&bytes)?;
+            let job = decode_row::<Job>(&bytes, "a job row")?;
             if !filter.matches(&job) {
                 continue;
             }
@@ -184,7 +177,7 @@ impl RocksDbStorage {
                         "a child index entry points at a missing row".to_string(),
                     )
                 })?;
-            let job = decode_job(&bytes)?;
+            let job = decode_row::<Job>(&bytes, "a job row")?;
             if !filter.matches(&job) {
                 continue;
             }
@@ -209,7 +202,7 @@ impl RocksDbStorage {
             if prefix.is_some_and(|prefix| !key.starts_with(prefix)) {
                 break;
             }
-            rows.push(decode_job(&bytes)?);
+            rows.push(decode_row::<Job>(&bytes, "a job row")?);
         }
         Ok(rows)
     }
@@ -249,7 +242,18 @@ fn column<'a>(db: &'a OptimisticTransactionDB, name: &str) -> &'a ColumnFamily {
 
 fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, ExecutionError> {
     serde_json::to_vec(value)
-        .map_err(|error| ExecutionError::Storage(format!("encoding a row: {error}")))
+        .map_err(|error| ExecutionError::Storage(format!("encoding a key: {error}")))
+}
+
+fn encode_row<T: BilrostMessage>(row: &T) -> Vec<u8> {
+    row.encode_fast().into_vec()
+}
+
+fn decode_row<T: BilrostOwnedMessage>(
+    bytes: &[u8],
+    what: impl Display,
+) -> Result<T, ExecutionError> {
+    T::decode(bytes).map_err(|error| ExecutionError::Storage(format!("decoding {what}: {error}")))
 }
 
 /// A row address serialized in the same JSON shape as [`ObjectKey`], borrowing a row's meta fields so
@@ -284,25 +288,14 @@ impl Display for BorrowedObjectKey<'_> {
     }
 }
 
-/// Job rows carry dynamic JSON, so bilrost's reverse encoding keeps that JSON to one serialization.
-fn encode_job(job: &Job) -> Vec<u8> {
-    BilrostMessage::encode_fast(job).into_vec()
-}
-
-fn decode_job(bytes: &[u8]) -> Result<Job, ExecutionError> {
-    <Job as BilrostOwnedMessage>::decode(bytes)
-        .map_err(|error| ExecutionError::Storage(format!("decoding a job row: {error}")))
-}
-
-fn decode_row<K: Display, T: DeserializeOwned>(
+fn decode_row_opt<K: Display, T: BilrostOwnedMessage>(
     key: &K,
     bytes: Option<Vec<u8>>,
 ) -> Result<Option<T>, ExecutionError> {
     let Some(bytes) = bytes else {
         return Ok(None);
     };
-    serde_json::from_slice(&bytes)
-        .map_err(|error| ExecutionError::Storage(format!("decoding {key}: {error}")))
+    decode_row(&bytes, key).map(Some)
 }
 
 fn read_encoded(
@@ -415,11 +408,18 @@ fn job_child_parent(filter: &JobFilter) -> Option<&RawObjectRef> {
         .or_else(|| filter.execution().map(|execution| execution.as_raw()))
 }
 
+#[derive(Default, bilrost::Message)]
+struct ProjectionCounter {
+    #[bilrost(1)]
+    value: u64,
+}
+
+fn encode_counter(value: u64) -> Vec<u8> {
+    encode_row(&ProjectionCounter { value })
+}
+
 fn decode_counter(bytes: &[u8], what: &str) -> Result<u64, ExecutionError> {
-    let bytes: [u8; 8] = bytes
-        .try_into()
-        .map_err(|_| ExecutionError::Storage(format!("the {what} is not a number")))?;
-    Ok(u64::from_be_bytes(bytes))
+    decode_row::<ProjectionCounter>(bytes, what).map(|counter| counter.value)
 }
 
 #[async_trait]
@@ -496,7 +496,7 @@ impl Storage for RocksDbStorage {
         let Some(bytes) = read_encoded(&self.db, self.cf(JOBS), key)? else {
             return Ok(None);
         };
-        decode_job(&bytes).map(Some)
+        decode_row::<Job>(&bytes, "a job row").map(Some)
     }
 
     async fn list_jobs(&self, filter: JobFilter) -> Result<Vec<Job>, ExecutionError> {
@@ -579,7 +579,7 @@ impl RocksDbTransaction<'_> {
         snapshot_read_options(&self.base)
     }
 
-    fn read_row<T: DeserializeOwned, K: Serialize + Display>(
+    fn read_row<T: BilrostOwnedMessage, K: Serialize + Display>(
         &mut self,
         kind: &str,
         key: &K,
@@ -589,25 +589,10 @@ impl RocksDbTransaction<'_> {
             .transaction
             .get_cf_opt(self.cf(kind), encode(key)?, &options)
             .map_err(|error| ExecutionError::Storage(format!("reading {key}: {error}")))?;
-        decode_row::<K, T>(key, bytes)
+        decode_row_opt(key, bytes)
     }
 
-    fn read_job_row<K: Serialize + Display>(
-        &mut self,
-        key: &K,
-    ) -> Result<Option<Job>, ExecutionError> {
-        let options = self.read_options();
-        let Some(bytes) = self
-            .transaction
-            .get_cf_opt(self.cf(JOBS), encode(key)?, &options)
-            .map_err(|error| ExecutionError::Storage(format!("reading {key}: {error}")))?
-        else {
-            return Ok(None);
-        };
-        decode_job(&bytes).map(Some)
-    }
-
-    fn list_rows<T: DeserializeOwned>(&mut self, kind: &str) -> Result<Vec<T>, ExecutionError> {
+    fn list_rows<T: BilrostOwnedMessage>(&mut self, kind: &str) -> Result<Vec<T>, ExecutionError> {
         let mut rows = Vec::new();
         for entry in self.transaction.iterator_cf_opt(
             self.cf(kind),
@@ -616,15 +601,12 @@ impl RocksDbTransaction<'_> {
         ) {
             let (_, bytes) = entry
                 .map_err(|error| ExecutionError::Storage(format!("scanning rows: {error}")))?;
-            rows.push(
-                serde_json::from_slice(&bytes)
-                    .map_err(|error| ExecutionError::Storage(format!("decoding a row: {error}")))?,
-            );
+            rows.push(decode_row(&bytes, "a row")?);
         }
         Ok(rows)
     }
 
-    fn list_children<T: DeserializeOwned>(
+    fn list_children<T: BilrostOwnedMessage>(
         &mut self,
         parent: Option<&RawObjectRef>,
         child_kind: ObjectKind,
@@ -660,10 +642,7 @@ impl RocksDbTransaction<'_> {
                         "a child index entry points at a missing row".to_string(),
                     )
                 })?;
-            rows.push(
-                serde_json::from_slice(&bytes)
-                    .map_err(|error| ExecutionError::Storage(format!("decoding a row: {error}")))?,
-            );
+            rows.push(decode_row(&bytes, "a row")?);
         }
         Ok(rows)
     }
@@ -677,7 +656,7 @@ impl RocksDbTransaction<'_> {
         ) {
             let (_, bytes) = entry
                 .map_err(|error| ExecutionError::Storage(format!("scanning rows: {error}")))?;
-            let job = decode_job(&bytes)?;
+            let job = decode_row::<Job>(&bytes, "a job row")?;
             if !filter.matches(&job) {
                 continue;
             }
@@ -721,7 +700,7 @@ impl RocksDbTransaction<'_> {
                         "a child index entry points at a missing row".to_string(),
                     )
                 })?;
-            let job = decode_job(&bytes)?;
+            let job = decode_row::<Job>(&bytes, "a job row")?;
             if !filter.matches(&job) {
                 continue;
             }
@@ -733,24 +712,14 @@ impl RocksDbTransaction<'_> {
         Ok(rows)
     }
 
-    fn put_job_row<K: Serialize + Display>(
-        &mut self,
-        job: &Job,
-        key: &K,
-    ) -> Result<(), ExecutionError> {
-        self.transaction
-            .put_cf(self.cf(JOBS), encode(key)?, encode_job(job))
-            .map_err(|error| ExecutionError::Storage(format!("staging {key}: {error}")))
-    }
-
-    fn put_row<T: Serialize, K: Serialize + Display>(
+    fn put_row<T: BilrostMessage, K: Serialize + Display>(
         &mut self,
         kind: &str,
         row: &T,
         key: &K,
     ) -> Result<(), ExecutionError> {
         self.transaction
-            .put_cf(self.cf(kind), encode(key)?, encode(row)?)
+            .put_cf(self.cf(kind), encode(key)?, encode_row(row))
             .map_err(|error| ExecutionError::Storage(format!("staging {key}: {error}")))
     }
 
@@ -789,17 +758,17 @@ impl RocksDbTransaction<'_> {
         job: &Job,
         key: &K,
     ) -> Result<(), ExecutionError> {
-        let old_keys = match self.read_job_row(key)? {
+        let old_keys = match self.read_row::<Job, K>(JOBS, key)? {
             Some(old) => job_index_keys(&old)?,
             None => Vec::new(),
         };
         let new_keys = job_index_keys(job)?;
         self.stage_child_index_changes(&old_keys, &new_keys)?;
-        self.put_job_row(job, key)
+        self.put_row(JOBS, job, key)
     }
 
     fn delete_indexed_job(&mut self, key: &ObjectKey) -> Result<(), ExecutionError> {
-        let old_keys = match self.read_job_row(key)? {
+        let old_keys = match self.read_row::<Job, ObjectKey>(JOBS, key)? {
             Some(old) => job_index_keys(&old)?,
             None => Vec::new(),
         };
@@ -807,7 +776,7 @@ impl RocksDbTransaction<'_> {
         self.delete_row(JOBS, key)
     }
 
-    fn put_indexed_row<T: Serialize + DeserializeOwned, K: Serialize + Display>(
+    fn put_indexed_row<T: BilrostMessage + BilrostOwnedMessage, K: Serialize + Display>(
         &mut self,
         kind: &str,
         row: &T,
@@ -823,7 +792,7 @@ impl RocksDbTransaction<'_> {
         self.put_row(kind, row, key)
     }
 
-    fn delete_indexed_row<T: DeserializeOwned>(
+    fn delete_indexed_row<T: BilrostOwnedMessage>(
         &mut self,
         kind: &str,
         key: &ObjectKey,
@@ -912,7 +881,7 @@ impl Transaction for RocksDbTransaction<'_> {
     }
 
     async fn get_job(&mut self, key: &ObjectKey) -> Result<Option<Job>, ExecutionError> {
-        self.read_job_row(key)
+        self.read_row(JOBS, key)
     }
 
     async fn list_jobs(&mut self, filter: JobFilter) -> Result<Vec<Job>, ExecutionError> {
@@ -1025,13 +994,13 @@ impl Transaction for RocksDbTransaction<'_> {
         } = *self;
         let meta = column(db, META);
         transaction
-            .put_cf(meta, CURSOR_KEY, cursor.to_be_bytes())
+            .put_cf(meta, CURSOR_KEY, encode_counter(cursor))
             .map_err(|error| ExecutionError::Storage(format!("staging the cursor: {error}")))?;
         transaction
             .put_cf(
                 meta,
                 LAST_GENERATED_SEQUENCE_KEY,
-                last_generated_sequence.to_be_bytes(),
+                encode_counter(last_generated_sequence),
             )
             .map_err(|error| {
                 ExecutionError::Storage(format!("staging the generated sequence: {error}"))
@@ -1055,14 +1024,17 @@ impl Transaction for RocksDbTransaction<'_> {
 mod tests {
     use super::*;
 
-    use serde_json::json;
+    use serde_json::{Map, Value, json};
 
     use spica_asl::{CompiledPassState, CompiledState, CompiledTransition, StatePath};
     use spica_protocol::{
-        ActivityKind, ActivitySpec, ActivityState, ActivityStatus, ExecutionKind, ExecutionSpec,
-        ExecutionState, ExecutionStatus, FiberKind, FiberOwner, FiberSpec, FiberStatus, JobClaim,
-        JobKind, JobSpec, JobState, JobStatus, NoOwner, ObjectKind, ObjectMeta, ObjectName,
-        ObjectRef, ObjectUid, StopCause, Termination, TerminationCode,
+        ActivityKind, ActivityRuntime, ActivitySpec, ActivityState, ActivityStatus, Completion,
+        Continuation, Ending, ExecutionKind, ExecutionSpec, ExecutionState, ExecutionStatus,
+        FiberKind, FiberOwner, FiberSpec, FiberStatus, FlowKind, FlowSpec, FlowStatus, JobClaim,
+        JobKind, JobSpec, JobState, JobStatus, MapActivityPlan, MapActivityProgress,
+        MapActivityRuntime, NoOwner, ObjectKind, ObjectMeta, ObjectName, ObjectRef, ObjectUid,
+        ParallelActivityProgress, ParallelActivityRuntime, StopCause, TaskActivityRuntime,
+        Termination, TerminationCode, WaitActivityRuntime,
     };
 
     fn key(name: &str) -> ObjectKey {
@@ -2174,5 +2146,205 @@ mod tests {
         transaction.commit(1, 0).await.expect("the commit succeeds");
 
         assert_eq!(read(&storage, "run-2").await, Some(execution("run-2", 3)));
+    }
+
+    /// Every row kind and the state variants nested inside it survive a bilrost encode and decode.
+    #[test]
+    fn every_row_kind_and_state_variant_round_trips_through_bilrost() {
+        fn assert_round_trip<T>(value: &T)
+        where
+            T: BilrostMessage + BilrostOwnedMessage + PartialEq + std::fmt::Debug,
+        {
+            let encoded = encode_row(value);
+            let decoded: T = decode_row(&encoded, "a test row").expect("the row decodes");
+            assert_eq!(&decoded, value);
+        }
+
+        let flow = Flow {
+            meta: ObjectMeta::<FlowKind>::new(
+                ObjectName::new("orders").expect("the fixture name is valid"),
+                ObjectUid::from(1u128),
+                100,
+                NoOwner::new(),
+            ),
+            spec: FlowSpec {},
+            status: FlowStatus { latest_version: 3 },
+        };
+        assert_round_trip(&flow);
+
+        let flow_version = FlowVersion::new(
+            ObjectMeta::<spica_protocol::FlowVersionKind>::new(
+                ObjectName::generated_version(
+                    ObjectName::new("orders")
+                        .expect("the fixture name is valid")
+                        .base(),
+                    1,
+                ),
+                ObjectUid::from(2u128),
+                100,
+                ObjectRef::<FlowKind>::new(
+                    ObjectName::new("orders").expect("the fixture name is valid"),
+                    ObjectUid::from(1u128),
+                ),
+            ),
+            1,
+            r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","End":true}}}"#,
+        )
+        .expect("the fixture definition compiles");
+        assert_round_trip(&flow_version);
+
+        let termination = Termination {
+            code: TerminationCode::Cleanup,
+            reason: "the owner stopped".to_string(),
+        };
+        let execution_states = [
+            ExecutionState::Running,
+            ExecutionState::Cancelling,
+            ExecutionState::Terminating {
+                termination: termination.clone(),
+            },
+            ExecutionState::Cancelled,
+            ExecutionState::Completed(Completion::Succeeded {
+                output: Value::Null,
+            }),
+            ExecutionState::Completed(Completion::Succeeded {
+                output: json!({"result": [1, true, null]}),
+            }),
+            ExecutionState::Completed(Completion::Failed {
+                error: None,
+                cause: None,
+            }),
+            ExecutionState::Completed(Completion::Failed {
+                error: Some("bad input".to_string()),
+                cause: Some("validation".to_string()),
+            }),
+            ExecutionState::Terminated {
+                termination: termination.clone(),
+            },
+        ];
+        for (index, state) in execution_states.into_iter().enumerate() {
+            let mut row = execution(&format!("run-{index}"), index as u64 + 1);
+            row.spec.input = json!({"nested": {"items": [1, 2]}, "empty": null});
+            row.spec.timeout_seconds = Some(30);
+            row.spec.stop = Some(StopCause::Terminate(termination.clone()));
+            row.status.state = state;
+            row.status.deadline = Some(120);
+            assert_round_trip(&row);
+        }
+
+        let mut fiber_row = fiber(&FiberOwner::Execution(run_execution(1)), "fiber-rich", 1);
+        fiber_row.spec.input = Some(Value::Null);
+        fiber_row.spec.variables = Map::from_iter([("a".to_string(), json!(1))]);
+        fiber_row.spec.index = Some(7);
+        fiber_row.spec.start_at = Some(StatePath::root());
+        fiber_row.spec.attempt = 2;
+        fiber_row.spec.stop = Some(StopCause::Cancel);
+        fiber_row.status.state = ExecutionState::Completed(Completion::Succeeded {
+            output: json!("done"),
+        });
+        fiber_row.status.current_activity = Some(ObjectRef::<ActivityKind>::new(
+            ObjectName::new("activity-1").expect("the fixture name is valid"),
+            ObjectUid::from(5u128),
+        ));
+        fiber_row.status.variables = Map::from_iter([("b".to_string(), json!({"ok": true}))]);
+        assert_round_trip(&fiber_row);
+
+        let owner = ObjectRef::<FiberKind>::new(
+            ObjectName::new("fiber-rich").expect("the fixture name is valid"),
+            ObjectUid::from(1u128),
+        );
+        let runtimes = [
+            None,
+            Some(ActivityRuntime::Wait(WaitActivityRuntime { until: 42 })),
+            Some(ActivityRuntime::Task(TaskActivityRuntime {
+                deadline: Some(10),
+                attempt: 2,
+                retrier_attempts: vec![1, 2],
+                next_attempt_at: Some(99),
+            })),
+            Some(ActivityRuntime::Map(MapActivityRuntime {
+                plan: Some(MapActivityPlan {
+                    selected_items: vec![json!(1), json!({"a": true})],
+                    max_concurrency: Some(4),
+                    tolerated_failures: 1,
+                }),
+                progress: MapActivityProgress {
+                    attempt: 2,
+                    started: 3,
+                    succeeded: 1,
+                    failed: 1,
+                },
+                attempt: 2,
+                retrier_attempts: vec![0],
+                next_attempt_at: None,
+            })),
+            Some(ActivityRuntime::Parallel(ParallelActivityRuntime {
+                progress: ParallelActivityProgress {
+                    attempt: 1,
+                    started: 2,
+                    succeeded: 2,
+                    failed: 0,
+                },
+                attempt: 1,
+                retrier_attempts: Vec::new(),
+                next_attempt_at: Some(5),
+            })),
+        ];
+        let assigned = Map::from_iter([("x".to_string(), json!({"value": 1}))]);
+        let activity_states = [
+            ActivityState::Running,
+            ActivityState::Cancelling,
+            ActivityState::Terminating {
+                termination: termination.clone(),
+            },
+            ActivityState::Completing {
+                output: Value::Null,
+                continuation: Continuation::End(Ending::Succeed),
+                assigned: None,
+            },
+            ActivityState::Completing {
+                output: json!({"step": "work"}),
+                continuation: Continuation::Next(StatePath::root().state("Next")),
+                assigned: Some(assigned.clone()),
+            },
+            ActivityState::Completed {
+                output: json!("done"),
+                continuation: Continuation::End(Ending::Fail {
+                    error: None,
+                    cause: None,
+                }),
+                assigned: Some(assigned),
+            },
+            ActivityState::Completed {
+                output: Value::Null,
+                continuation: Continuation::End(Ending::Fail {
+                    error: Some("bad".to_string()),
+                    cause: Some("cleanup".to_string()),
+                }),
+                assigned: None,
+            },
+            ActivityState::Cancelled,
+            ActivityState::Terminated {
+                termination: termination.clone(),
+            },
+        ];
+        for (index, state) in activity_states.into_iter().enumerate() {
+            let mut row = activity(&owner, &format!("activity-{index}"), index as u64 + 1);
+            row.spec.state = StatePath::root();
+            row.spec.input = json!({"nested": {"items": [1, 2]}, "empty": null});
+            row.spec.variables = Map::from_iter([("v".to_string(), json!("value"))]);
+            row.spec.stop = Some(StopCause::Terminate(termination.clone()));
+            row.status.state = state;
+            row.status.runtime = runtimes[index % runtimes.len()].clone();
+            assert_round_trip(&row);
+        }
+
+        for value in [0, 1, u64::MAX] {
+            let encoded = encode_counter(value);
+            assert_eq!(
+                decode_counter(&encoded, "cursor").expect("the counter decodes"),
+                value
+            );
+        }
     }
 }
