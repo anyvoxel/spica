@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use tokio::sync::watch;
@@ -9,7 +10,7 @@ use spica_protocol::{ObjectKey, ObjectKind, RawObjectRef};
 
 /// The owner scope one owner-filtered listing observed, keyed by the listed kind and the owner's exact
 /// incarnation so a recreated owner does not collide with the objects it replaced.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct OwnerLock {
     kind: ObjectKind,
     owner: RawObjectRef,
@@ -128,73 +129,165 @@ impl TxnSignal {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Phase {
-    Running,
-    Pending,
-}
-
-struct TrackedTxn {
-    snapshot: Lsn,
-    reads: ReadSet,
-    writes: WriteSet,
-    phase: Phase,
+struct PendingTxn {
+    reads: Arc<ReadSet>,
+    writes: Arc<WriteSet>,
     signal: Arc<TxnSignal>,
 }
 
 #[derive(Default)]
-struct State {
-    next_id: u64,
-    txns: BTreeMap<u64, TrackedTxn>,
-    history: BTreeMap<Lsn, WriteSet>,
-    applied_through: Lsn,
+struct Frontier {
+    keys: HashMap<ObjectKey, Lsn>,
+    kinds: HashMap<ObjectKind, (Lsn, ObjectKey)>,
+    owners: HashMap<OwnerLock, (Lsn, ObjectKey)>,
 }
 
-impl State {
-    fn prune_history(&mut self) {
-        let floor = if self.txns.is_empty() {
-            self.applied_through
-        } else {
-            self.txns
-                .values()
-                .map(|txn| txn.snapshot)
-                .min()
-                .unwrap_or(self.applied_through)
-        };
-        while let Some((&lsn, _)) = self.history.first_key_value() {
-            if lsn <= floor {
-                self.history.pop_first();
-            } else {
-                break;
+impl Frontier {
+    fn record(&mut self, lsn: Lsn, writes: &WriteSet) {
+        for key in writes.keys() {
+            self.keys.insert(key.clone(), lsn);
+            self.kinds
+                .entry(key.kind)
+                .and_modify(|entry| {
+                    if lsn > entry.0 {
+                        *entry = (lsn, key.clone());
+                    }
+                })
+                .or_insert_with(|| (lsn, key.clone()));
+        }
+        for (owner, key) in writes.owners() {
+            self.owners
+                .entry(owner.clone())
+                .and_modify(|entry| {
+                    if lsn > entry.0 {
+                        *entry = (lsn, key.clone());
+                    }
+                })
+                .or_insert_with(|| (lsn, key.clone()));
+        }
+    }
+
+    fn forget(&mut self, lsn: Lsn, writes: &WriteSet) {
+        for key in writes.keys() {
+            if self.keys.get(key) == Some(&lsn) {
+                self.keys.remove(key);
+            }
+            if matches!(self.kinds.get(&key.kind), Some((recorded, _)) if *recorded == lsn) {
+                self.kinds.remove(&key.kind);
+            }
+        }
+        for owner in writes.owners().keys() {
+            if matches!(self.owners.get(owner), Some((recorded, _)) if *recorded == lsn) {
+                self.owners.remove(owner);
             }
         }
     }
 
-    fn committed_conflict(
+    fn conflict(
         &self,
         snapshot: Lsn,
         reads: &ReadSet,
         writes: &WriteSet,
     ) -> Option<(ObjectKey, Lsn)> {
-        let mut conflict = None;
-        for (&lsn, written) in self.history.range((
-            std::ops::Bound::Excluded(snapshot),
-            std::ops::Bound::Unbounded,
-        )) {
-            for key in written.keys() {
-                if writes.keys().contains(key)
-                    || reads.keys().contains(key)
-                    || reads.kinds().contains(&key.kind)
-                {
-                    conflict = Some((key.clone(), lsn));
-                    break;
-                }
+        let mut conflict: Option<(ObjectKey, Lsn)> = None;
+        let mut consider = |lsn: Lsn, key: &ObjectKey| {
+            if lsn <= snapshot {
+                return;
             }
-            if conflict.is_none() {
-                conflict = owner_conflict(reads, written).map(|key| (key, lsn));
+            if conflict.as_ref().is_none_or(|(_, current)| lsn > *current) {
+                conflict = Some((key.clone(), lsn));
+            }
+        };
+        for key in writes.keys() {
+            if let Some(&lsn) = self.keys.get(key) {
+                consider(lsn, key);
+            }
+        }
+        for key in reads.keys() {
+            if let Some(&lsn) = self.keys.get(key) {
+                consider(lsn, key);
+            }
+        }
+        for kind in reads.kinds() {
+            if let Some((lsn, key)) = self.kinds.get(kind) {
+                consider(*lsn, key);
+            }
+        }
+        for owner in reads.owners() {
+            if let Some((lsn, key)) = self.owners.get(owner) {
+                consider(*lsn, key);
             }
         }
         conflict
+    }
+}
+
+#[derive(Default)]
+struct State {
+    pending: BTreeMap<u64, PendingTxn>,
+    history: BTreeMap<Lsn, Arc<WriteSet>>,
+    frontier: Frontier,
+}
+
+impl State {
+    fn prune_history(&mut self, floor: Lsn) {
+        while let Some((&lsn, _)) = self.history.first_key_value() {
+            if lsn > floor {
+                break;
+            }
+            let (lsn, writes) = self
+                .history
+                .pop_first()
+                .expect("the first history entry exists");
+            self.frontier.forget(lsn, &writes);
+        }
+    }
+}
+
+#[derive(Default)]
+struct SnapshotRetention {
+    snapshots: Mutex<BTreeMap<Lsn, usize>>,
+}
+
+impl SnapshotRetention {
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<Lsn, usize>> {
+        self.snapshots
+            .lock()
+            .expect("the snapshot retention lock is never poisoned")
+    }
+
+    fn pin(self: &Arc<Self>, snapshot: Lsn) -> SnapshotPin {
+        *self.lock().entry(snapshot).or_insert(0) += 1;
+        SnapshotPin {
+            retention: Arc::clone(self),
+            snapshot,
+        }
+    }
+
+    fn floor(&self, applied: Lsn) -> Lsn {
+        self.lock()
+            .first_key_value()
+            .map(|(snapshot, _)| *snapshot)
+            .unwrap_or(applied)
+    }
+}
+
+struct SnapshotPin {
+    retention: Arc<SnapshotRetention>,
+    snapshot: Lsn,
+}
+
+impl Drop for SnapshotPin {
+    fn drop(&mut self) {
+        let mut snapshots = self.retention.lock();
+        let Some(count) = snapshots.get_mut(&self.snapshot) else {
+            return;
+        };
+        if *count == 1 {
+            snapshots.remove(&self.snapshot);
+        } else {
+            *count -= 1;
+        }
     }
 }
 
@@ -209,20 +302,32 @@ enum ReserveOutcome {
 
 /// Validates and records commits against the projection's snapshot view.
 ///
-/// The first conflicting session to reserve owns the log order; a later one waits for that reservation to
-/// settle. Committed history is kept until no active snapshot can observe it, and no commit waits while
+/// Validation follows the exact log-prefix order, not merely serializability or SSI: any committed
+/// or pending write overlapping the read/write scopes after the transaction's snapshot conflicts,
+/// even when an alternate serial order would avoid a cycle. Log order is the serialization order;
+/// admitting a transaction after a concurrent write it never observed could leak state, such as
+/// deleting an owner after a child insert missed by an empty-list check. Pending reservations
+/// preserve this hold across append, and the first conflicting session owns the log order.
+///
+/// Committed history is kept until no active snapshot can observe it, and no commit waits while
 /// holding the state lock.
 pub(crate) struct Committer {
+    retention: Arc<SnapshotRetention>,
     state: Mutex<State>,
     applied: watch::Sender<Lsn>,
+    applied_through: AtomicU64,
+    next_id: AtomicU64,
 }
 
 impl Committer {
     pub(crate) fn new() -> Self {
         let (applied, _) = watch::channel(Lsn::INVALID);
         Self {
+            retention: Arc::new(SnapshotRetention::default()),
             state: Mutex::new(State::default()),
             applied,
+            applied_through: AtomicU64::new(Lsn::INVALID.as_u64()),
+            next_id: AtomicU64::new(0),
         }
     }
 
@@ -233,58 +338,32 @@ impl Committer {
     }
 
     pub(crate) fn track(self: &Arc<Self>, snapshot: Lsn) -> ActiveTransaction {
-        let signal = TxnSignal::new();
-        let mut state = self.lock();
-        state.next_id += 1;
-        let id = state.next_id;
-        state.txns.insert(
-            id,
-            TrackedTxn {
-                snapshot,
-                reads: ReadSet::default(),
-                writes: WriteSet::default(),
-                phase: Phase::Running,
-                signal: Arc::clone(&signal),
-            },
-        );
         ActiveTransaction {
-            committer: Some(Arc::clone(self)),
-            id,
             snapshot,
-            signal,
-            read_set: ReadSet::default(),
-            write_set: WriteSet::default(),
+            _pin: self.retention.pin(snapshot),
+            reads: None,
+            writes: None,
         }
-    }
-
-    fn rollback(&self, id: u64) {
-        let mut state = self.lock();
-        if let Some(entry) = state.txns.remove(&id) {
-            entry.signal.rollback();
-        }
-        state.prune_history();
     }
 
     /// Validate a reconcile's final read and write sets. The first conflicting commit that reserves owns
     /// the log order; a later one waits for it to settle before retrying.
     pub(crate) async fn reserve(
         self: Arc<Self>,
-        mut active: ActiveTransaction,
+        active: ActiveTransaction,
     ) -> Result<Reservation, Conflict> {
-        let mut id = active.id;
-        let snapshot = active.snapshot;
-        let mut signal = Arc::clone(&active.signal);
-        let reads = std::mem::take(&mut active.read_set);
-        let writes = std::mem::take(&mut active.write_set);
-        active.disarm();
-        let fallback = writes
-            .keys()
-            .iter()
-            .chain(reads.keys().iter())
-            .next()
-            .cloned();
+        let ActiveTransaction {
+            snapshot,
+            _pin,
+            reads,
+            writes,
+        } = active;
+        let reads = reads.unwrap_or_else(|| Arc::new(ReadSet::default()));
+        let writes = writes.unwrap_or_else(|| Arc::new(WriteSet::default()));
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let signal = TxnSignal::new();
         loop {
-            match self.reserve_now(id, snapshot, &reads, &writes, &signal, fallback.clone()) {
+            match self.reserve_now(id, snapshot, &reads, &writes, &signal) {
                 ReserveOutcome::Ready(reservation) => return Ok(reservation),
                 ReserveOutcome::Conflict(conflict) => return Err(conflict),
                 ReserveOutcome::Wait {
@@ -296,12 +375,7 @@ impl Committer {
                         return Err(Conflict { key, retry_after });
                     }
                     // The pending commit is already visible in this transaction's snapshot, so the
-                    // reconcile read rows that include it; reserve again under a fresh tracker entry.
-                    let mut retry = self.track(snapshot);
-                    retry.set_sets(reads.clone(), writes.clone());
-                    id = retry.id;
-                    signal = Arc::clone(&retry.signal);
-                    retry.disarm();
+                    // reconcile read rows that include it; validate the same sets again.
                     debug!(
                         txn = id,
                         %key,
@@ -317,24 +391,12 @@ impl Committer {
         self: &Arc<Self>,
         id: u64,
         snapshot: Lsn,
-        reads: &ReadSet,
-        writes: &WriteSet,
+        reads: &Arc<ReadSet>,
+        writes: &Arc<WriteSet>,
         signal: &Arc<TxnSignal>,
-        fallback: Option<ObjectKey>,
     ) -> ReserveOutcome {
         let mut state = self.lock();
-        if !state.txns.contains_key(&id) {
-            return ReserveOutcome::Conflict(Conflict {
-                key: fallback.expect("a conflict names a key"),
-                retry_after: Lsn::INVALID,
-            });
-        }
-
-        if let Some((key, lsn)) = state.committed_conflict(snapshot, reads, writes) {
-            if let Some(entry) = state.txns.remove(&id) {
-                entry.signal.rollback();
-            }
-            state.prune_history();
+        if let Some((key, lsn)) = state.frontier.conflict(snapshot, reads, writes) {
             debug!(txn = id, key = %key, retry_after = %lsn, "commit conflicts with committed history");
             return ReserveOutcome::Conflict(Conflict {
                 key,
@@ -342,19 +404,10 @@ impl Committer {
             });
         }
 
-        let wait = state
-            .txns
-            .iter()
-            .filter(|(other_id, entry)| **other_id != id && entry.phase == Phase::Pending)
-            .find_map(|(_, entry)| {
-                active_conflict(entry, reads, writes).map(|key| (key, Arc::clone(&entry.signal)))
-            });
-
+        let wait = state.pending.values().find_map(|entry| {
+            pending_conflict(entry, reads, writes).map(|key| (key, Arc::clone(&entry.signal)))
+        });
         if let Some((key, other_signal)) = wait {
-            if let Some(entry) = state.txns.remove(&id) {
-                entry.signal.rollback();
-            }
-            state.prune_history();
             debug!(txn = id, %key, "commit waits for an earlier pending session");
             return ReserveOutcome::Wait {
                 key,
@@ -362,52 +415,61 @@ impl Committer {
             };
         }
 
-        if let Some(entry) = state.txns.get_mut(&id) {
-            entry.reads = reads.clone();
-            entry.writes = writes.clone();
-            entry.phase = Phase::Pending;
-        }
-
+        state.pending.insert(
+            id,
+            PendingTxn {
+                reads: Arc::clone(reads),
+                writes: Arc::clone(writes),
+                signal: Arc::clone(signal),
+            },
+        );
         ReserveOutcome::Ready(Reservation {
             committer: Arc::clone(self),
             id,
-            writes: writes.clone(),
             signal: Arc::clone(signal),
             armed: true,
         })
     }
 
-    fn finish_commit(&self, id: u64, signal: &Arc<TxnSignal>, writes: &WriteSet, lsn: Lsn) {
+    fn finish_commit(&self, id: u64, signal: &Arc<TxnSignal>, lsn: Lsn) {
         let mut state = self.lock();
-        if state.txns.remove(&id).is_none() {
+        let Some(entry) = state.pending.remove(&id) else {
+            drop(state);
             debug!(txn = id, %lsn, "a reservation was no longer tracked at commit");
             signal.rollback();
-            state.prune_history();
             return;
-        }
-        state.history.insert(lsn, writes.clone());
-        signal.committed(lsn);
-        state.prune_history();
-        debug!(txn = id, %lsn, keys = writes.keys().len(), "committed transaction history");
+        };
+        state.frontier.record(lsn, &entry.writes);
+        state.history.insert(lsn, Arc::clone(&entry.writes));
+        let keys = entry.writes.keys().len();
+        let floor = self
+            .retention
+            .floor(Lsn::new(self.applied_through.load(Ordering::Acquire)));
+        state.prune_history(floor);
+        drop(state);
+        entry.signal.committed(lsn);
+        debug!(txn = id, %lsn, keys, "committed transaction history");
     }
 
     fn abort_pending(&self, id: u64) {
-        let mut state = self.lock();
-        if let Some(entry) = state.txns.remove(&id) {
+        let entry = self.lock().pending.remove(&id);
+        if let Some(entry) = entry {
             entry.signal.rollback();
         }
-        state.prune_history();
     }
 
     /// The applier applied every batch through `last_lsn`; sessions waiting for visibility can now retry.
     pub(crate) fn applied(&self, last_lsn: Lsn) {
-        let watermark = {
-            let mut state = self.lock();
-            state.applied_through = state.applied_through.max(last_lsn);
-            state.prune_history();
-            state.applied_through
-        };
-        let _ = self.applied.send_replace(watermark);
+        let target = last_lsn.as_u64();
+        if target <= self.applied_through.load(Ordering::Acquire) {
+            return;
+        }
+        self.applied.send_modify(|applied| {
+            if last_lsn > *applied {
+                *applied = last_lsn;
+            }
+        });
+        self.applied_through.fetch_max(target, Ordering::Release);
     }
 
     pub(crate) async fn wait_for_applied(&self, lsn: Lsn) {
@@ -433,7 +495,7 @@ fn owner_conflict(reads: &ReadSet, writes: &WriteSet) -> Option<ObjectKey> {
         .find_map(|(owner, key)| reads.owners().contains(owner).then(|| key.clone()))
 }
 
-fn active_conflict(entry: &TrackedTxn, reads: &ReadSet, writes: &WriteSet) -> Option<ObjectKey> {
+fn pending_conflict(entry: &PendingTxn, reads: &ReadSet, writes: &WriteSet) -> Option<ObjectKey> {
     writes
         .keys()
         .iter()
@@ -447,11 +509,8 @@ fn active_conflict(entry: &TrackedTxn, reads: &ReadSet, writes: &WriteSet) -> Op
                 .find(|key| reads.keys().contains(*key) || reads.kinds().contains(&key.kind))
                 .cloned()
         })
-        .or_else(|| owner_conflict(reads, &entry.writes))
+        .or_else(|| owner_conflict(reads, entry.writes.as_ref()))
         .or_else(|| {
-            if entry.phase != Phase::Pending {
-                return None;
-            }
             writes
                 .keys()
                 .iter()
@@ -459,42 +518,27 @@ fn active_conflict(entry: &TrackedTxn, reads: &ReadSet, writes: &WriteSet) -> Op
                     entry.reads.keys().contains(*key) || entry.reads.kinds().contains(&key.kind)
                 })
                 .cloned()
-                .or_else(|| owner_conflict(&entry.reads, writes))
+                .or_else(|| owner_conflict(entry.reads.as_ref(), writes))
         })
 }
 
 pub(crate) struct ActiveTransaction {
-    committer: Option<Arc<Committer>>,
-    id: u64,
     snapshot: Lsn,
-    signal: Arc<TxnSignal>,
-    read_set: ReadSet,
-    write_set: WriteSet,
+    _pin: SnapshotPin,
+    reads: Option<Arc<ReadSet>>,
+    writes: Option<Arc<WriteSet>>,
 }
 
 impl ActiveTransaction {
     pub(crate) fn set_sets(&mut self, reads: ReadSet, writes: WriteSet) {
-        self.read_set = reads;
-        self.write_set = writes;
-    }
-
-    fn disarm(&mut self) {
-        self.committer = None;
-    }
-}
-
-impl Drop for ActiveTransaction {
-    fn drop(&mut self) {
-        if let Some(committer) = self.committer.take() {
-            committer.rollback(self.id);
-        }
+        self.reads = Some(Arc::new(reads));
+        self.writes = Some(Arc::new(writes));
     }
 }
 
 pub(crate) struct Reservation {
     committer: Arc<Committer>,
     id: u64,
-    writes: WriteSet,
     signal: Arc<TxnSignal>,
     armed: bool,
 }
@@ -502,8 +546,7 @@ pub(crate) struct Reservation {
 impl Reservation {
     pub(crate) fn commit(mut self, lsn: Lsn) {
         self.armed = false;
-        self.committer
-            .finish_commit(self.id, &self.signal, &self.writes, lsn);
+        self.committer.finish_commit(self.id, &self.signal, lsn);
     }
 }
 
@@ -650,6 +693,36 @@ mod tests {
             .expect("a stale kind read conflicts");
         assert_eq!(conflict.key, job, "the latest conflicting commit wins");
         assert_eq!(conflict.retry_after, Lsn::new(4));
+    }
+
+    #[tokio::test]
+    async fn a_stale_commit_reports_the_latest_conflict_across_key_and_owner_scopes() {
+        let committer = Arc::new(Committer::new());
+        let flow = key(ObjectKind::Flow, "orders");
+        let job = key(ObjectKind::Job, "run-1-1");
+        let owner_lock = OwnerLock::new(ObjectKind::Job, owner(ObjectKind::Activity, "act-a", 11));
+        commit(&committer, writes(std::slice::from_ref(&flow)), Lsn::new(3)).await;
+        commit(
+            &committer,
+            writes_owned(&job, owner_lock.clone()),
+            Lsn::new(5),
+        )
+        .await;
+
+        let stale = track_with(
+            &committer,
+            Lsn::new(2),
+            reads_owners(&[owner_lock]),
+            writes(std::slice::from_ref(&flow)),
+        );
+        let conflict = committer
+            .clone()
+            .reserve(stale)
+            .await
+            .err()
+            .expect("both scopes conflict");
+        assert_eq!(conflict.key, job);
+        assert_eq!(conflict.retry_after, Lsn::new(5));
     }
 
     #[tokio::test]
@@ -964,31 +1037,63 @@ mod tests {
     #[tokio::test]
     async fn history_is_pruned_only_below_the_oldest_active_snapshot_or_applied_cursor() {
         let committer = Arc::new(Committer::new());
-        let flow = key(ObjectKind::Flow, "orders");
         let active = committer.track(Lsn::new(1));
-        commit(&committer, writes(std::slice::from_ref(&flow)), Lsn::new(4)).await;
-        assert!(committer.lock().history.contains_key(&Lsn::new(4)));
-
+        commit(
+            &committer,
+            writes(&[key(ObjectKind::Flow, "orders")]),
+            Lsn::new(4),
+        )
+        .await;
         committer.applied(Lsn::new(4));
+        commit(
+            &committer,
+            writes(&[key(ObjectKind::Flow, "billing")]),
+            Lsn::new(5),
+        )
+        .await;
         assert!(
             committer.lock().history.contains_key(&Lsn::new(4)),
             "an active snapshot still needs history above it"
         );
-        drop(active);
-        assert!(
-            committer.lock().history.is_empty(),
-            "with no active session the applied cursor prunes all of it"
-        );
 
-        commit(&committer, writes(&[flow]), Lsn::new(5)).await;
-        assert!(committer.lock().history.contains_key(&Lsn::new(5)));
-        committer.applied(Lsn::new(4));
-        assert!(
-            committer.lock().history.contains_key(&Lsn::new(5)),
-            "a committed batch not yet applied is retained"
-        );
+        drop(active);
+        commit(
+            &committer,
+            writes(&[key(ObjectKind::Flow, "shipping")]),
+            Lsn::new(6),
+        )
+        .await;
+        {
+            let state = committer.lock();
+            assert!(
+                !state.history.contains_key(&Lsn::new(4)),
+                "history at or below the applied cursor is pruned once no snapshot pins it"
+            );
+            assert!(
+                state.history.contains_key(&Lsn::new(5))
+                    && state.history.contains_key(&Lsn::new(6)),
+                "commits newer than the applied cursor are retained"
+            );
+            assert!(
+                !state
+                    .frontier
+                    .keys
+                    .contains_key(&key(ObjectKind::Flow, "orders")),
+                "pruned writes leave the frontier"
+            );
+        }
+
         committer.applied(Lsn::new(5));
-        assert!(committer.lock().history.is_empty());
+        commit(
+            &committer,
+            writes(&[key(ObjectKind::Flow, "inventory")]),
+            Lsn::new(7),
+        )
+        .await;
+        let state = committer.lock();
+        assert!(!state.history.contains_key(&Lsn::new(5)));
+        assert!(state.history.contains_key(&Lsn::new(6)));
+        assert!(state.history.contains_key(&Lsn::new(7)));
     }
 
     #[tokio::test]
