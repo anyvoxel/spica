@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_channel::{Receiver, Sender};
@@ -52,9 +52,13 @@ pub(crate) struct Scheduler<L: LogStream + ?Sized + 'static = dyn LogStream> {
 /// What the scheduler is tracking, all of it under one lock.
 #[derive(Default)]
 struct State {
-    /// Tasks waiting to run, in arrival order. Arrival order is what makes progress reproducible: the same
-    /// log and the same requests always produce the same sequence.
-    pending: VecDeque<Box<dyn Task>>,
+    /// Tasks waiting on each object, in arrival order. Arrival order is what makes progress
+    /// reproducible: the same log and the same requests always produce the same sequence.
+    waiting: HashMap<ObjectKey, VecDeque<WaitingTask>>,
+    /// The oldest waiting task of every object that is not occupied, keyed by its arrival sequence.
+    /// This is what makes dispatch pick the oldest candidate without touching the other queues.
+    ready: BTreeMap<u64, ObjectKey>,
+    next_sequence: u64,
     /// The objects tasks hold right now.
     running: HashSet<ObjectKey>,
     /// What an appended batch still owes: the object its writer holds until the batch's last LSN has
@@ -63,6 +67,11 @@ struct State {
     /// The highest batch-ending LSN the applier has applied. The applier can wake on the log's tail
     /// notification and apply a batch before its writer registers what it owes.
     applied_through: Lsn,
+}
+
+struct WaitingTask {
+    sequence: u64,
+    task: Box<dyn Task>,
 }
 
 impl<L: LogStream + ?Sized + 'static> Scheduler<L> {
@@ -82,7 +91,7 @@ impl<L: LogStream + ?Sized + 'static> Scheduler<L> {
     /// Put a task in the queue. Nothing is occupied yet: whether it can run is what [`assign`](Self::assign)
     /// decides.
     pub(crate) fn push(self: &Arc<Self>, task: Box<dyn Task>) {
-        self.lock().pending.push_back(task);
+        self.lock().enqueue(task);
         self.assign();
     }
 
@@ -148,25 +157,52 @@ impl<L: LogStream + ?Sized + 'static> Scheduler<L> {
 }
 
 impl State {
+    fn enqueue(&mut self, task: Box<dyn Task>) {
+        let sequence = self.next_sequence;
+        self.next_sequence += 1;
+        let key = task.key().clone();
+        let queue = self.waiting.entry(key.clone()).or_default();
+        let becomes_head = queue.is_empty();
+        queue.push_back(WaitingTask { sequence, task });
+        if becomes_head && !self.running.contains(&key) {
+            self.ready.insert(sequence, key);
+        }
+    }
+
     /// Take the oldest task whose object is free, occupying that object. `None` means everything queued
     /// conflicts with something already running.
     fn dispatch(&mut self) -> Option<Box<dyn Task>> {
-        // A refused task keeps its place, so nothing overtakes it past a conflict still being resolved.
-        let free = self
-            .pending
-            .iter()
-            .position(|task| !self.running.contains(task.key()))?;
-        let task = self
-            .pending
-            .remove(free)
-            .expect("the index came from this queue");
-        self.running.insert(task.key().clone());
-        Some(task)
+        let (sequence, key) = self.ready.pop_first()?;
+        let queue = self
+            .waiting
+            .get_mut(&key)
+            .expect("a ready entry always has a waiting queue");
+        let waiting = queue
+            .pop_front()
+            .expect("a ready entry always names a waiting task");
+        debug_assert_eq!(waiting.sequence, sequence);
+        if queue.is_empty() {
+            self.waiting.remove(&key);
+        }
+        self.running.insert(key);
+        Some(waiting.task)
     }
 
     /// Give an object back. `false` means it was not occupied, so nothing became runnable.
     fn release(&mut self, key: &ObjectKey) -> bool {
-        self.running.remove(key)
+        if !self.running.remove(key) {
+            return false;
+        }
+        self.wake(key);
+        true
+    }
+
+    /// Make the oldest task still waiting on a now-free object a dispatch candidate.
+    fn wake(&mut self, key: &ObjectKey) {
+        if let Some(sequence) = self.waiting.get(key).and_then(|queue| queue.front()) {
+            let sequence = sequence.sequence;
+            self.ready.insert(sequence, key.clone());
+        }
     }
 
     /// Give back the object the batch ending at `last_lsn` owes. `false` means it owed nothing, so
@@ -174,7 +210,7 @@ impl State {
     fn applied(&mut self, last_lsn: Lsn) -> bool {
         self.applied_through = self.applied_through.max(last_lsn);
         match self.owed.remove(&last_lsn) {
-            Some(key) => self.running.remove(&key),
+            Some(key) => self.release(&key),
             None => false,
         }
     }
@@ -183,7 +219,10 @@ impl State {
 #[cfg(test)]
 mod tests {
     use async_channel::Receiver;
+    use async_trait::async_trait;
 
+    use crate::error::ExecutionError;
+    use crate::runtime::ReconcileCtx;
     use crate::testing::{NoopTask, TestSeams, flow_key, handed_out};
 
     use super::*;
@@ -287,6 +326,117 @@ mod tests {
         assert!(
             handed_out(&runnable_tasks).is_none(),
             "the occupant keeps the object"
+        );
+    }
+
+    /// A task that records when it is dropped, so tests can tell tasks for the same object apart.
+    struct DroppedInOrder {
+        key: ObjectKey,
+        id: u32,
+        dropped: Arc<Mutex<Vec<u32>>>,
+    }
+
+    impl DroppedInOrder {
+        fn new(key: ObjectKey, id: u32, dropped: &Arc<Mutex<Vec<u32>>>) -> Self {
+            Self {
+                key,
+                id,
+                dropped: Arc::clone(dropped),
+            }
+        }
+    }
+
+    impl Drop for DroppedInOrder {
+        fn drop(&mut self) {
+            self.dropped
+                .lock()
+                .expect("the recorder lock is never poisoned")
+                .push(self.id);
+        }
+    }
+
+    #[async_trait]
+    impl Task for DroppedInOrder {
+        fn key(&self) -> &ObjectKey {
+            &self.key
+        }
+
+        async fn reconcile(&self, _ctx: &mut ReconcileCtx<'_>) -> Result<(), ExecutionError> {
+            Ok(())
+        }
+    }
+
+    /// Tasks targeting the same object keep their arrival order once the object is released.
+    #[test]
+    fn tasks_for_one_object_wait_in_arrival_order() {
+        let dropped = Arc::new(Mutex::new(Vec::new()));
+        let key = flow_key("c");
+        let mut state = State::default();
+        state.enqueue(Box::new(DroppedInOrder::new(key.clone(), 1, &dropped)));
+        drop(state.dispatch().expect("the object is free"));
+
+        state.enqueue(Box::new(DroppedInOrder::new(key.clone(), 2, &dropped)));
+        state.enqueue(Box::new(DroppedInOrder::new(key.clone(), 3, &dropped)));
+        assert!(
+            state.dispatch().is_none(),
+            "waiting tasks must not run while the object is occupied"
+        );
+
+        assert!(state.release(&key));
+        drop(
+            state
+                .dispatch()
+                .expect("releasing wakes the oldest waiting task"),
+        );
+        assert!(
+            state.dispatch().is_none(),
+            "dispatching the first task occupies the object again"
+        );
+
+        assert!(state.release(&key));
+        drop(
+            state
+                .dispatch()
+                .expect("releasing wakes the next waiting task"),
+        );
+        assert_eq!(
+            *dropped.lock().expect("the recorder lock is never poisoned"),
+            [1, 2, 3]
+        );
+    }
+
+    /// Releasing several objects before dispatch resumes picks the older waiting task across all of them.
+    #[test]
+    fn the_oldest_waiting_task_dispatches_across_objects() {
+        let dropped = Arc::new(Mutex::new(Vec::new()));
+        let c = flow_key("c");
+        let other = flow_key("other");
+        let mut state = State::default();
+
+        state.enqueue(Box::new(DroppedInOrder::new(c.clone(), 1, &dropped)));
+        drop(state.dispatch().expect("c is free"));
+        state.enqueue(Box::new(DroppedInOrder::new(c.clone(), 2, &dropped)));
+        state.enqueue(Box::new(DroppedInOrder::new(c.clone(), 3, &dropped)));
+        state.enqueue(Box::new(DroppedInOrder::new(other.clone(), 4, &dropped)));
+        state.enqueue(Box::new(DroppedInOrder::new(other.clone(), 5, &dropped)));
+        drop(state.dispatch().expect("other is free"));
+        assert!(
+            state.dispatch().is_none(),
+            "both objects are occupied by their first tasks"
+        );
+
+        assert!(state.release(&other));
+        assert!(state.release(&c));
+        drop(state.dispatch().expect("the oldest free task is next"));
+        drop(
+            state
+                .dispatch()
+                .expect("the other released object has a waiting task"),
+        );
+        assert_eq!(
+            *dropped.lock().expect("the recorder lock is never poisoned"),
+            [1, 4, 2, 5],
+            "the oldest free task wins, and the second task of an object waits for it again"
         );
     }
 }
