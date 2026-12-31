@@ -12,8 +12,9 @@ use spica_engine::{
 use spica_protocol::{ActivityRuntime, TerminationCode};
 
 use spica_testing::{
-    ActivityLookup, activity_until, engine, execution_gone, execution_until, flow_once_at,
-    job_until, log_events, open_log, open_storage, read_event,
+    ActivityLookup, activity_until, consumed_objects_gone, engine, execution_gone, execution_until,
+    flow_once_at, job_until, log_events, logged_activity, logged_fiber, open_log, open_storage,
+    read_event,
 };
 
 /// A Pass that ends the run and passes its input through: an Execution of it hands its input to the
@@ -312,7 +313,7 @@ async fn deletions_of(logstream: &Arc<dyn LogStream>, execution: &str) -> (usize
 /// incarnation, so the row itself carries only the version reference.
 #[tokio::test]
 async fn a_created_execution_names_the_version_it_runs() {
-    let (engine, _, _dirs) = engine().await;
+    let (engine, logstream, _dirs) = engine().await;
     engine
         .create_flow("orders", INITIAL)
         .await
@@ -370,13 +371,10 @@ async fn a_created_execution_names_the_version_it_runs() {
     let executions = engine.list_executions().await.expect("the read succeeds");
     assert_eq!(executions, [completed]);
 
-    let activities = engine
-        .list_activities("run-1")
-        .await
-        .expect("the read succeeds");
-    assert_eq!(activities.len(), 1, "the run has one step");
+    consumed_objects_gone(&engine, "run-1").await;
+    let activity = logged_activity(&logstream, "run-1", "Init").await;
     assert_eq!(
-        activities[0].spec.execution,
+        activity.spec.execution,
         created.meta.reference(),
         "the step carries the run it belongs to"
     );
@@ -456,7 +454,7 @@ async fn an_execution_pins_the_version_it_was_created_with() {
 /// makes a Pass a run rather than a row.
 #[tokio::test]
 async fn a_run_hands_its_input_to_the_start_state_and_reads_its_output_back() {
-    let (engine, _, _dirs) = engine().await;
+    let (engine, logstream, _dirs) = engine().await;
     engine
         .create_flow("orders", INITIAL)
         .await
@@ -480,11 +478,7 @@ async fn a_run_hands_its_input_to_the_start_state_and_reads_its_output_back() {
         })
     );
 
-    let activity = engine
-        .activity("run-1", "Init")
-        .await
-        .expect("the read succeeds")
-        .expect("the run activated its start state");
+    let activity = logged_activity(&logstream, "run-1", "Init").await;
     let ActivityState::Completed { output, .. } = &activity.status.state else {
         panic!("the start state completed");
     };
@@ -494,11 +488,7 @@ async fn a_run_hands_its_input_to_the_start_state_and_reads_its_output_back() {
     );
     assert_eq!(activity.spec.input, json!({"order": "a"}));
     assert_eq!(output, &json!({"order": "a"}));
-    let frame = engine
-        .get_fiber("run-1")
-        .await
-        .expect("the read succeeds")
-        .expect("the run opened its frame");
+    let frame = logged_fiber(&logstream, "run-1").await;
     let owner = &activity.meta.owner;
     assert_eq!(
         owner.uid(),
@@ -565,7 +555,7 @@ async fn a_jsonata_output_is_evaluated_by_the_run() {
 /// entered with back as the run's result.
 #[tokio::test]
 async fn a_succeed_state_ends_the_run_with_the_input_passed_through() {
-    let (engine, _, _dirs) = engine().await;
+    let (engine, logstream, _dirs) = engine().await;
     engine
         .create_flow("orders", SUCCEED_STATE)
         .await
@@ -587,11 +577,7 @@ async fn a_succeed_state_ends_the_run_with_the_input_passed_through() {
             output: json!({"order": "a"})
         })
     );
-    let activity = engine
-        .activity("run-1", "Init")
-        .await
-        .expect("the read succeeds")
-        .expect("the run activated its start state");
+    let activity = logged_activity(&logstream, "run-1", "Init").await;
     let ActivityState::Completed {
         output,
         continuation,
@@ -640,7 +626,7 @@ async fn a_run_reaches_a_succeed_state_through_next() {
         "Init":{"Type":"Pass","Next":"Done"},
         "Done":{"Type":"Succeed"}
     }}"#;
-    let (engine, _, _dirs) = engine().await;
+    let (engine, logstream, _dirs) = engine().await;
     engine
         .create_flow("orders", CHAIN)
         .await
@@ -662,11 +648,7 @@ async fn a_run_reaches_a_succeed_state_through_next() {
             output: json!({"order": "a"})
         })
     );
-    let done = engine
-        .activity("run-1", "Done")
-        .await
-        .expect("the read succeeds")
-        .expect("the run activated the next state");
+    let done = logged_activity(&logstream, "run-1", "Done").await;
     let ActivityState::Completed { continuation, .. } = &done.status.state else {
         panic!("the succeed state completed");
     };
@@ -716,7 +698,7 @@ async fn a_run_follows_next_to_the_end() {
         "Init":{"Type":"Pass","Output":{"order":"{% $states.input.order %}"},"Next":"After"},
         "After":{"Type":"Pass","Output":{"memo":"{% $states.input.order & \"-done\" %}"},"End":true}
     }}"#;
-    let (engine, _, _dirs) = engine().await;
+    let (engine, logstream, _dirs) = engine().await;
     engine
         .create_flow("orders", CHAIN)
         .await
@@ -738,11 +720,7 @@ async fn a_run_follows_next_to_the_end() {
             output: json!({"memo": "a-done"})
         })
     );
-    let init = engine
-        .activity("run-1", "Init")
-        .await
-        .expect("the read succeeds")
-        .expect("the start state ran");
+    let init = logged_activity(&logstream, "run-1", "Init").await;
     let ActivityState::Completed { continuation, .. } = &init.status.state else {
         panic!("the start state completed");
     };
@@ -750,11 +728,7 @@ async fn a_run_follows_next_to_the_end() {
         continuation,
         &Continuation::Next(spica_asl::StatePath::root().state("After"))
     );
-    let after = engine
-        .activity("run-1", "After")
-        .await
-        .expect("the read succeeds")
-        .expect("the run activated the next state");
+    let after = logged_activity(&logstream, "run-1", "After").await;
     let ActivityState::Completed { output, .. } = &after.status.state else {
         panic!("the next state completed");
     };
@@ -770,7 +744,7 @@ async fn an_assignment_is_in_scope_for_the_states_that_follow() {
         "Init":{"Type":"Pass","Assign":{"memo":"{% $states.input.order & \"-memo\" %}"},"Next":"After"},
         "After":{"Type":"Pass","Output":{"memo":"{% $memo %}"},"End":true}
     }}"#;
-    let (engine, _, _dirs) = engine().await;
+    let (engine, logstream, _dirs) = engine().await;
     engine
         .create_flow("orders", CHAIN)
         .await
@@ -792,21 +766,13 @@ async fn an_assignment_is_in_scope_for_the_states_that_follow() {
             output: json!({"memo": "a-memo"})
         })
     );
-    let frame = engine
-        .get_fiber("run-1")
-        .await
-        .expect("the read succeeds")
-        .expect("the run opened its frame");
+    let frame = logged_fiber(&logstream, "run-1").await;
     assert_eq!(
         frame.status.variables.get("memo"),
         Some(&json!("a-memo")),
         "the frame keeps the variables its states assigned"
     );
-    let init = engine
-        .activity("run-1", "Init")
-        .await
-        .expect("the read succeeds")
-        .expect("the start state ran");
+    let init = logged_activity(&logstream, "run-1", "Init").await;
     let ActivityState::Completed { assigned, .. } = &init.status.state else {
         panic!("the start state completed");
     };
@@ -814,11 +780,7 @@ async fn an_assignment_is_in_scope_for_the_states_that_follow() {
         assigned.as_ref().expect("Init assigned").get("memo"),
         Some(&json!("a-memo"))
     );
-    let after = engine
-        .activity("run-1", "After")
-        .await
-        .expect("the read succeeds")
-        .expect("the run activated the next state");
+    let after = logged_activity(&logstream, "run-1", "After").await;
     assert_eq!(
         after.spec.variables.get("memo"),
         Some(&json!("a-memo")),
@@ -1165,7 +1127,7 @@ async fn a_task_timeout_fails_the_attempt_even_while_a_worker_holds_the_job() {
 /// stopped and the Execution ends Terminated with the timeout code.
 #[tokio::test]
 async fn a_state_machine_timeout_terminates_the_run() {
-    let (engine, _, _dirs) = engine().await;
+    let (engine, logstream, _dirs) = engine().await;
     engine
         .create_flow("orders", EXECUTION_TIMEOUT)
         .await
@@ -1194,11 +1156,7 @@ async fn a_state_machine_timeout_terminates_the_run() {
         termination.reason
     );
 
-    let activity = engine
-        .activity("run-1", "Init")
-        .await
-        .expect("the read succeeds")
-        .expect("the wait ran");
+    let activity = logged_activity(&logstream, "run-1", "Init").await;
     let ActivityState::Terminated { termination } = &activity.status.state else {
         panic!("the activity was terminated: {:?}", activity.status.state);
     };
@@ -1252,7 +1210,7 @@ async fn a_restart_rearms_a_run_from_its_deadline() {
 /// output and assigned variable.
 #[tokio::test]
 async fn a_wait_state_suspends_until_its_deadline_then_continues() {
-    let (engine, _, _dirs) = engine().await;
+    let (engine, logstream, _dirs) = engine().await;
     engine
         .create_flow("orders", WAIT_WITH_NEXT)
         .await
@@ -1287,11 +1245,7 @@ async fn a_wait_state_suspends_until_its_deadline_then_continues() {
             output: json!({"order": "a", "memo": "waited"})
         })
     );
-    let init = engine
-        .activity("run-1", "Init")
-        .await
-        .expect("the read succeeds")
-        .expect("the wait ran");
+    let init = logged_activity(&logstream, "run-1", "Init").await;
     let ActivityState::Completed {
         output,
         continuation,
@@ -1309,15 +1263,26 @@ async fn a_wait_state_suspends_until_its_deadline_then_continues() {
         assigned.as_ref().expect("the wait assigned").get("memo"),
         Some(&json!("waited"))
     );
+    let completed_at = log_events(&logstream)
+        .await
+        .into_iter()
+        .filter_map(|event| match &event.object {
+            Object::Activity(activity)
+                if activity.meta.name.base().as_str() == "run-1"
+                    && activity.spec.state.state_name() == "Init"
+                    && matches!(activity.status.state, ActivityState::Completed { .. }) =>
+            {
+                Some(event.timestamp)
+            }
+            _ => None,
+        })
+        .min()
+        .expect("the log recorded when the wait completed");
     assert!(
-        init.meta.updated_at >= until,
+        completed_at >= until,
         "the wait completed no earlier than its deadline"
     );
-    let after = engine
-        .activity("run-1", "After")
-        .await
-        .expect("the read succeeds")
-        .expect("the next state ran after the wait");
+    let after = logged_activity(&logstream, "run-1", "After").await;
     let ActivityState::Completed { output, .. } = &after.status.state else {
         panic!("the next state completed");
     };
@@ -1332,7 +1297,7 @@ async fn a_wait_that_is_already_due_completes_without_suspending() {
         (WAIT_ZERO, json!({}), json!({"waited": true})),
         (WAIT_EXPRESSION, json!({"delay": 0}), json!({"delay": 0})),
     ] {
-        let (engine, _, _dirs) = engine().await;
+        let (engine, logstream, _dirs) = engine().await;
         engine
             .create_flow("orders", definition)
             .await
@@ -1352,11 +1317,7 @@ async fn a_wait_that_is_already_due_completes_without_suspending() {
             ExecutionState::Completed(Completion::Succeeded { output: expected }),
             "{definition}"
         );
-        let activity = engine
-            .activity("run-1", "Init")
-            .await
-            .expect("the read succeeds")
-            .expect("the wait ran");
+        let activity = logged_activity(&logstream, "run-1", "Init").await;
         let ActivityState::Completed { continuation, .. } = &activity.status.state else {
             panic!("the wait completed");
         };
@@ -1367,7 +1328,7 @@ async fn a_wait_that_is_already_due_completes_without_suspending() {
 /// Cancelling an execution while its Activity waits ends the wait without writing an outcome.
 #[tokio::test]
 async fn cancelling_an_execution_while_it_waits_cancels_its_activity() {
-    let (engine, _, _dirs) = engine().await;
+    let (engine, logstream, _dirs) = engine().await;
     engine
         .create_flow("orders", WAIT_LONG)
         .await
@@ -1392,16 +1353,13 @@ async fn cancelling_an_execution_while_it_waits_cancels_its_activity() {
     .await;
     assert_eq!(cancelled.status.state, ExecutionState::Cancelled);
 
-    let activity = engine
-        .activity("run-1", "Init")
-        .await
-        .expect("the read succeeds")
-        .expect("the waiting activity stays readable until deletion");
+    let activity = logged_activity(&logstream, "run-1", "Init").await;
     assert_eq!(
         activity.status.state,
         ActivityState::Cancelled,
         "a stop while waiting cancels the wait instead of completing it"
     );
+    consumed_objects_gone(&engine, "run-1").await;
 }
 
 /// A restart rebuilds a waiting Activity from its row and re-arms the timer, so its wait still completes
@@ -1411,7 +1369,7 @@ async fn a_restart_rearms_a_waiting_activity_from_its_deadline() {
     let log_dir = tempfile::tempdir().expect("a temporary directory is available");
     let storage_dir = tempfile::tempdir().expect("a temporary directory is available");
     let recovered_storage_dir = tempfile::tempdir().expect("a temporary directory is available");
-    let logstream = open_log(&log_dir);
+    let logstream: Arc<dyn LogStream> = open_log(&log_dir);
     let engine = EngineBuilder::new(Arc::clone(&logstream), open_storage(&storage_dir))
         .build()
         .await
@@ -1456,26 +1414,38 @@ async fn a_restart_rearms_a_waiting_activity_from_its_deadline() {
             output: json!({"order": "a"})
         })
     );
-    let activity = recovered
-        .activity("run-1", "Init")
-        .await
-        .expect("the read succeeds")
-        .expect("the replay rebuilt the activity");
+    let activity = logged_activity(&logstream, "run-1", "Init").await;
     let ActivityState::Completed { continuation, .. } = &activity.status.state else {
         panic!("the wait completed after the restart");
     };
     assert_eq!(continuation, &Continuation::End(Ending::Succeed));
+    let completed_at = log_events(&logstream)
+        .await
+        .into_iter()
+        .filter_map(|event| match &event.object {
+            Object::Activity(activity)
+                if activity.meta.name.base().as_str() == "run-1"
+                    && activity.spec.state.state_name() == "Init"
+                    && matches!(activity.status.state, ActivityState::Completed { .. }) =>
+            {
+                Some(event.timestamp)
+            }
+            _ => None,
+        })
+        .min()
+        .expect("the log recorded when the wait completed");
     assert!(
-        activity.meta.updated_at >= until,
+        completed_at >= until,
         "the restarted wait completed no earlier than its recorded deadline"
     );
+    consumed_objects_gone(&recovered, "run-1").await;
 }
 
 /// A `Fail` state completes the run as a failure with the error and cause it declared, and its Activity is a
 /// completed step — the definition's verdict travels in the ending, not in the step's state.
 #[tokio::test]
 async fn a_fail_state_completes_the_run_as_a_failure_with_its_error_and_cause() {
-    let (engine, _, _dirs) = engine().await;
+    let (engine, logstream, _dirs) = engine().await;
     engine
         .create_flow("orders", FAIL_STATE)
         .await
@@ -1502,11 +1472,7 @@ async fn a_fail_state_completes_the_run_as_a_failure_with_its_error_and_cause() 
         })
     );
 
-    let activity = engine
-        .activity("run-1", "Init")
-        .await
-        .expect("the read succeeds")
-        .expect("the run activated its start state");
+    let activity = logged_activity(&logstream, "run-1", "Init").await;
     let ActivityState::Completed { continuation, .. } = &activity.status.state else {
         panic!("the step completed: {:?}", activity.status.state);
     };
@@ -1523,7 +1489,7 @@ async fn a_fail_state_completes_the_run_as_a_failure_with_its_error_and_cause() 
 /// targets never run.
 #[tokio::test]
 async fn a_choice_picks_the_first_matching_rule() {
-    let (engine, _, _dirs) = engine().await;
+    let (engine, logstream, _dirs) = engine().await;
     engine
         .create_flow("orders", CHOICE_FIRST_MATCH)
         .await
@@ -1545,11 +1511,7 @@ async fn a_choice_picks_the_first_matching_rule() {
             output: json!({"path": "first"})
         })
     );
-    let init = engine
-        .activity("run-1", "Init")
-        .await
-        .expect("the read succeeds")
-        .expect("the run activated its start state");
+    let init = logged_activity(&logstream, "run-1", "Init").await;
     let ActivityState::Completed { continuation, .. } = &init.status.state else {
         panic!("the choice state completed");
     };
@@ -1558,11 +1520,15 @@ async fn a_choice_picks_the_first_matching_rule() {
         &Continuation::Next(spica_asl::StatePath::root().state("First"))
     );
     assert!(
-        engine
-            .activity("run-1", "Second")
+        !log_events(&logstream)
             .await
-            .expect("the read succeeds")
-            .is_none(),
+            .into_iter()
+            .any(|event| matches!(
+                event.object,
+                Object::Activity(activity)
+                    if activity.meta.name.base().as_str() == "run-1"
+                        && activity.spec.state.state_name() == "Second"
+            )),
         "the rule after the first match was never consulted"
     );
 }
@@ -1571,7 +1537,7 @@ async fn a_choice_picks_the_first_matching_rule() {
 /// next state sees the rule's value.
 #[tokio::test]
 async fn a_matched_rule_assigns_instead_of_the_state() {
-    let (engine, _, _dirs) = engine().await;
+    let (engine, logstream, _dirs) = engine().await;
     engine
         .create_flow("orders", CHOICE_RULE_ASSIGN)
         .await
@@ -1593,11 +1559,7 @@ async fn a_matched_rule_assigns_instead_of_the_state() {
             output: json!({"discount": 20.0})
         })
     );
-    let init = engine
-        .activity("run-1", "Init")
-        .await
-        .expect("the read succeeds")
-        .expect("the run activated its start state");
+    let init = logged_activity(&logstream, "run-1", "Init").await;
     let ActivityState::Completed { assigned, .. } = &init.status.state else {
         panic!("the choice state completed");
     };
@@ -2085,7 +2047,7 @@ async fn a_map_with_an_invalid_tolerated_failure_expression_fails_the_run() {
 /// `Cleanup` so the run fails promptly instead of waiting for its minute to pass.
 #[tokio::test]
 async fn a_map_terminates_waiting_items_when_tolerated_failures_are_exceeded() {
-    let (engine, _, _dirs) = engine().await;
+    let (engine, logstream, _dirs) = engine().await;
     engine
         .create_flow("orders", MAP_TOLERATED_FAILURE_WAIT)
         .await
@@ -2107,14 +2069,7 @@ async fn a_map_terminates_waiting_items_when_tolerated_failures_are_exceeded() {
     assert_eq!(error.as_deref(), Some("Boom"));
     assert_eq!(cause.as_deref(), Some("the item was rejected"));
 
-    let activities = engine
-        .list_activities("run-1")
-        .await
-        .expect("the read succeeds");
-    let waiting = activities
-        .iter()
-        .find(|activity| activity.spec.state.state_name() == "Wait")
-        .expect("the waiting item's Activity exists");
+    let waiting = logged_activity(&logstream, "run-1", "Wait").await;
     let ActivityState::Terminated { termination } = &waiting.status.state else {
         panic!(
             "the waiting item was terminated: {:?}",
@@ -2320,16 +2275,7 @@ async fn a_restart_rebuilds_executions_from_the_log() {
         matches!(execution.status.state, ExecutionState::Completed(_))
     })
     .await;
-    let activity = engine
-        .activity("run-1", "Init")
-        .await
-        .expect("the read succeeds")
-        .expect("the run activated its start state");
-    let frame = engine
-        .get_fiber("run-1")
-        .await
-        .expect("the read succeeds")
-        .expect("the run opened its frame");
+    consumed_objects_gone(&engine, "run-1").await;
     drop(engine);
 
     // A fresh projection: what comes back can only come from the log.
@@ -2345,23 +2291,21 @@ async fn a_restart_rebuilds_executions_from_the_log() {
         .expect("the read succeeds")
         .expect("the replay rebuilt the execution");
     assert_eq!(run, completed, "the row survived the restart unchanged");
-    let rebuilt = recovered
-        .activity("run-1", "Init")
-        .await
-        .expect("the read succeeds")
-        .expect("the replay rebuilt the activity");
-    assert_eq!(
-        rebuilt, activity,
-        "the activity survived the restart unchanged"
+    assert!(
+        recovered
+            .activity("run-1", "Init")
+            .await
+            .expect("the read succeeds")
+            .is_none(),
+        "the consumed activity stays removed after replay"
     );
-    let rebuilt_frame = recovered
-        .get_fiber("run-1")
-        .await
-        .expect("the read succeeds")
-        .expect("the replay rebuilt the frame");
-    assert_eq!(
-        rebuilt_frame, frame,
-        "the frame survived the restart unchanged"
+    assert!(
+        recovered
+            .get_fiber("run-1")
+            .await
+            .expect("the read succeeds")
+            .is_none(),
+        "the consumed frame stays removed after replay"
     );
 }
 
@@ -2371,7 +2315,7 @@ async fn a_restart_rebuilds_executions_from_the_log() {
 async fn deleting_an_execution_removes_it_and_its_activity() {
     let (engine, logstream, _dirs) = engine().await;
     engine
-        .create_flow("orders", INITIAL)
+        .create_flow("orders", WAIT_LONG)
         .await
         .expect("the request is accepted");
     flow_once_at(&engine, "orders", 1).await;
@@ -2379,8 +2323,8 @@ async fn deleting_an_execution_removes_it_and_its_activity() {
         .create_execution("run-1", "orders", None, None)
         .await
         .expect("the request is accepted");
-    execution_until(&engine, "run-1", |execution| {
-        matches!(execution.status.state, ExecutionState::Completed(_))
+    activity_until(&engine, "run-1", "Init", |activity| {
+        matches!(activity.status.runtime, Some(ActivityRuntime::Wait(_)))
     })
     .await;
 
@@ -2437,7 +2381,7 @@ async fn deleting_an_absent_execution_is_refused() {
 /// Once the old run is gone, its name is free: a recreated run is a new incarnation, not the old row.
 #[tokio::test]
 async fn a_deleted_execution_name_can_be_reused() {
-    let (engine, _, _dirs) = engine().await;
+    let (engine, logstream, _dirs) = engine().await;
     engine
         .create_flow("orders", INITIAL)
         .await
@@ -2466,15 +2410,12 @@ async fn a_deleted_execution_name_can_be_reused() {
         matches!(execution.status.state, ExecutionState::Completed(_))
     })
     .await;
-    let activities = engine
-        .list_activities("run-1")
-        .await
-        .expect("the read succeeds");
-    assert_eq!(activities.len(), 1, "the recreated run has one step");
+    consumed_objects_gone(&engine, "run-1").await;
+    let activity = logged_activity(&logstream, "run-1", "Init").await;
     assert_eq!(
-        activities[0].spec.execution,
+        activity.spec.execution,
         recreated.meta.reference(),
-        "the step lists under the recreated run, not the deleted one"
+        "the step belongs to the recreated run, not the deleted one"
     );
 }
 

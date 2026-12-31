@@ -315,7 +315,12 @@ impl Task for ExecutionReconciler {
             && fiber.status.state.is_terminal()
         {
             return self
-                .update_state(ctx, execution, fiber.status.state.clone())
+                .update_state(
+                    ctx,
+                    execution,
+                    fiber.status.state.clone(),
+                    Some(fiber.clone()),
+                )
                 .await;
         }
         if matches!(execution.status.state, ExecutionState::Running) {
@@ -391,7 +396,7 @@ impl ExecutionReconciler {
         fiber: Option<Fiber>,
         cause: StopCause,
     ) -> Result<(), ExecutionError> {
-        if let Some(fiber) = fiber {
+        let consumed_fiber = if let Some(fiber) = fiber {
             if fiber.meta.deletion_timestamp.is_some() {
                 // The frame is on its way out, so handing it a stop would write an outcome the deletion is
                 // about to take away.
@@ -405,9 +410,13 @@ impl ExecutionReconciler {
             if !fiber.status.state.is_terminal() {
                 return self.start_to_stop_fiber(ctx, execution, fiber, cause).await;
             }
-        } else if execution.status.state.is_terminal() {
-            return Ok(());
-        }
+            Some(fiber)
+        } else {
+            if execution.status.state.is_terminal() {
+                return Ok(());
+            }
+            None
+        };
         // The cause decides the end, not the fiber's state: the stop was accepted while the run was still
         // running, so even a fiber that finished before the stop landed leaves the run cancelled — a caller
         // told the stop was accepted reads it as stopped.
@@ -417,7 +426,8 @@ impl ExecutionReconciler {
                 termination: termination.clone(),
             },
         };
-        self.update_state(ctx, execution, state).await
+        self.update_state(ctx, execution, state, consumed_fiber)
+            .await
     }
 
     /// Create the frame a running run has not got yet.
@@ -483,21 +493,40 @@ impl ExecutionReconciler {
     }
 
     /// Record the state the frame reached — or, when there is no frame, the state the stop itself implies —
-    /// on the run. A run already in that state writes nothing, which is what keeps a repeated look — an
-    /// apply, a restart — from appending a second completion.
+    /// on the run, and mark the terminal frame it consumed. A run already in that state does not repeat its
+    /// own write, which is what keeps a repeated look — an apply, a restart — from appending a second
+    /// completion; it still marks an unmarked frame once.
     async fn update_state(
         &self,
         ctx: &mut ReconcileCtx<'_>,
         mut execution: Execution,
         state: ExecutionState,
+        consumed_fiber: Option<Fiber>,
     ) -> Result<(), ExecutionError> {
-        if execution.status.state == state {
-            return Ok(());
+        if execution.status.state != state {
+            info!(execution = %self.key, ?state, "an execution reached its outcome");
+            execution.status.state = state;
+            ctx.txn().update_execution(execution).await;
         }
-        info!(execution = %self.key, ?state, "an execution reached its outcome");
-        execution.status.state = state;
-        ctx.txn().update_execution(execution).await;
+        if let Some(fiber) = consumed_fiber {
+            self.mark_consumed_fiber(ctx, fiber).await;
+        }
         Ok(())
+    }
+
+    /// Mark the terminal frame whose outcome the run has copied so its own reconciler removes it.
+    async fn mark_consumed_fiber(&self, ctx: &mut ReconcileCtx<'_>, mut fiber: Fiber) {
+        if fiber.meta.deletion_timestamp.is_some() {
+            return;
+        }
+        let now = ctx.now();
+        fiber.meta.deletion_timestamp = Some(now);
+        info!(
+            execution = %self.key,
+            fiber = %fiber.meta.key(),
+            "marked a consumed fiber for deletion"
+        );
+        ctx.txn().update_fiber(fiber).await;
     }
 
     /// Converge a marked run towards deletion: mark the frame it owns, and remove the run itself once the
@@ -979,7 +1008,11 @@ mod tests {
         let (batch, _) = stage_with_effects(&reconcile("run-1"), &deps).await;
 
         let events = batch.events();
-        assert_eq!(events.len(), 1, "the run's outcome is one entry");
+        assert_eq!(
+            events.len(),
+            2,
+            "the run's outcome and the consumed frame's mark are one entry"
+        );
         let Object::Execution(execution) = &events[0].object else {
             panic!("the entry carries the Execution");
         };
@@ -988,6 +1021,19 @@ mod tests {
             ExecutionState::Completed(Completion::Succeeded {
                 output: json!({"total": 3}),
             })
+        );
+        let Object::Fiber(consumed) = &events[1].object else {
+            panic!("the consumed frame follows the run");
+        };
+        assert_eq!(
+            consumed.status.state,
+            ExecutionState::Completed(Completion::Succeeded {
+                output: json!({"total": 3}),
+            })
+        );
+        assert!(
+            consumed.meta.deletion_timestamp.is_some(),
+            "the consumed frame is marked for its own reconciler to remove"
         );
     }
 
@@ -1048,10 +1094,43 @@ mod tests {
         assert_eq!(execution.status.state, ExecutionState::Cancelled);
     }
 
-    /// Terminal is terminal: a run that already recorded the frame's outcome must not append it again, or an
-    /// apply that ran twice would double the log.
+    /// Terminal is terminal: a run that already recorded the frame's outcome and marked the frame stages
+    /// nothing, so an apply that ran twice cannot double the log.
     #[tokio::test]
     async fn a_terminal_execution_stages_nothing() {
+        let version = version("orders", 1, 100);
+        let mut run = execution("run-1", &version, json!({}), 100);
+        run.status = ExecutionStatus {
+            state: ExecutionState::Completed(Completion::Succeeded {
+                output: json!({"total": 3}),
+            }),
+            deadline: None,
+        };
+        let mut frame = fiber(&run);
+        frame.status.state = ExecutionState::Completed(Completion::Succeeded {
+            output: json!({"total": 3}),
+        });
+        frame.meta.deletion_timestamp = Some(150);
+        let deps = seeded(
+            vec![flow("orders", 100)],
+            vec![version],
+            vec![run],
+            vec![frame],
+        )
+        .await;
+
+        let (batch, _) = stage_with_effects(&reconcile("run-1"), &deps).await;
+
+        assert!(
+            batch.events().is_empty(),
+            "a converged run must not append another entry"
+        );
+    }
+
+    /// A terminal run marks the frame whose outcome it copied once, even when its own state was already
+    /// recorded, so a run that settles before its frame's cleanup still removes the frame.
+    #[tokio::test]
+    async fn a_terminal_execution_marks_the_consumed_frame() {
         let version = version("orders", 1, 100);
         let mut run = execution("run-1", &version, json!({}), 100);
         run.status = ExecutionStatus {
@@ -1074,10 +1153,12 @@ mod tests {
 
         let (batch, _) = stage_with_effects(&reconcile("run-1"), &deps).await;
 
-        assert!(
-            batch.events().is_empty(),
-            "a converged run must not append another entry"
-        );
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "marking the consumed frame is one entry");
+        let Object::Fiber(marked) = &events[0].object else {
+            panic!("the entry carries the Fiber");
+        };
+        assert!(marked.meta.deletion_timestamp.is_some());
     }
 
     /// The caller's stop reaches the frame first, and the run records that the stop is under way — the frame

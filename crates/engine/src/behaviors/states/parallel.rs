@@ -368,9 +368,10 @@ impl StateReconciler for ParallelStateReconciler {
 }
 
 impl ParallelStateReconciler {
-    /// Ask every unfinished branch frame that does not belong to the coming attempt to stop, in bounded
-    /// batches, and report how many are still unfinished. A stopped frame settles through its own
-    /// reconcile and its change wakes this step to look again.
+    /// Ask every unfinished branch frame that does not belong to the coming attempt to stop and mark
+    /// terminal frames already settled by a failed attempt for deletion, in bounded batches, reporting how
+    /// many still need a look. A stopped or deleted frame settles through its own reconcile and its change
+    /// wakes this step to look again.
     async fn cleanup_stale_children(
         &self,
         ctx: &mut ReconcileCtx<'_>,
@@ -382,34 +383,64 @@ impl ParallelStateReconciler {
             .iter()
             .filter(|child| child.spec.attempt != attempt && !child.status.state.is_terminal())
             .collect();
+        // A frame of an earlier attempt is no longer read once it is terminal, so marking it lets its
+        // own reconciler remove it while this attempt goes on. The marks are bounded like the stops.
+        let settled: Vec<&Fiber> = children
+            .iter()
+            .filter(|child| {
+                child.spec.attempt != attempt
+                    && child.status.state.is_terminal()
+                    && child.meta.deletion_timestamp.is_none()
+            })
+            .collect();
+        let marked_settled: Vec<&Fiber> = settled
+            .iter()
+            .copied()
+            .take(MAX_PARALLEL_RETRY_CHILD_STOPS_PER_LOOK)
+            .collect();
+        let settled_remaining = settled.len() - marked_settled.len();
+        if !marked_settled.is_empty() {
+            let now = ctx.now();
+            let marked = marked_settled.len();
+            for child in marked_settled {
+                let mut child = child.clone();
+                child.meta.deletion_timestamp = Some(now);
+                ctx.txn().update_fiber(child).await;
+            }
+            info!(
+                activity = %activity.meta.key(),
+                attempt,
+                marked,
+                "marked settled frames from an earlier branch attempt for deletion"
+            );
+        }
         let unmarked: Vec<&Fiber> = stale
             .iter()
             .copied()
             .filter(|child| child.spec.stop.is_none())
             .take(MAX_PARALLEL_RETRY_CHILD_STOPS_PER_LOOK)
             .collect();
-        if unmarked.is_empty() {
-            return Ok(stale.len());
+        if !unmarked.is_empty() {
+            let reason = format!(
+                "the Parallel state {:?} is preparing attempt {attempt} and no longer needs its branch frames",
+                activity.spec.state.state_name()
+            );
+            let cause = StopCause::Terminate(Termination::cleanup(reason));
+            let marked = unmarked.len();
+            for child in unmarked {
+                let mut child = child.clone();
+                child.spec.stop = Some(cause.clone());
+                ctx.txn().update_fiber(child).await;
+            }
+            info!(
+                activity = %activity.meta.key(),
+                attempt,
+                stale = stale.len(),
+                marked,
+                "marked branch frames from an earlier parallel attempt to stop"
+            );
         }
-        let reason = format!(
-            "the Parallel state {:?} is preparing attempt {attempt} and no longer needs its branch frames",
-            activity.spec.state.state_name()
-        );
-        let cause = StopCause::Terminate(Termination::cleanup(reason));
-        let marked = unmarked.len();
-        for child in unmarked {
-            let mut child = child.clone();
-            child.spec.stop = Some(cause.clone());
-            ctx.txn().update_fiber(child).await;
-        }
-        info!(
-            activity = %activity.meta.key(),
-            attempt,
-            stale = stale.len(),
-            marked,
-            "marked branch frames from an earlier parallel attempt to stop"
-        );
-        Ok(stale.len())
+        Ok(stale.len() + settled_remaining)
     }
 
     /// Process a failed attempt through Parallel Retry, then Catch; without either, the step enters

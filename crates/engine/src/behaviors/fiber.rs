@@ -149,7 +149,9 @@ impl FiberReconciler {
             // A step the engine had to stop ends the frame the same way: the verdict that could not let the
             // step go on cannot let the rest of the frame's work go on either.
             ActivityState::Terminated { termination } => {
-                self.terminate_fiber(ctx, fiber, termination).await
+                self.terminate_fiber(ctx, fiber, termination).await?;
+                self.mark_consumed_activity(ctx, activity).await;
+                Ok(())
             }
             // Unreachable while the frame itself is not stopping: a step only reaches this state by its own
             // reconcile after the frame marked it, and the frame's cause routes above.
@@ -258,6 +260,7 @@ impl FiberReconciler {
                 };
                 fiber.status.current_activity = None;
                 ctx.txn().update_fiber(fiber).await;
+                self.mark_consumed_activity(ctx, activity).await;
                 return Ok(());
             }
             Continuation::Next(next) => next,
@@ -266,22 +269,24 @@ impl FiberReconciler {
             Ok(resolved) => match resolved.machine.states.get(&next) {
                 Some(state) => state.clone(),
                 None => {
-                    return self
-                        .terminate_fiber(
-                            ctx,
-                            fiber,
-                            Termination::inconsistent(format!(
-                                "the compiled state {next} is not defined"
-                            )),
-                        )
-                        .await;
+                    self.terminate_fiber(
+                        ctx,
+                        fiber,
+                        Termination::inconsistent(format!(
+                            "the compiled state {next} is not defined"
+                        )),
+                    )
+                    .await?;
+                    self.mark_consumed_activity(ctx, activity).await;
+                    return Ok(());
                 }
             },
             Err(MachineError::Storage(error)) => return Err(error),
             Err(MachineError::Inconsistent(reason)) => {
-                return self
-                    .terminate_fiber(ctx, fiber, Termination::inconsistent(reason))
-                    .await;
+                self.terminate_fiber(ctx, fiber, Termination::inconsistent(reason))
+                    .await?;
+                self.mark_consumed_activity(ctx, activity).await;
+                return Ok(());
             }
         };
         // A revisited state is a fresh activation with its own identity: loops are part of a definition, so
@@ -313,7 +318,23 @@ impl FiberReconciler {
                 runtime: None,
             },
         });
+        self.mark_consumed_activity(ctx, activity).await;
         Ok(())
+    }
+
+    /// Mark a step whose result the frame has consumed so the step's own reconciler removes it.
+    async fn mark_consumed_activity(&self, ctx: &mut ReconcileCtx<'_>, mut activity: Activity) {
+        if activity.meta.deletion_timestamp.is_some() {
+            return;
+        }
+        let now = ctx.now();
+        activity.meta.deletion_timestamp = Some(now);
+        info!(
+            fiber = %self.key,
+            activity = %activity.meta.key(),
+            "marked a consumed activity for deletion"
+        );
+        ctx.txn().update_activity(activity).await;
     }
 
     /// Converge a frame under a stop: ask every step it owns that is still running to stop with the same
@@ -737,12 +758,17 @@ mod tests {
             None,
         );
         let frame = pointed_at(fiber(&run), &done);
+        let done_key = done.meta.key();
         let deps = seeded(&version, &run, &frame, vec![done]).await;
 
         let batch = stage(&reconcile(&frame), &deps).await;
 
         let events = batch.events();
-        assert_eq!(events.len(), 1, "the frame's outcome is one entry");
+        assert_eq!(
+            events.len(),
+            2,
+            "the frame's outcome and the step it consumed are written together"
+        );
         assert_eq!(events[0].kind, ChangeKind::Modified);
         let Object::Fiber(updated) = &events[0].object else {
             panic!("the entry carries the Fiber");
@@ -754,6 +780,14 @@ mod tests {
             })
         );
         assert_eq!(updated.status.current_activity, None);
+        let Object::Activity(consumed) = &events[1].object else {
+            panic!("the consumed step follows the frame");
+        };
+        assert_eq!(consumed.meta.key(), done_key);
+        assert!(
+            consumed.meta.deletion_timestamp.is_some(),
+            "the consumed step is marked for its own reconciler to remove"
+        );
     }
 
     /// A completed step that names `Next` does not end the frame: the next step is activated with what the
@@ -774,12 +808,17 @@ mod tests {
             None,
         );
         let frame = pointed_at(fiber(&run), &done);
+        let done_key = done.meta.key();
         let deps = seeded(&version, &run, &frame, vec![done]).await;
 
         let batch = stage(&reconcile(&frame), &deps).await;
 
         let events = batch.events();
-        assert_eq!(events.len(), 2, "the pointer and the step are one entry");
+        assert_eq!(
+            events.len(),
+            3,
+            "the pointer, the next step and the consumed step's mark are one entry"
+        );
         let Object::Fiber(updated) = &events[0].object else {
             panic!("the frame's pointer comes first");
         };
@@ -803,6 +842,11 @@ mod tests {
             "the next state receives the previous output"
         );
         assert_eq!(activity.status.state, ActivityState::Running);
+        let Object::Activity(consumed) = &events[2].object else {
+            panic!("the consumed step's mark follows the next step");
+        };
+        assert_eq!(consumed.meta.key(), done_key);
+        assert!(consumed.meta.deletion_timestamp.is_some());
     }
 
     /// What a completed step assigned joins the frame's scope before the next step is activated, and both
@@ -825,6 +869,7 @@ mod tests {
             Some(assigned),
         );
         let frame = pointed_at(fiber(&run), &done);
+        let done_key = done.meta.key();
         let deps = seeded(&version, &run, &frame, vec![done]).await;
 
         let batch = stage(&reconcile(&frame), &deps).await;
@@ -832,8 +877,8 @@ mod tests {
         let events = batch.events();
         assert_eq!(
             events.len(),
-            2,
-            "the frame's scope and the next step are written together"
+            3,
+            "the frame's scope, the next step and the consumed step's mark are written together"
         );
         let Object::Fiber(updated) = &events[0].object else {
             panic!("the first entry carries the Fiber");
@@ -852,6 +897,11 @@ mod tests {
             Some(&json!("a-memo")),
             "the next step enters with the merged scope"
         );
+        let Object::Activity(consumed) = &events[2].object else {
+            panic!("the third entry carries the consumed step");
+        };
+        assert_eq!(consumed.meta.key(), done_key);
+        assert!(consumed.meta.deletion_timestamp.is_some());
     }
 
     /// A completed chain ends with the last step's output — read straight from where the frame points,
@@ -872,12 +922,17 @@ mod tests {
             None,
         );
         let frame = pointed_at(fiber(&run), &after);
+        let after_key = after.meta.key();
         let deps = seeded(&version, &run, &frame, vec![after]).await;
 
         let batch = stage(&reconcile(&frame), &deps).await;
 
         let events = batch.events();
-        assert_eq!(events.len(), 1, "the frame's outcome is one entry");
+        assert_eq!(
+            events.len(),
+            2,
+            "the frame's outcome and the last step's mark are one entry"
+        );
         let Object::Fiber(updated) = &events[0].object else {
             panic!("the entry carries the Fiber");
         };
@@ -887,6 +942,11 @@ mod tests {
                 output: json!({"memo": "a-done"}),
             })
         );
+        let Object::Activity(consumed) = &events[1].object else {
+            panic!("the consumed step follows the frame");
+        };
+        assert_eq!(consumed.meta.key(), after_key);
+        assert!(consumed.meta.deletion_timestamp.is_some());
     }
 
     /// A `Next` back to an earlier state is a revisit, not a dead end: the frame activates a fresh step
@@ -914,12 +974,17 @@ mod tests {
             None,
         );
         let frame = pointed_at(fiber(&run), &after);
+        let after_key = after.meta.key();
         let deps = seeded(&version, &run, &frame, vec![init.clone(), after]).await;
 
         let batch = stage(&reconcile(&frame), &deps).await;
 
         let events = batch.events();
-        assert_eq!(events.len(), 2, "the pointer and the step it names");
+        assert_eq!(
+            events.len(),
+            3,
+            "the pointer, the step it names and the consumed step's mark"
+        );
         let Object::Fiber(updated) = &events[0].object else {
             panic!("the first entry carries the Fiber");
         };
@@ -946,6 +1011,11 @@ mod tests {
             Some(revisit.meta.reference()),
             "the frame points at the revisit"
         );
+        let Object::Activity(consumed) = &events[2].object else {
+            panic!("the third entry carries the consumed Activity");
+        };
+        assert_eq!(consumed.meta.key(), after_key);
+        assert!(consumed.meta.deletion_timestamp.is_some());
     }
 
     /// A step that ends as a failure completes the frame as a failure: the error and cause it declared are
@@ -1258,13 +1328,18 @@ mod tests {
         let version = version("orders", PASS_END);
         let run = execution(&version, json!({}));
         let failed = terminated_step(&fiber(&run), "Init", "the state is a Task");
+        let failed_key = failed.meta.key();
         let other = running_step(&fiber(&run), "Other");
         let frame = pointed_at(fiber(&run), &failed);
         let deps = seeded(&version, &run, &frame, vec![failed, other]).await;
 
         let batch = stage(&reconcile(&frame), &deps).await;
         let events = batch.events();
-        assert_eq!(events.len(), 1, "the first look only records the stop");
+        assert_eq!(
+            events.len(),
+            2,
+            "the first look records the stop and marks the step it consumed"
+        );
         let Object::Fiber(accepted) = &events[0].object else {
             panic!("the entry carries the Fiber");
         };
@@ -1276,6 +1351,11 @@ mod tests {
             "the frame records the verdict on its spec"
         );
         assert_eq!(accepted.status.state, ExecutionState::Running);
+        let Object::Activity(consumed) = &events[1].object else {
+            panic!("the consumed step follows the frame");
+        };
+        assert_eq!(consumed.meta.key(), failed_key);
+        assert!(consumed.meta.deletion_timestamp.is_some());
         crate::testing::apply_events(&deps.storage(), events).await;
 
         let batch = stage(&reconcile(&frame), &deps).await;

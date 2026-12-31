@@ -12,7 +12,8 @@ use spica_engine::{
 
 use spica_testing as support;
 use spica_testing::{
-    ActivityLookup, Gate, Point, Server, activity_until, execution_until, flow_until,
+    ActivityLookup, Gate, Point, Server, activity_until, consumed_objects_gone, execution_until,
+    flow_until,
 };
 
 /// The definition every run starts with: one Pass state that ends, which is the shortest run that still goes
@@ -53,6 +54,7 @@ async fn completed_run(server: &Server, flow: &str, run: &str) {
         matches!(row.status.state, ExecutionState::Completed(_))
     })
     .await;
+    consumed_objects_gone(&server.engine, run).await;
 }
 
 /// Wait until the named Flow's versions read back as `expected`: a publish answers about its entry, not
@@ -155,17 +157,13 @@ fn a_run_whose_creation_was_applied_before_the_crash_finishes_after_a_restart() 
             matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
+        consumed_objects_gone(&server.engine, "run-1").await;
         assert_eq!(
             server.entries().await,
-            9,
+            13,
             "the restart drives the run to completion and appends exactly that work"
         );
-        let activity = server
-            .engine
-            .activity("run-1", "Init")
-            .await
-            .expect("the read succeeds")
-            .expect("the activity survived");
+        let activity = server.logged_activity("run-1", "Init").await;
         assert!(matches!(
             activity.status.state,
             ActivityState::Completed { .. }
@@ -231,9 +229,10 @@ fn a_run_whose_completion_was_never_appended_finishes_after_a_restart() {
             matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
+        consumed_objects_gone(&server.engine, "run-1").await;
         assert_eq!(
             server.entries().await,
-            9,
+            13,
             "the restart re-runs the unrecorded Activity and finishes the run"
         );
     });
@@ -299,16 +298,17 @@ fn a_run_whose_completion_was_applied_before_the_crash_finishes_after_a_restart(
             matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
+        consumed_objects_gone(&server.engine, "run-1").await;
         assert_eq!(
             server.entries().await,
-            9,
-            "the restart only has the frame's and the run's completion left to record"
+            13,
+            "the restart only has the frame's, the run's and the cleanup's work left to record"
         );
     });
 }
 
 /// A deletion is several batches converging on one mark. A crash right after the mark is recorded must leave
-/// the restart able to finish removing the run and its Activity.
+/// the restart able to finish removing the run, its frame and its Activity.
 #[test]
 fn a_deletion_whose_mark_was_applied_before_the_crash_completes_after_a_restart() {
     let log = tempfile::tempdir().expect("a temporary directory is available");
@@ -319,7 +319,7 @@ fn a_deletion_whose_mark_was_applied_before_the_crash_completes_after_a_restart(
         let (server, mut watcher) = support::start(log.path(), storage.path()).await;
         server
             .engine
-            .create_flow("orders", DEFINITION)
+            .create_flow("orders", WAIT_LONG)
             .await
             .expect("the flow is created");
         flow_until(&server.engine, "orders").await;
@@ -328,10 +328,11 @@ fn a_deletion_whose_mark_was_applied_before_the_crash_completes_after_a_restart(
             .create_execution("run-1", "orders", None, None)
             .await
             .expect("the run is created");
-        execution_until(&server.engine, "run-1", |run| {
-            matches!(run.status.state, ExecutionState::Completed(_))
+        activity_until(&server.engine, "run-1", "Init", |activity| {
+            activity.status.runtime.is_some()
         })
         .await;
+        assert_eq!(server.entries().await, 7);
 
         server
             .gate
@@ -350,7 +351,7 @@ fn a_deletion_whose_mark_was_applied_before_the_crash_completes_after_a_restart(
         .await;
         assert_eq!(
             server.entries().await,
-            10,
+            8,
             "the mark is the only entry the deletion has recorded so far"
         );
         (server, hit)
@@ -363,6 +364,11 @@ fn a_deletion_whose_mark_was_applied_before_the_crash_completes_after_a_restart(
     runtime.block_on(async {
         let (server, _watcher) = support::start(log.path(), storage.path()).await;
         deleted_by(&server, "run-1").await;
+        assert_eq!(
+            server.entries().await,
+            13,
+            "the restart marks the frame and the Activity, then removes all three"
+        );
     });
 }
 
@@ -414,6 +420,7 @@ fn a_create_whose_answer_was_lost_is_refused_when_retried() {
             matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
+        consumed_objects_gone(&server.engine, "run-1").await;
 
         let error = server
             .engine
@@ -426,7 +433,7 @@ fn a_create_whose_answer_was_lost_is_refused_when_retried() {
         );
         assert_eq!(
             server.entries().await,
-            9,
+            13,
             "the refused retry appends nothing"
         );
     });
@@ -523,6 +530,7 @@ fn a_lost_projection_is_rebuilt_from_the_log() {
             matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
+        consumed_objects_gone(&server.engine, "run-1").await;
         server
     });
     let entries = runtime.block_on(server.entries());
@@ -546,16 +554,12 @@ fn a_lost_projection_is_rebuilt_from_the_log() {
             1,
             "the flow was rebuilt from the log"
         );
-        let activity = server
-            .engine
-            .activity("run-1", "Init")
-            .await
-            .expect("the read succeeds")
-            .expect("the activity was rebuilt from the log");
+        let activity = server.logged_activity("run-1", "Init").await;
         assert!(matches!(
             activity.status.state,
             ActivityState::Completed { .. }
         ));
+        consumed_objects_gone(&server.engine, "run-1").await;
         assert_eq!(
             server.entries().await,
             entries,
@@ -590,6 +594,7 @@ fn a_partially_lost_projection_is_rebuilt_by_replaying_from_the_start() {
             matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
+        consumed_objects_gone(&server.engine, "run-1").await;
         server
     });
     let entries = runtime.block_on(server.entries());
@@ -604,16 +609,12 @@ fn a_partially_lost_projection_is_rebuilt_by_replaying_from_the_start() {
             matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
-        let activity = server
-            .engine
-            .activity("run-1", "Init")
-            .await
-            .expect("the read succeeds")
-            .expect("the activity is there");
+        let activity = server.logged_activity("run-1", "Init").await;
         assert!(matches!(
             activity.status.state,
             ActivityState::Completed { .. }
         ));
+        consumed_objects_gone(&server.engine, "run-1").await;
         assert_eq!(
             server.entries().await,
             entries,
@@ -677,9 +678,10 @@ fn a_run_whose_activity_creation_was_never_appended_finishes_after_a_restart() {
             matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
+        consumed_objects_gone(&server.engine, "run-1").await;
         assert_eq!(
             server.entries().await,
-            9,
+            13,
             "the restart activates the state again and records the whole run"
         );
     });
@@ -732,19 +734,15 @@ fn a_run_whose_activity_creation_was_appended_but_never_applied_finishes_after_a
             matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
-        let activity = server
-            .engine
-            .activity("run-1", "Init")
-            .await
-            .expect("the read succeeds")
-            .expect("the activity is there");
+        let activity = server.logged_activity("run-1", "Init").await;
         assert!(matches!(
             activity.status.state,
             ActivityState::Completed { .. }
         ));
+        consumed_objects_gone(&server.engine, "run-1").await;
         assert_eq!(
             server.entries().await,
-            9,
+            13,
             "the same Activity finishes once, and the frame and the run complete once"
         );
     });
@@ -796,17 +794,13 @@ fn a_run_whose_activity_creation_was_applied_before_the_crash_finishes_after_a_r
             matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
-        assert_eq!(
-            server
-                .engine
-                .list_activities("run-1")
-                .await
-                .expect("the read succeeds")
-                .len(),
-            1,
-            "the recovered Activity is the only one the run has"
-        );
-        assert_eq!(server.entries().await, 9);
+        let activity = server.logged_activity("run-1", "Init").await;
+        assert!(matches!(
+            activity.status.state,
+            ActivityState::Completed { .. }
+        ));
+        consumed_objects_gone(&server.engine, "run-1").await;
+        assert_eq!(server.entries().await, 13);
     });
 }
 
@@ -840,7 +834,6 @@ fn a_run_that_was_completed_before_the_crash_is_not_advanced_again() {
         let hit = watcher.next().await;
 
         assert_eq!(hit.point(), Point::AfterApply);
-        assert_eq!(hit.position(), 9);
         execution_until(&server.engine, "run-1", |run| {
             matches!(run.status.state, ExecutionState::Completed(_))
         })
@@ -858,11 +851,12 @@ fn a_run_that_was_completed_before_the_crash_is_not_advanced_again() {
             matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
+        consumed_objects_gone(&server.engine, "run-1").await;
         // Give a wrongful duplicate append the time to show up before asserting that none happened.
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(
             server.entries().await,
-            9,
+            13,
             "a completed run is not pushed forward again by the restart"
         );
     });
@@ -937,11 +931,20 @@ fn a_delete_whose_answer_was_lost_is_refused_when_retried() {
         let (server, mut watcher) = support::start(log.path(), storage.path()).await;
         server
             .engine
-            .create_flow("orders", DEFINITION)
+            .create_flow("orders", WAIT_LONG)
             .await
             .expect("the flow is created");
         flow_until(&server.engine, "orders").await;
-        completed_run(&server, "orders", "run-1").await;
+        server
+            .engine
+            .create_execution("run-1", "orders", None, None)
+            .await
+            .expect("the run is created");
+        activity_until(&server.engine, "run-1", "Init", |activity| {
+            activity.status.runtime.is_some()
+        })
+        .await;
+        assert_eq!(server.entries().await, 7);
 
         server
             .gate
@@ -953,7 +956,7 @@ fn a_delete_whose_answer_was_lost_is_refused_when_retried() {
         let hit = watcher.next().await;
 
         assert_eq!(hit.point(), Point::AfterAppend);
-        assert_eq!(hit.position(), 10, "the mark is the deletion's first entry");
+        assert_eq!(hit.position(), 8, "the mark is the deletion's first entry");
         (server, hit)
     });
 
@@ -962,7 +965,7 @@ fn a_delete_whose_answer_was_lost_is_refused_when_retried() {
 
     // The retry needs the run to still be there. Holding the Activity's removal after it commits leaves the
     // run and its frame marked and unremoved — the frame's reconciler is only woken by the removal being
-    // announced — while the execution's key stays free for the retried request.
+    // announced — while the execution's key stays marked for the retried request.
     let (gate, mut watcher) = Gate::new();
     gate.hold_kind(Point::AfterApply, ObjectKind::Activity, 2);
     let log_path = log.path().to_path_buf();
@@ -973,9 +976,10 @@ fn a_delete_whose_answer_was_lost_is_refused_when_retried() {
         let hit = watcher.next().await;
 
         assert_eq!(hit.point(), Point::AfterApply);
+        assert_eq!(hit.position(), 11);
         assert_eq!(
             server.entries().await,
-            13,
+            11,
             "the Activity's mark and removal are recorded, the frame's and the run's removal are not"
         );
         let error = server
@@ -989,7 +993,7 @@ fn a_delete_whose_answer_was_lost_is_refused_when_retried() {
         );
         assert_eq!(
             server.entries().await,
-            13,
+            11,
             "the refused retry appends nothing"
         );
 
@@ -997,14 +1001,15 @@ fn a_delete_whose_answer_was_lost_is_refused_when_retried() {
         deleted_by(&server, "run-1").await;
         assert_eq!(
             server.entries().await,
-            15,
+            13,
             "the rest of the deletion records the frame's and the run's removals"
         );
     });
 }
 
 /// The Activity's removal was folded but never announced, so the run's reconciler had not yet seen it. The
-/// restart finds the mark and the missing row, and only has the run's own removal left to record.
+/// restart finds the mark and the missing row, and only has the frame's and the run's own removals left to
+/// record.
 #[test]
 fn a_deletion_whose_activity_was_removed_before_the_crash_completes_after_a_restart() {
     let log = tempfile::tempdir().expect("a temporary directory is available");
@@ -1015,11 +1020,20 @@ fn a_deletion_whose_activity_was_removed_before_the_crash_completes_after_a_rest
         let (server, mut watcher) = support::start(log.path(), storage.path()).await;
         server
             .engine
-            .create_flow("orders", DEFINITION)
+            .create_flow("orders", WAIT_LONG)
             .await
             .expect("the flow is created");
         flow_until(&server.engine, "orders").await;
-        completed_run(&server, "orders", "run-1").await;
+        server
+            .engine
+            .create_execution("run-1", "orders", None, None)
+            .await
+            .expect("the run is created");
+        activity_until(&server.engine, "run-1", "Init", |activity| {
+            activity.status.runtime.is_some()
+        })
+        .await;
+        assert_eq!(server.entries().await, 7);
 
         // The Activity appears twice in the deletion: its mark, then its removal.
         server
@@ -1033,7 +1047,7 @@ fn a_deletion_whose_activity_was_removed_before_the_crash_completes_after_a_rest
         let hit = watcher.next().await;
 
         assert_eq!(hit.point(), Point::AfterApply);
-        assert_eq!(hit.position(), 13);
+        assert_eq!(hit.position(), 11);
         assert!(
             server
                 .engine
@@ -1065,7 +1079,7 @@ fn a_deletion_whose_activity_was_removed_before_the_crash_completes_after_a_rest
         deleted_by(&server, "run-1").await;
         assert_eq!(
             server.entries().await,
-            15,
+            13,
             "the restart records only the frame's and the run's removals"
         );
     });
@@ -1198,9 +1212,10 @@ fn a_crash_during_recovery_resumes_the_replay() {
             matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
+        consumed_objects_gone(&server.engine, "run-1").await;
         assert_eq!(
             server.entries().await,
-            9,
+            13,
             "the interrupted recovery continues instead of replaying from the start"
         );
     });
@@ -1233,7 +1248,7 @@ fn a_restart_recovers_every_run_and_survives_being_recovered_again() {
         }
         server
     });
-    assert_eq!(runtime.block_on(server.entries()), 27);
+    assert_eq!(runtime.block_on(server.entries()), 39);
     support::crash(server, runtime);
 
     let runtime = support::runtime();
@@ -1249,7 +1264,7 @@ fn a_restart_recovers_every_run_and_survives_being_recovered_again() {
     });
     assert_eq!(
         runtime.block_on(server.entries()),
-        27,
+        39,
         "recovering three runs replays their history instead of recording it again"
     );
     support::crash(server, runtime);
@@ -1265,7 +1280,7 @@ fn a_restart_recovers_every_run_and_survives_being_recovered_again() {
         }
         assert_eq!(
             server.entries().await,
-            27,
+            39,
             "a recovered projection can be recovered again unchanged"
         );
     });
@@ -1313,9 +1328,10 @@ fn a_failed_commit_exits_the_process_and_a_restart_continues() {
             matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
+        consumed_objects_gone(&server.engine, "run-1").await;
         assert_eq!(
             server.entries().await,
-            9,
+            13,
             "the entry the failed commit could not fold is replayed and the run finishes"
         );
     });
@@ -1412,6 +1428,7 @@ fn a_cancel_whose_mark_was_applied_before_the_crash_ends_the_run_after_a_restart
             run.status.state == ExecutionState::Cancelled
         })
         .await;
+        consumed_objects_gone(&server.engine, "run-1").await;
         // Which woken job reads the mark first decides whether the child finishes its step or records the
         // cancel; both are a stop, and either way the recovery must not keep working on the run.
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1422,12 +1439,7 @@ fn a_cancel_whose_mark_was_applied_before_the_crash_ends_the_run_after_a_restart
             entries,
             "a cancelled run is not advanced again after the restart"
         );
-        let activity = server
-            .engine
-            .activity("run-1", "Init")
-            .await
-            .expect("the read succeeds")
-            .expect("the activity is there");
+        let activity = server.logged_activity("run-1", "Init").await;
         assert_ne!(
             activity.status.state,
             ActivityState::Running,
@@ -1491,9 +1503,10 @@ fn a_cancel_whose_mark_was_never_appended_is_lost_with_the_crash() {
             matches!(run.status.state, ExecutionState::Completed(_))
         })
         .await;
+        consumed_objects_gone(&server.engine, "run-1").await;
         assert_eq!(
             server.entries().await,
-            10,
+            14,
             "the restart finishes the run that nothing cancelled"
         );
 
@@ -1508,7 +1521,7 @@ fn a_cancel_whose_mark_was_never_appended_is_lost_with_the_crash() {
         );
         assert_eq!(
             server.entries().await,
-            10,
+            14,
             "the refused retry appends nothing"
         );
     });
@@ -1590,6 +1603,7 @@ fn a_cancel_whose_mark_was_appended_but_never_applied_ends_the_run_after_a_resta
             run.status.state == ExecutionState::Cancelled
         })
         .await;
+        consumed_objects_gone(&server.engine, "run-1").await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         let entries = server.entries().await;
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1679,12 +1693,8 @@ fn a_cancel_whose_mark_reached_its_activity_before_the_crash_ends_the_run_after_
             run.status.state == ExecutionState::Cancelled
         })
         .await;
-        let activity = server
-            .engine
-            .activity("run-1", "Init")
-            .await
-            .expect("the read succeeds")
-            .expect("the activity is there");
+        consumed_objects_gone(&server.engine, "run-1").await;
+        let activity = server.logged_activity("run-1", "Init").await;
         assert_eq!(
             activity.status.state,
             ActivityState::Cancelled,
@@ -1692,7 +1702,7 @@ fn a_cancel_whose_mark_reached_its_activity_before_the_crash_ends_the_run_after_
         );
         assert_eq!(
             server.entries().await,
-            16,
+            20,
             "the restart records the child's stop, its end, the frame's and the run's"
         );
     });
