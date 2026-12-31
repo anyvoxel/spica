@@ -3,12 +3,10 @@
 
 use std::time::Duration;
 
-use spica_engine::{
-    Execution, ExecutionState, Fiber, ObjectKey, ObjectKind, ObjectName, StopCause,
-};
+use spica_engine::{Execution, ExecutionState, ObjectKey, ObjectKind, ObjectName, StopCause};
 
 use spica_testing as support;
-use spica_testing::{Point, Server, TestDirs, start};
+use spica_testing::{Point, Server, TestDirs, consumed_objects_gone, start};
 
 /// A Wait long enough that the run stays on its first Activity for the whole test.
 const WAIT_LONG: &str =
@@ -19,22 +17,6 @@ fn fiber_key(execution: &str) -> ObjectKey {
         ObjectKind::Fiber,
         ObjectName::new(execution).expect("the fixture name is a label"),
     )
-}
-
-async fn fiber_until(server: &Server, execution: &str, done: impl Fn(&Fiber) -> bool) -> Fiber {
-    for _ in 0..500 {
-        if let Some(fiber) = server
-            .engine
-            .get_fiber(execution)
-            .await
-            .expect("the read succeeds")
-            && done(&fiber)
-        {
-            return fiber;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("the root fiber of {execution:?} did not reach the expected state in time");
 }
 
 async fn execution_until(
@@ -100,7 +82,8 @@ fn a_later_cancel_waits_for_a_pending_fiber_activation_and_then_stops_it() {
             .expect("the cancel task finishes")
             .expect("the cancel is accepted");
 
-        let stopped = fiber_until(&server, "run-1", |fiber| fiber.spec.stop.is_some()).await;
+        consumed_objects_gone(&server.engine, "run-1").await;
+        let stopped = server.logged_fiber("run-1").await;
         assert_eq!(stopped.spec.stop, Some(StopCause::Cancel));
         let execution = execution_until(&server, "run-1", |execution| {
             matches!(

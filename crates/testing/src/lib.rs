@@ -15,7 +15,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use spica_engine::{
     Activity, Engine, EngineBuilder, Execution, ExecutionError, Fiber, Flow, FlowVersion, Job,
-    LogStream, ObjectKey, ObjectKind, Storage,
+    LogStream, Object, ObjectKey, ObjectKind, Storage,
 };
 use spica_logstream::{LogError, LogReadStream, Lsn, LsnRange, ReadEnd, Record, TailState};
 use spica_logstream_rocksdb::RocksDbLogStream;
@@ -627,6 +627,16 @@ impl Server {
     pub async fn entries(&self) -> u64 {
         entry_count(&self.logstream).await
     }
+
+    /// The last logged row for the Activity `state` of `execution`, after consumed rows leave the projection.
+    pub async fn logged_activity(&self, execution: &str, state: &str) -> Activity {
+        logged_activity(&self.logstream, execution, state).await
+    }
+
+    /// The last logged row for the root Fiber of `execution`, after a consumed frame leaves the projection.
+    pub async fn logged_fiber(&self, execution: &str) -> Fiber {
+        logged_fiber(&self.logstream, execution).await
+    }
 }
 
 /// One thread, so every task the engine spawns runs on the thread the test controls: a crash is then just
@@ -831,6 +841,65 @@ pub async fn execution_gone(engine: &Engine, name: &str) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("the engine did not remove the execution {name:?} in time");
+}
+
+/// Wait until the named Execution's consumed Activity rows and root Fiber are gone from the projection.
+pub async fn consumed_objects_gone(engine: &Engine, execution: &str) {
+    for _ in 0..500 {
+        let drained = engine
+            .list_activities(execution)
+            .await
+            .expect("the read succeeds")
+            .is_empty();
+        let frameless = engine
+            .get_fiber(execution)
+            .await
+            .expect("the read succeeds")
+            .is_none();
+        if drained && frameless {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the engine did not remove the consumed objects of {execution:?} in time");
+}
+
+/// The last row the log recorded for the Activity `state` of `execution`: consumed Activities leave the
+/// projection, so their final status is read back from the log.
+pub async fn logged_activity(
+    logstream: &Arc<dyn LogStream>,
+    execution: &str,
+    state: &str,
+) -> Activity {
+    log_events(logstream)
+        .await
+        .into_iter()
+        .rev()
+        .find_map(|event| match event.object {
+            Object::Activity(activity)
+                if activity.meta.name.is_generated()
+                    && activity.meta.name.base().as_str() == execution
+                    && activity.spec.state.state_name() == state =>
+            {
+                Some(activity)
+            }
+            _ => None,
+        })
+        .expect("the log recorded the activity")
+}
+
+/// The last row the log recorded for the root Fiber of `execution`: a consumed Fiber leaves the projection,
+/// so its final status is read back from the log.
+pub async fn logged_fiber(logstream: &Arc<dyn LogStream>, execution: &str) -> Fiber {
+    log_events(logstream)
+        .await
+        .into_iter()
+        .rev()
+        .find_map(|event| match event.object {
+            Object::Fiber(fiber) if fiber.meta.name.as_str() == execution => Some(fiber),
+            _ => None,
+        })
+        .expect("the log recorded the fiber")
 }
 
 /// Wait until the named Activity reads back in the state the test is looking for.

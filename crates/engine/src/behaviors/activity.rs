@@ -3224,7 +3224,7 @@ mod tests {
     }
 
     /// A retry reruns the whole Map after its backoff: only frames of the new attempt count toward its
-    /// result, while the previous attempt's terminal frames stay untouched.
+    /// result, while the previous attempt's terminal frames are marked for deletion during preparation.
     #[tokio::test]
     async fn a_map_retry_relaunches_every_item_and_ignores_the_previous_attempt_results() {
         let definition = r#"{"StartAt":"Each","States":{
@@ -3298,10 +3298,22 @@ mod tests {
         let events = batch.events();
         assert_eq!(
             events.len(),
-            1,
-            "the next attempt records itself as started before its backoff"
+            3,
+            "preparing the attempt marks both settled frames and starts it"
         );
-        let Object::Activity(ready) = &events[0].object else {
+        let mut marked_old = Vec::with_capacity(2);
+        for (event, index) in events[..2].iter().zip([0u64, 1]) {
+            let Object::Fiber(marked) = &event.object else {
+                panic!("the entry carries an old item frame");
+            };
+            assert_eq!(marked.spec.index, Some(index));
+            assert!(
+                marked.meta.deletion_timestamp.is_some(),
+                "a settled frame of the earlier attempt is marked for deletion"
+            );
+            marked_old.push(marked.clone());
+        }
+        let Object::Activity(ready) = &events[2].object else {
             panic!("the entry carries the Activity");
         };
         let Some(ActivityRuntime::Map(runtime)) = &ready.status.runtime else {
@@ -3312,15 +3324,8 @@ mod tests {
         assert_eq!(runtime.next_attempt_at, Some(105));
         let ready = ready.clone();
 
-        let (deps, _clock) = seeded_with_fibers_at(
-            &version,
-            &run,
-            &frame,
-            &ready,
-            vec![old_first.clone(), old_second.clone()],
-            105,
-        )
-        .await;
+        let (deps, _clock) =
+            seeded_with_fibers_at(&version, &run, &frame, &ready, marked_old.clone(), 105).await;
         let batch = stage(&reconcile(ready.meta.key()), &deps).await;
         let events = batch.events();
         assert_eq!(
@@ -3445,10 +3450,16 @@ mod tests {
         let events = batch.events();
         assert_eq!(
             events.len(),
-            1,
-            "preparing the next attempt marks the old running sibling"
+            2,
+            "preparing the next attempt marks the settled and the running sibling"
         );
-        let Object::Fiber(marked) = &events[0].object else {
+        let Object::Fiber(marked_failed) = &events[0].object else {
+            panic!("the settled sibling comes first");
+        };
+        assert_eq!(marked_failed.spec.index, Some(0));
+        assert!(marked_failed.meta.deletion_timestamp.is_some());
+        let marked_failed = marked_failed.clone();
+        let Object::Fiber(marked) = &events[1].object else {
             panic!("the entry carries the running sibling");
         };
         let Some(StopCause::Terminate(termination)) = &marked.spec.stop else {
@@ -3463,7 +3474,7 @@ mod tests {
             &run,
             &frame,
             &waiting,
-            vec![failed.clone(), marked.clone()],
+            vec![marked_failed.clone(), marked.clone()],
             105,
         )
         .await;
@@ -3477,17 +3488,28 @@ mod tests {
         settled.status.state = ExecutionState::Terminated {
             termination: Termination::cleanup("the map attempt failed"),
         };
-        let (deps, _clock) =
-            seeded_with_fibers_at(&version, &run, &frame, &waiting, vec![failed, settled], 105)
-                .await;
+        let (deps, _clock) = seeded_with_fibers_at(
+            &version,
+            &run,
+            &frame,
+            &waiting,
+            vec![marked_failed, settled.clone()],
+            105,
+        )
+        .await;
         let batch = stage(&reconcile(waiting.meta.key()), &deps).await;
         let events = batch.events();
         assert_eq!(
             events.len(),
-            1,
-            "the next attempt records itself as started after cleanup"
+            2,
+            "the settled sibling is marked before the next attempt starts"
         );
-        let Object::Activity(ready) = &events[0].object else {
+        let Object::Fiber(marked_settled) = &events[0].object else {
+            panic!("the settled sibling comes first");
+        };
+        assert_eq!(marked_settled.spec.index, Some(1));
+        assert!(marked_settled.meta.deletion_timestamp.is_some());
+        let Object::Activity(ready) = &events[1].object else {
             panic!("the entry carries the Activity");
         };
         let Some(ActivityRuntime::Map(runtime)) = &ready.status.runtime else {
@@ -4474,7 +4496,7 @@ mod tests {
     }
 
     /// A retry reruns the whole Parallel after its backoff: only frames of the new attempt count toward
-    /// its result, while the previous attempt's terminal frames stay untouched.
+    /// its result, while the previous attempt's terminal frames are marked for deletion during preparation.
     #[tokio::test]
     async fn a_parallel_retry_relaunches_every_branch_and_ignores_the_previous_attempt_results() {
         let definition = r#"{"StartAt":"Fan","States":{
@@ -4544,10 +4566,22 @@ mod tests {
         let events = batch.events();
         assert_eq!(
             events.len(),
-            1,
-            "the next attempt records itself as started before its backoff"
+            3,
+            "preparing the attempt marks both settled frames and starts it"
         );
-        let Object::Activity(ready) = &events[0].object else {
+        let mut marked_old = Vec::with_capacity(2);
+        for (event, index) in events[..2].iter().zip([0u64, 1]) {
+            let Object::Fiber(marked) = &event.object else {
+                panic!("the entry carries an old branch frame");
+            };
+            assert_eq!(marked.spec.index, Some(index));
+            assert!(
+                marked.meta.deletion_timestamp.is_some(),
+                "a settled frame of the earlier attempt is marked for deletion"
+            );
+            marked_old.push(marked.clone());
+        }
+        let Object::Activity(ready) = &events[2].object else {
             panic!("the entry carries the Activity");
         };
         let Some(ActivityRuntime::Parallel(runtime)) = &ready.status.runtime else {
@@ -4558,15 +4592,8 @@ mod tests {
         assert_eq!(runtime.next_attempt_at, Some(105));
         let ready = ready.clone();
 
-        let (deps, _clock) = seeded_with_fibers_at(
-            &version,
-            &run,
-            &frame,
-            &ready,
-            vec![old_first.clone(), old_second.clone()],
-            105,
-        )
-        .await;
+        let (deps, _clock) =
+            seeded_with_fibers_at(&version, &run, &frame, &ready, marked_old.clone(), 105).await;
         let batch = stage(&reconcile(ready.meta.key()), &deps).await;
         let events = batch.events();
         assert_eq!(
@@ -4692,10 +4719,16 @@ mod tests {
         let events = batch.events();
         assert_eq!(
             events.len(),
-            1,
-            "preparing the next attempt marks the old running sibling"
+            2,
+            "preparing the next attempt marks the settled and the running sibling"
         );
-        let Object::Fiber(marked) = &events[0].object else {
+        let Object::Fiber(marked_failed) = &events[0].object else {
+            panic!("the settled sibling comes first");
+        };
+        assert_eq!(marked_failed.spec.index, Some(0));
+        assert!(marked_failed.meta.deletion_timestamp.is_some());
+        let marked_failed = marked_failed.clone();
+        let Object::Fiber(marked) = &events[1].object else {
             panic!("the entry carries the running sibling");
         };
         let Some(StopCause::Terminate(termination)) = &marked.spec.stop else {
@@ -4711,7 +4744,7 @@ mod tests {
             &run,
             &frame,
             &waiting,
-            vec![failed.clone(), marked.clone()],
+            vec![marked_failed.clone(), marked.clone()],
             105,
         )
         .await;
@@ -4730,7 +4763,7 @@ mod tests {
             &run,
             &frame,
             &waiting,
-            vec![failed.clone(), settled.clone()],
+            vec![marked_failed.clone(), settled.clone()],
             105,
         )
         .await;
@@ -4738,10 +4771,15 @@ mod tests {
         let events = batch.events();
         assert_eq!(
             events.len(),
-            1,
-            "the next attempt records itself as started after cleanup"
+            2,
+            "the settled sibling is marked before the next attempt starts"
         );
-        let Object::Activity(ready) = &events[0].object else {
+        let Object::Fiber(marked_settled) = &events[0].object else {
+            panic!("the settled sibling comes first");
+        };
+        assert_eq!(marked_settled.spec.index, Some(1));
+        assert!(marked_settled.meta.deletion_timestamp.is_some());
+        let Object::Activity(ready) = &events[1].object else {
             panic!("the entry carries the Activity");
         };
         let Some(ActivityRuntime::Parallel(runtime)) = &ready.status.runtime else {
@@ -4751,8 +4789,15 @@ mod tests {
         assert_eq!(runtime.progress.attempt, 2);
         let ready = ready.clone();
 
-        let (deps, _clock) =
-            seeded_with_fibers_at(&version, &run, &frame, &ready, vec![failed, settled], 105).await;
+        let (deps, _clock) = seeded_with_fibers_at(
+            &version,
+            &run,
+            &frame,
+            &ready,
+            vec![marked_failed, settled],
+            105,
+        )
+        .await;
         let batch = stage(&reconcile(ready.meta.key()), &deps).await;
         let events = batch.events();
         assert_eq!(
@@ -4777,8 +4822,9 @@ mod tests {
         }
     }
 
-    /// Preparing an attempt stops earlier branch frames in bounded batches, so a large fan-out never
-    /// writes an unbounded batch on one look and the marks resume on the next.
+    /// Preparing an attempt stops earlier branch frames and marks settled ones for deletion in bounded
+    /// batches, so a large fan-out never writes an unbounded batch on one look and the marks resume on the
+    /// next.
     #[tokio::test]
     async fn a_parallel_retry_cleans_up_old_attempt_frames_in_bounded_batches() {
         let version = version("orders", PARALLEL_BRANCHES);
@@ -4829,15 +4875,37 @@ mod tests {
                 termination: Termination::cleanup("the parallel attempt failed"),
             };
         }
-        let deps = seeded_with_fibers(&version, &run, &frame, &activity, children).await;
+        let deps = seeded_with_fibers(&version, &run, &frame, &activity, children.clone()).await;
         let batch = stage(&reconcile(activity.meta.key()), &deps).await;
         let events = batch.events();
         assert_eq!(
             events.len(),
-            1,
-            "the next attempt records itself as started"
+            100,
+            "one look marks a bounded batch of settled frames for deletion"
         );
-        let Object::Activity(ready) = &events[0].object else {
+        for event in events {
+            let Object::Fiber(marked) = &event.object else {
+                panic!("the entry carries a Fiber");
+            };
+            assert!(marked.meta.deletion_timestamp.is_some());
+            let index = marked.spec.index.expect("a child carries its index") as usize;
+            children[index].meta.deletion_timestamp = marked.meta.deletion_timestamp;
+        }
+
+        let deps = seeded_with_fibers(&version, &run, &frame, &activity, children.clone()).await;
+        let batch = stage(&reconcile(activity.meta.key()), &deps).await;
+        let events = batch.events();
+        assert_eq!(
+            events.len(),
+            2,
+            "the next look marks the last settled frame and starts the attempt"
+        );
+        let Object::Fiber(marked) = &events[0].object else {
+            panic!("the entry carries the last Fiber");
+        };
+        assert_eq!(marked.spec.index, Some(100));
+        assert!(marked.meta.deletion_timestamp.is_some());
+        let Object::Activity(ready) = &events[1].object else {
             panic!("the entry carries the Activity");
         };
         let Some(ActivityRuntime::Parallel(runtime)) = &ready.status.runtime else {

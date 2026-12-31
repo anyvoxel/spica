@@ -3,7 +3,9 @@
 
 use spica_engine::ExecutionState;
 
-use spica_testing::{engine_over, entry_count, execution_until, flow_until};
+use spica_testing::{
+    consumed_objects_gone, engine_over, entry_count, execution_until, flow_until, logged_activity,
+};
 
 const DEFINITION: &str = r#"{"StartAt":"Init","States":{"Init":{"Type":"Pass","End":true}}}"#;
 
@@ -28,15 +30,12 @@ async fn a_restart_recovers_the_state_and_continues_the_log() {
         matches!(run.status.state, ExecutionState::Completed(_))
     })
     .await;
+    consumed_objects_gone(&engine, "run-1").await;
     let entries = entry_count(&logstream).await;
     assert!(entries > 0, "the run recorded its progress on the log");
-    let activities = engine
-        .list_activities("run-1")
-        .await
-        .expect("the read succeeds");
-    assert_eq!(activities.len(), 1, "the first run has one activity");
+    let activity = logged_activity(&logstream, "run-1", "Init").await;
     assert_eq!(
-        activities[0].meta.name.as_str(),
+        activity.meta.name.as_str(),
         "run-1.1",
         "the first generated name takes the initial sequence"
     );
@@ -62,14 +61,13 @@ async fn a_restart_recovers_the_state_and_continues_the_log() {
         1,
         "the run survived the restart"
     );
-    assert_eq!(
+    assert!(
         engine
             .list_activities("run-1")
             .await
             .expect("the read succeeds")
-            .len(),
-        1,
-        "the run's activity survived the restart"
+            .is_empty(),
+        "the consumed activity stays removed after the restart"
     );
     assert_eq!(
         entry_count(&logstream).await,
@@ -104,13 +102,10 @@ async fn a_restart_recovers_the_state_and_continues_the_log() {
         matches!(run.status.state, ExecutionState::Completed(_))
     })
     .await;
-    let activities = engine
-        .list_activities("run-2")
-        .await
-        .expect("the read succeeds");
-    assert_eq!(activities.len(), 1, "the second run has one activity");
+    consumed_objects_gone(&engine, "run-2").await;
+    let activity = logged_activity(&logstream, "run-2", "Init").await;
     assert_eq!(
-        activities[0].meta.name.as_str(),
+        activity.meta.name.as_str(),
         "run-2.2",
         "the generated-name sequence resumes above every recovered name"
     );
