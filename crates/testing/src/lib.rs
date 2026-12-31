@@ -508,7 +508,7 @@ impl Transaction for PausingTransaction<'_> {
         self.inner.snapshot()
     }
 
-    fn put_flow(&mut self, flow: Flow) -> Result<(), ExecutionError> {
+    fn put_flow(&mut self, flow: &Flow) -> Result<(), ExecutionError> {
         let key = flow.meta.key();
         self.inner.put_flow(flow)?;
         self.written.insert(key);
@@ -521,7 +521,7 @@ impl Transaction for PausingTransaction<'_> {
         Ok(())
     }
 
-    fn put_flow_version(&mut self, version: FlowVersion) -> Result<(), ExecutionError> {
+    fn put_flow_version(&mut self, version: &FlowVersion) -> Result<(), ExecutionError> {
         let key = version.meta.key();
         self.inner.put_flow_version(version)?;
         self.written.insert(key);
@@ -534,7 +534,7 @@ impl Transaction for PausingTransaction<'_> {
         Ok(())
     }
 
-    fn put_execution(&mut self, execution: Execution) -> Result<(), ExecutionError> {
+    fn put_execution(&mut self, execution: &Execution) -> Result<(), ExecutionError> {
         let key = execution.meta.key();
         self.inner.put_execution(execution)?;
         self.written.insert(key);
@@ -547,7 +547,7 @@ impl Transaction for PausingTransaction<'_> {
         Ok(())
     }
 
-    fn put_fiber(&mut self, fiber: Fiber) -> Result<(), ExecutionError> {
+    fn put_fiber(&mut self, fiber: &Fiber) -> Result<(), ExecutionError> {
         let key = fiber.meta.key();
         self.inner.put_fiber(fiber)?;
         self.written.insert(key);
@@ -560,7 +560,7 @@ impl Transaction for PausingTransaction<'_> {
         Ok(())
     }
 
-    fn put_activity(&mut self, activity: Activity) -> Result<(), ExecutionError> {
+    fn put_activity(&mut self, activity: &Activity) -> Result<(), ExecutionError> {
         let key = activity.meta.key();
         self.inner.put_activity(activity)?;
         self.written.insert(key);
@@ -573,7 +573,7 @@ impl Transaction for PausingTransaction<'_> {
         Ok(())
     }
 
-    fn put_job(&mut self, job: Job) -> Result<(), ExecutionError> {
+    fn put_job(&mut self, job: &Job) -> Result<(), ExecutionError> {
         let key = job.meta.key();
         self.inner.put_job(job)?;
         self.written.insert(key);

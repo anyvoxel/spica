@@ -706,6 +706,11 @@ impl<K: ObjectKindMarker> ObjectRef<K> {
         self.raw.uid
     }
 
+    /// Borrow the erased form without breaking the typed reference's kind guarantee.
+    pub fn as_raw(&self) -> &RawObjectRef {
+        &self.raw
+    }
+
     /// Erase to the flat form at a deliberate seam (wire, flat storage keys).
     pub fn into_raw(self) -> RawObjectRef {
         self.raw
@@ -937,6 +942,11 @@ impl<K: ObjectKindMarker> ObjectMeta<K> {
             kind: K::KIND,
             name: self.name.clone(),
         }
+    }
+
+    /// The address fields in [`ObjectKey`] sort order, borrowed so ordering needs no allocation.
+    pub fn key_parts(&self) -> (&str, &str, ObjectKind, &ObjectName) {
+        (&self.tenant, &self.namespace, K::KIND, &self.name)
     }
 
     /// The typed reference to this object, for an owner slot or any other field naming its kind.

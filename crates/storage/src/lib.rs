@@ -212,27 +212,27 @@ pub trait Transaction: Send {
     /// The projection cursor observed when the transaction opened: the log LSN its snapshot reflects.
     fn snapshot(&self) -> u64;
 
-    fn put_flow(&mut self, flow: Flow) -> Result<(), ExecutionError>;
+    fn put_flow(&mut self, flow: &Flow) -> Result<(), ExecutionError>;
 
     fn delete_flow(&mut self, key: &ObjectKey) -> Result<(), ExecutionError>;
 
-    fn put_flow_version(&mut self, version: FlowVersion) -> Result<(), ExecutionError>;
+    fn put_flow_version(&mut self, version: &FlowVersion) -> Result<(), ExecutionError>;
 
     fn delete_flow_version(&mut self, key: &ObjectKey) -> Result<(), ExecutionError>;
 
-    fn put_execution(&mut self, execution: Execution) -> Result<(), ExecutionError>;
+    fn put_execution(&mut self, execution: &Execution) -> Result<(), ExecutionError>;
 
     fn delete_execution(&mut self, key: &ObjectKey) -> Result<(), ExecutionError>;
 
-    fn put_fiber(&mut self, fiber: Fiber) -> Result<(), ExecutionError>;
+    fn put_fiber(&mut self, fiber: &Fiber) -> Result<(), ExecutionError>;
 
     fn delete_fiber(&mut self, key: &ObjectKey) -> Result<(), ExecutionError>;
 
-    fn put_activity(&mut self, activity: Activity) -> Result<(), ExecutionError>;
+    fn put_activity(&mut self, activity: &Activity) -> Result<(), ExecutionError>;
 
     fn delete_activity(&mut self, key: &ObjectKey) -> Result<(), ExecutionError>;
 
-    fn put_job(&mut self, job: Job) -> Result<(), ExecutionError>;
+    fn put_job(&mut self, job: &Job) -> Result<(), ExecutionError>;
 
     fn delete_job(&mut self, key: &ObjectKey) -> Result<(), ExecutionError>;
 
