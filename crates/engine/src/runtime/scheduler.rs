@@ -91,8 +91,12 @@ impl<L: LogStream + ?Sized + 'static> Scheduler<L> {
     /// Put a task in the queue. Nothing is occupied yet: whether it can run is what [`assign`](Self::assign)
     /// decides.
     pub(crate) fn push(self: &Arc<Self>, task: Box<dyn Task>) {
-        self.lock().enqueue(task);
-        self.assign();
+        let runnable = {
+            let mut state = self.lock();
+            state.enqueue(task);
+            state.drain_ready()
+        };
+        self.assign(runnable);
     }
 
     /// A batch whose last record is durable at `last_lsn`, written by a task holding `key`: the object
@@ -101,33 +105,37 @@ impl<L: LogStream + ?Sized + 'static> Scheduler<L> {
     /// If the applier already applied it, release the object at once; otherwise the late registration
     /// would stay in `owed` forever with no future `applied` to remove it.
     pub(crate) fn appended(self: &Arc<Self>, last_lsn: Lsn, key: &ObjectKey) {
-        let released = {
+        let runnable = {
             let mut state = self.lock();
             if last_lsn <= state.applied_through {
-                state.release(key)
+                state.release(key);
             } else {
                 state.owed.insert(last_lsn, key.clone());
-                false
             }
+            state.drain_ready()
         };
-        if released {
-            self.assign();
-        }
+        self.assign(runnable);
     }
 
     /// The batch ending at `last_lsn` is visible in the projection, so the task that wrote it is done
     /// with the object it held — which may be what another task was waiting for.
     pub(crate) fn applied(self: &Arc<Self>, last_lsn: Lsn) {
-        if self.lock().applied(last_lsn) {
-            self.assign();
-        }
+        let runnable = {
+            let mut state = self.lock();
+            state.applied(last_lsn);
+            state.drain_ready()
+        };
+        self.assign(runnable);
     }
 
     /// Give an object back with no entry to wait for: the task wrote nothing, or failed.
     pub(crate) fn release(self: &Arc<Self>, key: &ObjectKey) {
-        if self.lock().release(key) {
-            self.assign();
-        }
+        let runnable = {
+            let mut state = self.lock();
+            state.release(key);
+            state.drain_ready()
+        };
+        self.assign(runnable);
     }
 
     /// Bind every task that can run now into a runnable task and hand it to the pool.
@@ -135,11 +143,8 @@ impl<L: LogStream + ?Sized + 'static> Scheduler<L> {
     /// Occupying an object and handing its task out are one step, and it happens while nothing else can
     /// dispatch: that is what keeps a second task for the same object from getting out before the first
     /// one's commit has landed.
-    fn assign(self: &Arc<Self>) {
-        loop {
-            let Some(task) = self.lock().dispatch() else {
-                return;
-            };
+    fn assign(self: &Arc<Self>, tasks: Vec<Box<dyn Task>>) {
+        for task in tasks {
             let runnable_task = runnable_task::bind(&self.deps, &self.logstream, self, task);
             // An unbounded queue only refuses a runnable task by being closed, and that means the runtime is on
             // its way down: what never ran is on the log for the next startup to replay.
@@ -167,6 +172,10 @@ impl State {
         if becomes_head && !self.running.contains(&key) {
             self.ready.insert(sequence, key);
         }
+    }
+
+    fn drain_ready(&mut self) -> Vec<Box<dyn Task>> {
+        std::iter::from_fn(|| self.dispatch()).collect()
     }
 
     /// Take the oldest task whose object is free, occupying that object. `None` means everything queued
