@@ -1,7 +1,7 @@
 //! Resolving the compiled definition a frame runs.
 
 use spica_asl::CompiledStateMachine;
-use spica_protocol::{Execution, Fiber, ObjectKey};
+use spica_protocol::{ExecutionKind, ObjectKey, ObjectRef};
 
 use crate::error::ExecutionError;
 use crate::runtime::ReconcileCtx;
@@ -19,21 +19,14 @@ impl From<ExecutionError> for MachineError {
     }
 }
 
-/// The compiled definition a frame runs and the execution whose pinned version carries it.
-pub(crate) struct ResolvedMachine {
-    pub(crate) execution: Execution,
-    pub(crate) machine: CompiledStateMachine,
-}
-
-/// The compiled machine the frame's run is pinned to.
+/// The compiled machine the execution is pinned to.
 ///
-/// Resolving a machine checks only the pinned identities: the execution the frame names and the version it
-/// pinned must still exist with the same uid.
+/// Resolving a machine checks only the pinned identities: the execution named and the version it pinned
+/// must still exist with the same uid.
 pub(crate) async fn resolve_machine(
     ctx: &mut ReconcileCtx<'_>,
-    fiber: &Fiber,
-) -> Result<ResolvedMachine, MachineError> {
-    let execution_ref = &fiber.spec.execution;
+    execution_ref: &ObjectRef<ExecutionKind>,
+) -> Result<CompiledStateMachine, MachineError> {
     let execution_key = ObjectKey::from(execution_ref);
     let Some(execution) = ctx.txn().get_execution(&execution_key).await? else {
         return Err(MachineError::Inconsistent(format!(
@@ -42,7 +35,7 @@ pub(crate) async fn resolve_machine(
     };
     if execution.meta.uid != execution_ref.uid() {
         return Err(MachineError::Inconsistent(format!(
-            "the run {execution_key} was recreated after this frame was opened"
+            "the run {execution_key} was recreated after it was named"
         )));
     }
     let flow_version = execution.spec.flow_version.clone();
@@ -57,8 +50,5 @@ pub(crate) async fn resolve_machine(
             "the pinned version {version_key} was recreated after this run was pinned to it"
         )));
     }
-    Ok(ResolvedMachine {
-        execution,
-        machine: version.spec.compiled,
-    })
+    Ok(version.spec.compiled)
 }

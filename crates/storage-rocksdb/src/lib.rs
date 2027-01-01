@@ -1123,7 +1123,7 @@ mod tests {
                 100,
                 owner.clone(),
             ),
-            spec: FiberSpec::root(run_execution(1)),
+            spec: FiberSpec::root(run_execution(1), Value::Null, StatePath::root()),
             status: FiberStatus {
                 state: ExecutionState::Running,
                 current_activity: None,
@@ -2233,10 +2233,10 @@ mod tests {
         }
 
         let mut fiber_row = fiber(&FiberOwner::Execution(run_execution(1)), "fiber-rich", 1);
-        fiber_row.spec.input = Some(Value::Null);
+        fiber_row.spec.input = Value::Null;
         fiber_row.spec.variables = Map::from_iter([("a".to_string(), json!(1))]);
         fiber_row.spec.index = Some(7);
-        fiber_row.spec.start_at = Some(StatePath::root());
+        fiber_row.spec.start_at = StatePath::root();
         fiber_row.spec.attempt = 2;
         fiber_row.spec.stop = Some(StopCause::Cancel);
         fiber_row.status.state = ExecutionState::Completed(Completion::Succeeded {

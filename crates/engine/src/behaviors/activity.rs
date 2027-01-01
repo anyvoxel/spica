@@ -304,7 +304,11 @@ mod tests {
                 100,
                 FiberOwner::Execution(owner.clone()),
             ),
-            spec: FiberSpec::root(owner),
+            spec: FiberSpec::root(
+                owner,
+                execution.spec.input.clone(),
+                spica_asl::StatePath::root().state("Init"),
+            ),
             status: FiberStatus {
                 state: ExecutionState::Running,
                 current_activity: None,
@@ -359,13 +363,17 @@ mod tests {
         (run, frame, activity)
     }
 
-    fn child_start_at(activity: &Activity, index: u64) -> Option<spica_asl::StatePath> {
+    /// The state a child frame of `activity` starts at. Fixture frames that are only cleaned up never
+    /// activate a state, so the root path stands in where the step opens no matching child.
+    fn child_start_at(activity: &Activity, index: u64) -> spica_asl::StatePath {
         match activity.spec.definition.as_ref() {
-            spica_asl::CompiledState::Map(map) => Some(map.item_processor.clone()),
-            spica_asl::CompiledState::Parallel(parallel) => {
-                parallel.branches.get(index as usize).cloned()
-            }
-            _ => None,
+            spica_asl::CompiledState::Map(map) => map.item_processor.clone(),
+            spica_asl::CompiledState::Parallel(parallel) => parallel
+                .branches
+                .get(index as usize)
+                .cloned()
+                .unwrap_or_else(spica_asl::StatePath::root),
+            _ => spica_asl::StatePath::root(),
         }
     }
 
@@ -386,7 +394,7 @@ mod tests {
             ),
             spec: FiberSpec {
                 execution: execution.meta.reference(),
-                input: Some(json!({ "n": index })),
+                input: json!({ "n": index }),
                 variables: Map::new(),
                 index: Some(index),
                 start_at: child_start_at(activity, index),
@@ -420,7 +428,7 @@ mod tests {
             ),
             spec: FiberSpec {
                 execution: execution.meta.reference(),
-                input: Some(input),
+                input,
                 variables: Map::new(),
                 index: Some(index),
                 start_at: child_start_at(activity, index),
@@ -1624,7 +1632,7 @@ mod tests {
                 panic!("the entry carries an item frame");
             };
             assert_eq!(child.spec.index, Some(index as u64));
-            assert_eq!(child.spec.input, Some(json!({ "n": index })));
+            assert_eq!(child.spec.input, json!({ "n": index }));
             assert_eq!(
                 child.meta.owner,
                 FiberOwner::Activity(activity.meta.reference()),
@@ -1688,12 +1696,12 @@ mod tests {
             let sku = if index == 0 { "A" } else { "B" };
             assert_eq!(
                 child.spec.input,
-                Some(json!({
+                json!({
                     "order": "O-100",
                     "index": index as f64,
                     "sku": sku,
                     "tax": 0.1,
-                }))
+                })
             );
             assert_eq!(child.spec.index, Some(index as u64));
         }
@@ -1865,7 +1873,7 @@ mod tests {
                 panic!("the entry carries an item frame");
             };
             assert_eq!(child.spec.index, Some(offset as u64));
-            assert_eq!(child.spec.input, Some(json!(["a", "b"][offset])));
+            assert_eq!(child.spec.input, json!(["a", "b"][offset]));
         }
 
         let first = item(&run, planned, 0, succeeded(json!("A")));
@@ -1895,7 +1903,7 @@ mod tests {
             panic!("the entry carries the next item frame");
         };
         assert_eq!(third.spec.index, Some(2));
-        assert_eq!(third.spec.input, Some(json!("c")));
+        assert_eq!(third.spec.input, json!("c"));
 
         let first = item(&run, advanced, 0, succeeded(json!("A")));
         let third = item(&run, advanced, 2, succeeded(json!("C")));
@@ -2125,7 +2133,7 @@ mod tests {
             panic!("the entry carries the second item frame");
         };
         assert_eq!(second.spec.index, Some(1));
-        assert_eq!(second.spec.input, Some(json!("b")));
+        assert_eq!(second.spec.input, json!("b"));
     }
 
     /// A failure beyond the tolerated count moves a bounded Map into `Completing` without launching
@@ -2596,7 +2604,7 @@ mod tests {
         let Object::Fiber(child) = &events[1].object else {
             panic!("the entry carries the item frame");
         };
-        assert_eq!(child.spec.input, Some(json!("stored")));
+        assert_eq!(child.spec.input, json!("stored"));
         assert_eq!(child.spec.attempt, 2);
     }
 
@@ -4123,7 +4131,7 @@ mod tests {
             assert_eq!(child.spec.attempt, 1);
             assert_eq!(
                 child.spec.input,
-                Some(json!({"order": "state"})),
+                json!({"order": "state"}),
                 "every branch starts from the state's input"
             );
             assert_eq!(
@@ -4153,7 +4161,7 @@ mod tests {
             let Object::Fiber(child) = &event.object else {
                 panic!("the entry carries a branch frame");
             };
-            assert_eq!(child.spec.input, Some(json!({"order": "a-arg"})));
+            assert_eq!(child.spec.input, json!({"order": "a-arg"}));
         }
     }
 

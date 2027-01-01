@@ -335,10 +335,10 @@ impl StateReconciler for MapStateReconciler {
                 meta: ObjectMeta::new(key.name, uid, now, FiberOwner::Activity(owner.clone())),
                 spec: FiberSpec {
                     execution: execution.clone(),
-                    input: Some(item),
+                    input: item,
                     variables: variables.clone(),
                     index: Some(index),
-                    start_at: Some(map.item_processor.clone()),
+                    start_at: map.item_processor.clone(),
                     attempt,
                     stop: None,
                 },

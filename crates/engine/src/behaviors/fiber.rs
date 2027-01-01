@@ -159,15 +159,15 @@ impl FiberReconciler {
         }
     }
 
-    /// Activate `StartAt` for a frame that has not started yet, with the input the frame starts from and the
-    /// scope it holds.
+    /// Activate the frame's entry state for a frame that has not started yet, with the input the frame
+    /// starts from and the scope it holds.
     async fn start_fiber(
         &self,
         ctx: &mut ReconcileCtx<'_>,
         mut fiber: Fiber,
     ) -> Result<(), ExecutionError> {
-        let resolved = match machine::resolve_machine(ctx, &fiber).await {
-            Ok(resolved) => resolved,
+        let machine = match machine::resolve_machine(ctx, &fiber.spec.execution).await {
+            Ok(machine) => machine,
             Err(MachineError::Storage(error)) => return Err(error),
             Err(MachineError::Inconsistent(reason)) => {
                 return self
@@ -175,12 +175,7 @@ impl FiberReconciler {
                     .await;
             }
         };
-        let machine::ResolvedMachine { execution, machine } = resolved;
-        let start_at = fiber
-            .spec
-            .start_at
-            .clone()
-            .unwrap_or_else(|| machine.start_at.clone());
+        let start_at = fiber.spec.start_at.clone();
         let Some(definition) = machine.states.get(&start_at).cloned() else {
             return self
                 .terminate_fiber(
@@ -199,12 +194,7 @@ impl FiberReconciler {
             ObjectName::generated_sequence(fiber.spec.execution.name().base(), ctx.next_sequence()),
         );
         let activity_ref = ObjectRef::<ActivityKind>::new(activity_key.name.clone(), uid);
-        // A child frame starts from the item it was opened for; a root frame starts from the run's input.
-        let input = fiber
-            .spec
-            .input
-            .clone()
-            .unwrap_or_else(|| execution.spec.input.clone());
+        let input = fiber.spec.input.clone();
         // The frame's pointer and the step it points at land together: a crash cannot leave a frame
         // waiting on a step that was never created, or a step nobody is waiting on.
         fiber.status.current_activity = Some(activity_ref);
@@ -265,8 +255,8 @@ impl FiberReconciler {
             }
             Continuation::Next(next) => next,
         };
-        let definition = match machine::resolve_machine(ctx, &fiber).await {
-            Ok(resolved) => match resolved.machine.states.get(&next) {
+        let definition = match machine::resolve_machine(ctx, &fiber.spec.execution).await {
+            Ok(machine) => match machine.states.get(&next) {
                 Some(state) => state.clone(),
                 None => {
                     self.terminate_fiber(
@@ -560,7 +550,7 @@ mod tests {
                 100,
                 FiberOwner::Execution(owner.clone()),
             ),
-            spec: FiberSpec::root(owner),
+            spec: FiberSpec::root(owner, run.spec.input.clone(), path("Init")),
             status: FiberStatus {
                 state: ExecutionState::Running,
                 current_activity: None,
@@ -1640,10 +1630,10 @@ mod tests {
             ),
             spec: FiberSpec {
                 execution: run.meta.reference(),
-                input: Some(json!({"n": 0})),
+                input: json!({"n": 0}),
                 variables: Map::new(),
                 index: Some(0),
-                start_at: Some(path("Each").item_processor().state("Work")),
+                start_at: path("Each").item_processor().state("Work"),
                 attempt: 0,
                 stop: None,
             },
@@ -1704,7 +1694,7 @@ mod tests {
             &fan,
             1,
             json!({"order": "a"}),
-            Some(path("Fan").branch(1).state("B")),
+            path("Fan").branch(1).state("B"),
         );
         let deps = TestSeams::open();
         let storage = deps.storage();
@@ -1757,7 +1747,7 @@ mod tests {
             &fan,
             2,
             json!({}),
-            Some(path("Fan").branch(2).state("Missing")),
+            path("Fan").branch(2).state("Missing"),
         );
         let deps = TestSeams::open();
         let storage = deps.storage();
@@ -1787,7 +1777,7 @@ mod tests {
         step: &Activity,
         index: u64,
         input: Value,
-        start_at: Option<spica_asl::StatePath>,
+        start_at: spica_asl::StatePath,
     ) -> Fiber {
         let uid = ObjectUid::from(u128::from(9 + index));
         Fiber {
@@ -1799,7 +1789,7 @@ mod tests {
             ),
             spec: FiberSpec {
                 execution: run.meta.reference(),
-                input: Some(input),
+                input,
                 variables: Map::new(),
                 index: Some(index),
                 start_at,
