@@ -670,10 +670,10 @@ impl ParallelStateReconciler {
                 meta: ObjectMeta::new(key.name, uid, now, FiberOwner::Activity(owner.clone())),
                 spec: FiberSpec {
                     execution: execution.clone(),
-                    input: Some(input.clone()),
+                    input: input.clone(),
                     variables: variables.clone(),
                     index: Some(index),
-                    start_at: Some(start_at),
+                    start_at,
                     attempt,
                     stop: None,
                 },

@@ -90,11 +90,10 @@ pub struct FiberSpec {
     /// The run this frame belongs to. Resolution is by uid, so a recreated run is not followed.
     #[bilrost(1)]
     pub execution: ObjectRef<ExecutionKind>,
-    /// The input the frame's first step starts with. `None` means the run's own input: a child frame opened
-    /// for a Map item overrides it with that item, so the same activation path serves a run and an item.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The input the frame's first step starts with: the run's input for a root frame, or the item or
+    /// branch input a Map or Parallel step opened a child frame with.
     #[bilrost(tag(2), encoding(crate::bilrost_encoding::JsonValueEncoding))]
-    pub input: Option<Value>,
+    pub input: Value,
     /// The variables in scope when the frame was created: what its states read before any `Assign` updates
     /// them. Updates the states make live in `status.variables`.
     #[serde(default)]
@@ -106,11 +105,10 @@ pub struct FiberSpec {
     #[bilrost(4)]
     pub index: Option<u64>,
 
-    /// The compiled entry state of a child frame opened by a Map item or Parallel branch. A root frame
-    /// leaves this unset and starts at the compiled machine's `start_at`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The compiled entry state this frame starts at: the pinned machine's `start_at` for a root frame, or
+    /// the item processor / branch state a Map or Parallel step opened a child frame at.
     #[bilrost(tag(5), encoding(crate::bilrost_encoding::StatePathEncoding))]
-    pub start_at: Option<StatePath>,
+    pub start_at: StatePath,
     /// The owning state's attempt this frame belongs to. Frames from earlier attempts stay terminal and
     /// are excluded from the current attempt's results.
     #[serde(default)]
@@ -124,14 +122,15 @@ pub struct FiberSpec {
 }
 
 impl FiberSpec {
-    /// The spec of a run's root frame: the frame the run itself stands in.
-    pub fn root(execution: ObjectRef<ExecutionKind>) -> Self {
+    /// The spec of a run's root frame: the frame the run itself stands in, starting from the run's input at
+    /// the pinned machine's entry state.
+    pub fn root(execution: ObjectRef<ExecutionKind>, input: Value, start_at: StatePath) -> Self {
         Self {
             execution,
-            input: None,
+            input,
             variables: Map::new(),
             index: None,
-            start_at: None,
+            start_at,
             attempt: 0,
             stop: None,
         }
@@ -183,17 +182,21 @@ mod tests {
         assert_eq!(key.name, execution);
     }
 
-    /// A root frame names its run and carries no stop of its own until its run asks.
+    /// A root frame names its run, starts from the run's input at its entry state, and carries no stop of
+    /// its own until its run asks.
     #[test]
     fn a_root_spec_names_the_run_and_carries_no_stop() {
         let execution = ObjectRef::<ExecutionKind>::new(
             ObjectName::new("run-1").expect("the fixture name is valid"),
             ObjectUid::from(1u128),
         );
+        let start_at = StatePath::root().state("Init");
 
-        let spec = FiberSpec::root(execution);
+        let spec = FiberSpec::root(execution, json!({"order": "a"}), start_at.clone());
 
         assert_eq!(spec.execution.into_raw().kind, ObjectKind::Execution);
+        assert_eq!(spec.input, json!({"order": "a"}));
+        assert_eq!(spec.start_at, start_at);
         assert!(spec.variables.is_empty());
         assert_eq!(spec.attempt, 0);
         assert!(spec.stop.is_none());
@@ -207,7 +210,8 @@ mod tests {
             ObjectUid::from(1u128),
         );
         let mut encoded =
-            serde_json::to_value(FiberSpec::root(execution)).expect("the spec encodes");
+            serde_json::to_value(FiberSpec::root(execution, Value::Null, StatePath::root()))
+                .expect("the spec encodes");
         encoded
             .as_object_mut()
             .expect("the spec is an object")
@@ -227,7 +231,7 @@ mod tests {
             ObjectName::new("run-1").expect("the fixture name is valid"),
             ObjectUid::from(1u128),
         );
-        let mut spec = FiberSpec::root(execution.clone());
+        let mut spec = FiberSpec::root(execution.clone(), Value::Null, StatePath::root());
         spec.variables.insert("memo".to_string(), json!("initial"));
         spec.variables.insert("keep".to_string(), json!("kept"));
         let mut updates = Map::new();

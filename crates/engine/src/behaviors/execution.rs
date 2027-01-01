@@ -8,6 +8,7 @@ use spica_protocol::{
     ObjectName, ObjectRef, StopCause, Termination,
 };
 
+use super::machine::{self, MachineError};
 use crate::error::ExecutionError;
 use crate::request::Request;
 use crate::runtime::dispatch::TaskDispatcher;
@@ -445,6 +446,25 @@ impl ExecutionReconciler {
         }
         let execution_ref =
             ObjectRef::<ExecutionKind>::new(execution.meta.name.clone(), execution.meta.uid);
+        let machine = match machine::resolve_machine(ctx, &execution_ref).await {
+            Ok(machine) => machine,
+            Err(MachineError::Storage(error)) => return Err(error),
+            Err(MachineError::Inconsistent(reason)) => {
+                // A run pinned to a version that no longer resolves has no entry state to open a frame
+                // at, so it settles directly instead of opening a frame that would only be terminated.
+                info!(execution = %self.key, %reason, "the pinned version no longer resolves");
+                return self
+                    .update_state(
+                        ctx,
+                        execution,
+                        ExecutionState::Terminated {
+                            termination: Termination::inconsistent(reason),
+                        },
+                        None,
+                    )
+                    .await;
+            }
+        };
         info!(execution = %self.key, "opened the root fiber");
         let (uid, now) = (ctx.next_uid(), ctx.now());
         ctx.txn().create_fiber(Fiber {
@@ -454,7 +474,11 @@ impl ExecutionReconciler {
                 now,
                 FiberOwner::Execution(execution_ref.clone()),
             ),
-            spec: FiberSpec::root(execution_ref),
+            spec: FiberSpec::root(
+                execution_ref,
+                execution.spec.input.clone(),
+                machine.start_at,
+            ),
             status: FiberStatus {
                 state: ExecutionState::Running,
                 current_activity: None,
@@ -698,7 +722,11 @@ mod tests {
                 run.meta.created_at,
                 FiberOwner::Execution(owner.clone()),
             ),
-            spec: FiberSpec::root(owner),
+            spec: FiberSpec::root(
+                owner,
+                run.spec.input.clone(),
+                spica_asl::StatePath::root().state("Init"),
+            ),
             status: FiberStatus {
                 state: ExecutionState::Running,
                 current_activity: None,
@@ -928,11 +956,12 @@ mod tests {
     }
 
     /// A run is nothing until its frame exists: the first look opens the root frame, owned by this run's
-    /// incarnation, holding the root scope and pointing at no step yet.
+    /// incarnation, starting from the run's input at the pinned machine's entry state, holding the root scope
+    /// and pointing at no step yet.
     #[tokio::test]
     async fn a_running_execution_without_a_fiber_opens_its_root_fiber() {
         let version = version("orders", 1, 100);
-        let run = execution("run-1", &version, json!({}), 100);
+        let run = execution("run-1", &version, json!({"order": "a"}), 100);
         let deps = seeded(
             vec![flow("orders", 100)],
             vec![version],
@@ -955,6 +984,11 @@ mod tests {
         );
         assert_eq!(fiber.spec.execution.name(), &run.meta.name);
         assert_eq!(fiber.spec.execution.uid(), run.meta.uid);
+        assert_eq!(fiber.spec.input, json!({"order": "a"}));
+        assert_eq!(
+            fiber.spec.start_at,
+            spica_asl::StatePath::root().state("Init")
+        );
         assert_eq!(
             fiber.meta.owner,
             FiberOwner::Execution(ObjectRef::new(run.meta.name.clone(), run.meta.uid)),
@@ -963,6 +997,40 @@ mod tests {
         assert_eq!(fiber.status.state, ExecutionState::Running);
         assert_eq!(fiber.status.current_activity, None);
         assert!(fiber.spec.variables.is_empty());
+    }
+
+    /// A run whose pinned version was recreated before its root frame opened has no entry state to open a
+    /// frame at: the run settles `Terminated` on its own and never opens one.
+    #[tokio::test]
+    async fn a_run_pinned_to_a_recreated_version_terminates_without_a_fiber() {
+        let version = version("orders", 1, 100);
+        let mut run = execution("run-1", &version, json!({}), 100);
+        run.spec.flow_version =
+            ObjectRef::new(run.spec.flow_version.name().clone(), uid("uid-stale"));
+        let deps = seeded(
+            vec![flow("orders", 100)],
+            vec![version],
+            vec![run],
+            Vec::new(),
+        )
+        .await;
+
+        let (batch, _) = stage_with_effects(&reconcile("run-1"), &deps).await;
+
+        let events = batch.events();
+        assert_eq!(events.len(), 1, "settling the run is one entry");
+        assert_eq!(events[0].kind, ChangeKind::Modified);
+        let Object::Execution(execution) = &events[0].object else {
+            panic!("the entry carries the Execution");
+        };
+        let ExecutionState::Terminated { termination } = &execution.status.state else {
+            panic!("the run was terminated: {:?}", execution.status.state);
+        };
+        assert!(
+            termination.reason.contains("recreated"),
+            "the reason names the recreated version: {}",
+            termination.reason
+        );
     }
 
     /// A run whose frame is still moving has nothing of its own to write: the frame's change brings the task
